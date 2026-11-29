@@ -356,7 +356,7 @@ class BSAIDialogueVoiceClone:
         if not dialogue_lines:
             raise ValueError(
                 "No dialogue lines parsed from script. "
-                "Please use format: 角色名: 台词内容  or 【角色名】台词"
+                "Please use format: Character: Line  or [Character] Line"
             )
         log_lines.append(f"[DialogueClone] Parsed {len(dialogue_lines)} dialogue lines")
 
@@ -454,7 +454,7 @@ class BSAIDialogueVoiceClone:
             except Exception as e:
                 log_lines.append(f"       ✗ FAILED: {e}")
                 # 控制台同样可见（log 字符串只在接了显示节点时才看得到）
-                print(f"[DialogueClone] ✗ 第{i+1}行合成失败已跳过: {spk}: {text[:30]}... 原因: {e}")
+                print(f"[DialogueClone] line {i+1} failed and was skipped: {spk}: {text[:30]}... reason: {e}")
                 # 跳过失败的行（不中断整体合成）
                 continue
 

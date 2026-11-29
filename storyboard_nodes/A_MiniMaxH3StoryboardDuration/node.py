@@ -84,19 +84,19 @@ def _split_prompt_segments(text, segment_marker=DEFAULT_SEGMENT_MARKER):
     if not headers:
         prompt = raw.strip()
         if not prompt:
-            raise ValueError("官方参考生提示词为空。")
+            raise ValueError("the official reference prompt is empty.")
         return [{"label": 1, "marker": "", "prompt": prompt}]
     if len(headers) > MAX_CLIPS:
-        raise ValueError(f"prompt 段数超过上限 {MAX_CLIPS}。")
+        raise ValueError(f"the prompt exceeds the {MAX_CLIPS}-segment limit.")
     segments = []
     for position, header in enumerate(headers):
         end = headers[position + 1].start() if position + 1 < len(headers) else len(raw)
         prompt = raw[header.end():end].strip()
         label = int(header.group(1)) if has_number else position + 1
         if label < 1:
-            raise ValueError("分区标记中的序号必须从 1 开始。")
+            raise ValueError("segment marker numbers must start at 1.")
         if not prompt:
-            raise ValueError(f"分区标记 {header.group(0)!r} 后没有提示词内容。")
+            raise ValueError(f"segment marker {header.group(0)!r} has no prompt text after it.")
         segments.append({"label": label, "marker": header.group(0), "prompt": prompt})
     return segments
 
@@ -201,7 +201,7 @@ class A_MiniMaxH3StoryboardDuration:
         index = int(clip_index)
         if index < 1 or index > len(segments):
             raise ValueError(
-                f"clip_index={index} 超出范围：提示词共 {len(segments)} 个 prompt 段，请填 1~{len(segments)}。"
+                f"clip_index={index} is out of range: the prompt has {len(segments)} segments, use 1-{len(segments)}."
             )
 
         # 先解析每一段的时长，用于计算前面所有段的累计起始时间
@@ -215,7 +215,7 @@ class A_MiniMaxH3StoryboardDuration:
                     d = max(5.0 / FPS, int(length) / FPS)
             if d > MAX_CLIP_DURATION_SECONDS:
                 raise ValueError(
-                    f"识别到的 CLIP 时长 {d:.3f} 秒超过 MiniMax H3 单段 15 秒上限；请拆分提示词或缩短时长。"
+                    f"detected CLIP duration {d:.3f}s exceeds the 15s per-segment MiniMax H3 limit; split the prompt or shorten the duration."
                 )
             all_durations.append(float(d))
 
@@ -351,13 +351,13 @@ class A_MiniMaxH3AutoChainAll:
 
         index = (current - 1) % total + 1
         if index >= total:
-            print(f"[A-AutoChain] 第 {index}/{total} 段是末段，本轮结束，不再续排。")
+            print(f"[A-AutoChain] segment {index}/{total} is the last one; this run ends here.")
             return (current,)
 
         entry = (prompt or {}).get(str(unique_id)) or {}
         link = (entry.get("inputs") or {}).get("seed")
         if not (isinstance(link, (list, tuple)) and link):
-            print("[A-AutoChain] seed 没有接线，无法自动续排。")
+            print("[A-AutoChain] seed is not connected; automatic chaining is unavailable.")
             return (current,)
 
         next_seed = current + 1
@@ -375,7 +375,7 @@ class A_MiniMaxH3AutoChainAll:
             async def _enqueue():
                 valid = await execution_mod.validate_prompt(prompt_id, new_prompt, None)
                 if not valid[0]:
-                    raise RuntimeError(f"续排校验失败: {valid[1]} | {valid[3]}")
+                    raise RuntimeError(f"chain validation failed: {valid[1]} | {valid[3]}")
                 number = server.number
                 server.number = number + 1
                 extra_data = {"create_time": int(time.time() * 1000)}
@@ -390,11 +390,11 @@ class A_MiniMaxH3AutoChainAll:
             future = asyncio.run_coroutine_threadsafe(_enqueue(), server.loop)
             queued_id = future.result(timeout=60.0)
             print(
-                f"[A-AutoChain] 第 {index}/{total} 段完成，第 {index + 1} 段已自动排队"
+                f"[A-AutoChain] segment {index}/{total} done; segment {index + 1} queued automatically"
                 f"（seed={next_seed}, prompt_id={queued_id}）"
             )
         except Exception as exc:  # 续排失败只打日志，不打断本段结果
-            print(f"[A-AutoChain] 自动续排失败：{exc!r}")
+            print(f"[A-AutoChain] auto-chain failed: {exc!r}")
         return (next_seed,)
 
 

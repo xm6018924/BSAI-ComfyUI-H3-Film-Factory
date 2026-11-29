@@ -159,7 +159,7 @@ def _parse_legacy_subject_definitions(opening):
                 continue
             m = re.match(r"(.+?)@(?:图|img)\s*(\d+)\s*[，,]\s*(.+)", line, re.IGNORECASE)
             if m:
-                defs[m.group(2)] = f"@图{m.group(2)} identifies {m.group(1).strip()}: {m.group(3).strip()}"
+                defs[m.group(2)] = f"@img{m.group(2)} identifies {m.group(1).strip()}: {m.group(3).strip()}"
     for m in re.finditer(
         r"S\d+\s+(.+?)@(?:图|img)\s*(\d+)\s*\([^)]*\)\s*[，,]\s*(.+)",
         opening, re.IGNORECASE,
@@ -167,7 +167,7 @@ def _parse_legacy_subject_definitions(opening):
         desc = m.group(3).strip()
         if len(desc) > 150:
             desc = desc[:150] + "..."
-        defs[m.group(2)] = f"@图{m.group(2)} identifies {m.group(1).strip()}: {desc}"
+        defs[m.group(2)] = f"@img{m.group(2)} identifies {m.group(1).strip()}: {desc}"
     return defs
 
 
@@ -242,7 +242,7 @@ def convert_source_image_refs(text):
     if not source_ids:
         return raw, {}
     if re.search(r"<Picture\s+\d+>", raw, re.IGNORECASE):
-        raise OfficialPromptError("同一 prompt 不能混用 @图N 源索引和 <Picture N> 内部编号。")
+        raise OfficialPromptError("a single prompt cannot mix @imgN source ids with <Picture N> internal numbering.")
 
     sections = {
         match.group(1).casefold(): match.group(2)
@@ -317,19 +317,19 @@ def extract_recommended_duration_seconds(detailed_description):
         line for line in lines if "[recommended duration]" in line.casefold()
     ]
     if len(metadata_lines) > 1:
-        raise OfficialPromptError("detailed_description: [Recommended duration] 必须且只能出现一次。")
+        raise OfficialPromptError("detailed_description: [Recommended duration] must appear exactly once.")
     if not matches:
         if metadata_lines:
             raise OfficialPromptError(
-                "[Recommended duration] 必须写成 [Recommended duration]: N seconds。"
+                "[Recommended duration] must be written as [Recommended duration]: N seconds."
             )
         return None
     if len(matches) != 1:
-        raise OfficialPromptError("detailed_description: [Recommended duration] 必须且只能出现一次。")
+        raise OfficialPromptError("detailed_description: [Recommended duration] must appear exactly once.")
     first_content = next((index for index, line in enumerate(lines) if line), None)
     if matches[0][0] != first_content:
         raise OfficialPromptError(
-            "[Recommended duration] 必须是 detailed_description: 后的第一行。"
+            "[Recommended duration] must be the first line after detailed_description:."
         )
     return float(matches[0][1].group(1))
 
@@ -357,16 +357,16 @@ def parse_official_prompt_segments(text, segment_marker=DEFAULT_SEGMENT_MARKER):
             "duration_sec": duration_sec if duration_sec is not None else extract_max_duration_seconds(converted),
         }]
     if len(matches) > 512:
-        raise OfficialPromptError("prompt 段数超过上限 512。")
+        raise OfficialPromptError("the prompt exceeds the 512-segment limit.")
     segments = []
     for position, match in enumerate(matches):
         end = matches[position + 1].start() if position + 1 < len(matches) else len(raw)
         prompt = raw[match.end():end].strip()
         label = int(match.group(1)) if has_number else position + 1
         if label < 1:
-            raise OfficialPromptError("分区标记中的序号必须从 1 开始。")
+            raise OfficialPromptError("segment marker numbers must start at 1.")
         if not prompt:
-            raise OfficialPromptError(f"分区标记 {match.group(0)!r} 后没有提示词内容。")
+            raise OfficialPromptError(f"segment marker {match.group(0)!r} has no prompt text after it.")
         converted, picture_labels = convert_source_image_refs(prompt)
         parsed = parse_official_prompt(converted)
         duration_sec = extract_recommended_duration_seconds(
@@ -399,7 +399,7 @@ def resolve_prompt_segment_duration(segment, segment_count, fallback_frames=124,
         source = "fallback_length_frames"
     if duration_sec > MAX_CLIP_DURATION_SECONDS:
         raise OfficialPromptError(
-            f"识别到的 CLIP 时长 {duration_sec:.3f} 秒超过 MiniMax H3 单段 15 秒上限；请拆分提示词或缩短时长。"
+            f"detected CLIP duration {duration_sec:.3f}s exceeds the 15s per-segment MiniMax H3 limit; split the prompt or shorten the duration."
         )
     return duration_sec, source
 
@@ -408,11 +408,11 @@ def parse_official_prompt(text):
     """Parse the six official full-reference sections and their Shot blocks."""
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not raw:
-        raise OfficialPromptError("官方参考生提示词为空。")
+        raise OfficialPromptError("the official reference prompt is empty.")
     if _LEGACY_MARKER_RE.search(raw):
-        raise OfficialPromptError("检测到旧分镜或 @素材标记；请改用 [Shot N] 和 <Picture N>/<Video N>/<Audio N>。")
+        raise OfficialPromptError("legacy storyboard or @asset markers detected; use [Shot N] with <Picture N>/<Video N>/<Audio N> instead.")
     if _BROKEN_LABEL_RE.search(raw):
-        raise OfficialPromptError("参考标签的类别与编号之间必须留空格，例如 <Picture 1>。")
+        raise OfficialPromptError("a space is required between the reference kind and its number, e.g. <Picture 1>.")
 
     sections = {}
     current = None
@@ -421,23 +421,23 @@ def parse_official_prompt(text):
         name = match.group(1) if match else None
         if name in SECTION_ORDER:
             if name in sections:
-                raise OfficialPromptError(f"章节 {name}: 重复出现。")
+                raise OfficialPromptError(f"section {name}: appears more than once.")
             current = name
             sections[name] = [match.group(2)] if match.group(2) else []
         elif name and current is not None:
             raise OfficialPromptError(
-                f"发现非官方章节 {name}:；只接受官方六章节，且必须按规定顺序填写。"
+                f"non-official section {name}: found; only the six official sections are accepted, in the documented order."
             )
         elif current is not None:
             sections[current].append(line)
         elif line.strip():
             raise OfficialPromptError(
-                "提示词必须从 subject_definitions: 开始，并按官方六章节顺序填写。"
+                "the prompt must start at subject_definitions: and follow the six official sections in order."
             )
 
     missing = [name for name in SECTION_ORDER if name not in sections]
     if missing:
-        raise OfficialPromptError("缺少官方章节：" + ", ".join(missing))
+        raise OfficialPromptError("missing official section(s): " + ", ".join(missing))
     header_order = [
         match.group(1)
         for line in raw.split("\n")
@@ -445,21 +445,21 @@ def parse_official_prompt(text):
     ]
     if tuple(header_order) != SECTION_ORDER:
         raise OfficialPromptError(
-            "官方章节顺序必须是：" + " → ".join(SECTION_ORDER)
+            "the official section order must be: " + " -> ".join(SECTION_ORDER)
         )
 
     values = {name: "\n".join(lines).strip() for name, lines in sections.items()}
     empty = [name for name, value in values.items() if not value]
     if empty:
-        raise OfficialPromptError("以下官方章节内容为空：" + ", ".join(empty))
+        raise OfficialPromptError("these official sections are empty: " + ", ".join(empty))
     summary_prefix = _SUMMARY_PREFIX_RE.match(values["summary"])
     if not summary_prefix:
         raise OfficialPromptError(
-            "summary: 必须以官方任务类型开头，例如 [reference generation + audio reference]。"
+            "summary: must start with an official task type, e.g. [reference generation + audio reference]."
         )
     tasks = [task.strip().casefold() for task in summary_prefix.group(1).split("+")]
     if len(tasks) != len(set(tasks)):
-        raise OfficialPromptError("summary: 任务类型不能重复。")
+        raise OfficialPromptError("summary: the task type must not repeat.")
 
     detail_lines = values["detailed_description"].split("\n")
     markers = []
@@ -470,7 +470,7 @@ def parse_official_prompt(text):
             start = None
             if minute is not None:
                 if int(second) > 59:
-                    raise OfficialPromptError(f"[Shot {match.group(1)}] 时间戳的秒数必须在 00~59。")
+                    raise OfficialPromptError(f"[Shot {match.group(1)}] timestamp seconds must be 00-59.")
                 start = int(minute) * 60 + int(second) + int(millis) / 1000.0
             markers.append({
                 "num": int(match.group(1)),
@@ -480,19 +480,19 @@ def parse_official_prompt(text):
             })
 
     if not markers:
-        raise OfficialPromptError("detailed_description: 中没有找到独立成行的 [Shot N]。")
+        raise OfficialPromptError("detailed_description: has no [Shot N] on its own line.")
     if [item["num"] for item in markers] != list(range(1, len(markers) + 1)):
-        raise OfficialPromptError("镜头编号必须从 [Shot 1] 开始并连续递增。")
+        raise OfficialPromptError("shot numbers must start at [Shot 1] and increase by one.")
     if markers[0]["timestamp"] is not None or _TIME_PREFIX_RE.match(markers[0]["first_line"]):
-        raise OfficialPromptError("官方格式要求 [Shot 1] 不带时间戳。")
+        raise OfficialPromptError("the official format requires [Shot 1] without a timestamp.")
     for marker in markers[1:]:
         if marker["timestamp"] is None:
             raise OfficialPromptError(
-                f"[Shot {marker['num']}] 缺少 At MM:SS.mmm 时间戳。"
+                f"[Shot {marker['num']}] is missing an At MM:SS.mmm timestamp."
             )
     starts = [0.0] + [item["timestamp"] for item in markers[1:]]
     if any(current <= previous for previous, current in zip(starts, starts[1:])):
-        raise OfficialPromptError("Shot 时间戳必须严格递增。")
+        raise OfficialPromptError("shot timestamps must strictly increase.")
 
     shots = []
     for index, marker in enumerate(markers):
@@ -500,13 +500,13 @@ def parse_official_prompt(text):
         body_lines = [marker["first_line"]] + detail_lines[marker["line_index"] + 1:end_line]
         body = "\n".join(body_lines).strip()
         if not body:
-            raise OfficialPromptError(f"[Shot {marker['num']}] 没有镜头描述。")
+            raise OfficialPromptError(f"[Shot {marker['num']}] has no shot description.")
         shots.append({"num": marker["num"], "start_sec": starts[index], "body": body})
 
     opening = "\n".join(detail_lines[:markers[0]["line_index"]]).strip()
     if not opening:
         raise OfficialPromptError(
-            "detailed_description: 请在 [Shot 1] 前写一到两句全片风格开场。"
+            "detailed_description: write one or two sentences of overall style before [Shot 1]."
         )
     return {"sections": values, "opening": opening, "shots": shots}
 
@@ -537,7 +537,7 @@ def extract_official_shot(parsed, shot_index, video_duration_sec=0.0, fallback_f
     index = int(shot_index)
     if index < 1 or index > len(shots):
         raise OfficialPromptError(
-            f"clip_index={index} 超出范围；提示词共 {len(shots)} 段，请填写 1~{len(shots)}。"
+            f"clip_index={index} is out of range; the prompt has {len(shots)} segments, use 1-{len(shots)}."
         )
 
     shot = shots[index - 1]

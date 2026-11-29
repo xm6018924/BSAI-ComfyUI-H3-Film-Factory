@@ -5159,13 +5159,13 @@ class MiniMaxH3MotionContextDiskFinalDecode:
         if abs(_mfps - _nfps) > 0.5:
             raise ValueError(
                 f"Disk Final Decode fps is {_mfps}, export requested {_nfps} "
-                f"(差异>0.5fps, 请把 Final Decode 节点 fps 与渲染帧率对齐)."
+                f"(differs by more than 0.5fps; align the Final Decode node fps with the render fps)."
             )
         if abs(_mfps - _nfps) > 1e-6:
             # v14.442: 节点 fps(如手填 24.336) 与 manifest 记录的真实渲染帧率(24.0)
             # 小差异不再抛错阻断导出 —— 音画以 manifest 渲染帧率为准, 采用 _mfps。
-            print(f"[H3 Final Decode] fps 小差异: 节点={_nfps} vs manifest渲染={_mfps}, "
-                  f"采用 manifest 渲染帧率(音画以渲染为准)")
+            print(f"[H3 Final Decode] small fps difference: node={_nfps} vs manifest={_mfps}, "
+                  f"using the manifest render fps (audio and video follow the render)")
             fps = _mfps
         segments = [dict(x) for x in manifest.get("segments", [])]
         if not segments:

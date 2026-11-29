@@ -27,14 +27,14 @@ def _video_from_latent(latent):
     if isinstance(latent, dict):
         latent = latent.get("samples")
     if latent is None:
-        raise ValueError("潜空间为空")
+        raise ValueError("latent is empty")
     samples = getattr(latent, "samples", latent)
     if isinstance(samples, torch.Tensor):
         return samples
     tensors = getattr(samples, "tensors", None)
     if tensors:
         return tensors[0]
-    raise ValueError("无法从潜空间取出视频张量")
+    raise ValueError("cannot extract a video tensor from the latent")
 
 
 def _target_hw(latent):
@@ -43,7 +43,7 @@ def _target_hw(latent):
         return int(v.shape[3]), int(v.shape[4])
     if v.ndim == 4:
         return int(v.shape[2]), int(v.shape[3])
-    raise ValueError("不认识的潜空间维度：%s" % (tuple(v.shape),))
+    raise ValueError("unrecognized latent dimensions: %s" % (tuple(v.shape),))
 
 
 def guard_conditioning(cond, latent, verbose=True):

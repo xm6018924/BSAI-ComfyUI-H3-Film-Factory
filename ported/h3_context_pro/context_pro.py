@@ -746,7 +746,7 @@ def _tail_audio_latent(audio_vae, waveform, sample_rate, frames):
         need = length - (length % hop)
     if need < hop:
         raise ValueError(
-            "h3_motion_context: 音频上下文窗口为空（可用音频不足 %d 样本）。"
+            "h3_motion_context: audio context window is empty (fewer than %d samples available)."
             % hop)
     z = audio_vae.encode(waveform[:1, ..., length - need:].movedim(1, -1))
     if z.ndim == 3:
@@ -766,7 +766,7 @@ def _video_from_latent(latent):
         if candidate.ndim == 5 and candidate.shape[1] == 24:
             return candidate
     raise ValueError(
-        "h3_motion_context: 未找到 24 通道的 5D 视频流，流形状=%s。"
+        "h3_motion_context: no 24-channel 5D video stream found; stream shapes=%s."
         % ([tuple(p.shape) for p in parts],))
 
 
@@ -783,15 +783,15 @@ def _split_av_streams(latent):
             audio = part
     if video is None:
         raise ValueError(
-            "h3_motion_context: 未找到 24 通道的 5D 视频流，流形状=%s。"
+            "h3_motion_context: no 24-channel 5D video stream found; stream shapes=%s."
             % ([tuple(p.shape) for p in parts],))
     if audio is None:
         raise ValueError(
-            "h3_motion_context: AV 潜空间缺少音频流，请连接 H3 采样器的输出。")
+            "h3_motion_context: the AV latent has no audio stream; connect the H3 sampler output.")
     if audio.ndim == 3:  # 未批量化 [C,2,T]
         audio = audio.unsqueeze(0)
     if audio.ndim != 4:
-        raise ValueError("h3_motion_context: 期望音频潜空间为 [B,C,2,T]，实际为 %s。"
+        raise ValueError("h3_motion_context: expected an audio latent of [B,C,2,T], got %s."
                          % (tuple(audio.shape),))
     return video, audio
 
@@ -917,7 +917,7 @@ def _audio_tail_from_latent(latent, a_frames):
     if rt > total_t:
         rt = total_t
     if rt < 1:
-        raise ValueError("h3_motion_context: 音频上下文窗口为空")
+        raise ValueError("h3_motion_context: audio context window is empty")
     tail = audio[:1, ..., total_t - rt:].clone()
     return tail, rt
 
@@ -932,8 +932,8 @@ def _silence_audio_latent(audio_vae, audio_t):
         z = z.unsqueeze(0)
     if int(z.shape[-1]) != int(audio_t):
         raise ValueError(
-            "h3_motion_context: 静音编码得到 %d 步音频潜空间，期望 %d 步。"
-            "audio_vae 端口连接的是 H3 音频 VAE 吗？"
+            "h3_motion_context: silent audio encoded to %d latent steps, expected %d."
+            "Is the audio_vae port wired to an H3 audio VAE?"
             % (int(z.shape[-1]), int(audio_t)))
     return z[:1].clone()
 
@@ -1003,8 +1003,8 @@ def _read_st_media(path, clip_index=None):
     data = _st_load(path)
     if "video" not in data or "audio" not in data:
         raise ValueError(
-            "h3_motion_context: %s 不是「H3 运动裁剪」保存的上下文媒体文件"
-            "（缺少 video/audio 数据）。" % path)
+            "h3_motion_context: %s is not a context media file saved by H3 Motion Trim"
+            " (video/audio data is missing)." % path)
     video = data["video"]
     # 与主路径一致：4D [T,H,W,3] 即帧序列本身，只有 5D [B,T,H,W,3] 才去批维
     if video.ndim == 5:
@@ -1013,8 +1013,8 @@ def _read_st_media(path, clip_index=None):
         video = video[None]
     if video.dtype != torch.uint8:
         raise ValueError(
-            "h3_motion_context: %s 是旧版潜空间格式（latent）。请用新版"
-            "「H3 运动裁剪」重新生成分段媒体文件。" % path)
+            "h3_motion_context: %s is the legacy latent format; regenerate the segment with the new "
+            "H3 Motion Trim node." % path)
     video = _cap_longest_side(video)  # 解码即统一缩放（超上限才缩）
     pixels = video.float().div_(255.0)
     wave = data["audio"]
@@ -1052,7 +1052,7 @@ def _read_mp4(path, clip_index=None):
         video_stream = next((s for s in container.streams if s.type == "video"), None)
         audio_stream = next((s for s in container.streams if s.type == "audio"), None)
         if video_stream is None:
-            raise ValueError("h3_motion_context: %s 内没有视频轨。" % path)
+            raise ValueError("h3_motion_context: %s has no video track." % path)
         resampler = None
         if audio_stream is not None:
             sample_rate = int(audio_stream.codec_context.sample_rate or 48000)
@@ -1083,7 +1083,7 @@ def _read_mp4(path, clip_index=None):
     finally:
         container.close()
     if not video_frames:
-        raise ValueError("h3_motion_context: %s 未解码到任何视频帧。" % path)
+        raise ValueError("h3_motion_context: %s decoded to zero video frames." % path)
     pixels = torch.stack(video_frames, 0).float().div_(255.0)
     waveform = None
     if audio_parts:
@@ -1106,7 +1106,7 @@ def _load_context_media(storage_dir, clip_index=1):
     try:
         idx = int(clip_index)
     except (TypeError, ValueError):
-        raise ValueError("h3_motion_context: 片段序号必须是整数，得到 %r"
+        raise ValueError("h3_motion_context: clip_index must be an integer, got %r"
                          % (clip_index,))
     if idx == 0:
         return {CONTEXT_EMPTY_MARKER: True,
@@ -1187,7 +1187,7 @@ def _load_context_latent(storage_dir, clip_index=1, manual_upload=""):
     try:
         idx = int(clip_index)
     except (TypeError, ValueError):
-        raise ValueError("h3_motion_context: 片段序号必须是整数，得到 %r"
+        raise ValueError("h3_motion_context: clip_index must be an integer, got %r"
                          % (clip_index,))
     if idx == 0:
         return {"samples": [], CONTEXT_EMPTY_MARKER: True,
@@ -1449,24 +1449,28 @@ class H3ContextInjectPro:
                 "context_latent": ("LATENT", {"tooltip": "Context latent port (latent mode)."}),
                 "manual_upload": ("STRING", {"tooltip": "Manual upload path (upload mode)."}),
                 "transition_margin": ("INT", {"default": 0, "min": 0, "max": 9999, "tooltip": "Transition margin in frames."}),
-                # Legacy Chinese input-key aliases: registered as optional inputs so
-                # old saved workflows that serialize these keys still deliver values.
+                # Legacy input-key aliases: registered as optional inputs so old
+                # saved workflows that serialize these keys still deliver values.
                 # The entry point normalizes them onto the English internal names.
-                "条件化": ("CONDITIONING", {}),
-                "潜空间": ("LATENT", {}),
-                "衔接模式": (["视频图像", "潜空间"], {}),
-                "模式": (["上传", "端口", "自动索引"], {}),
-                "启用上下文": ("BOOLEAN", {}),
-                "存储位置": ("STRING", {}),
-                "片段序号": ("INT", {}),
-                "上下文长度": (["5", "22"], {}),
-                "音频上下文长度": (["5", "22"], {}),
-                "原音频": ("AUDIO", {}),
-                "上下文图像": ("IMAGE", {}),
-                "上下文音频": ("AUDIO", {}),
-                "上下文潜空间": ("LATENT", {}),
-                "手动上传": ("STRING", {}),
-                "衔接余量": ("INT", {}),
+                # UI labels and combo values are English; legacy Chinese values are
+                # mapped in _normalize_inputs before any branch uses them.
+                "条件化": ("CONDITIONING", {"display_name": "Conditioning (legacy)"}),
+                "潜空间": ("LATENT", {"display_name": "Latent (legacy)"}),
+                "衔接模式": (["video_image", "latent"],
+                          {"display_name": "Transition mode (legacy)"}),
+                "模式": (["upload", "port", "auto_index"],
+                       {"display_name": "Mode (legacy)"}),
+                "启用上下文": ("BOOLEAN", {"display_name": "Enable context (legacy)"}),
+                "存储位置": ("STRING", {"display_name": "Storage folder (legacy)"}),
+                "片段序号": ("INT", {"display_name": "Clip index (legacy)"}),
+                "上下文长度": (["5", "22"], {"display_name": "Context length (legacy)"}),
+                "音频上下文长度": (["5", "22"], {"display_name": "Audio context length (legacy)"}),
+                "原音频": ("AUDIO", {"display_name": "Original audio (legacy)"}),
+                "上下文图像": ("IMAGE", {"display_name": "Context image (legacy)"}),
+                "上下文音频": ("AUDIO", {"display_name": "Context audio (legacy)"}),
+                "上下文潜空间": ("LATENT", {"display_name": "Context latent (legacy)"}),
+                "手动上传": ("STRING", {"display_name": "Manual upload (legacy)"}),
+                "衔接余量": ("INT", {"display_name": "Transition margin (legacy)"}),
             },
         }
 
@@ -1553,8 +1557,8 @@ class H3ContextInjectPro:
                     d.pop("minimax_refs", None)
             cleaned.append([c, d])
         if dropped_kf or dropped_ref:
-            print("[H3 上下文注入] 几何守卫：剔除 %d 个网格不匹配的关键帧、%d 个无法提供张量的引用块"
-                  "（条件化残留与本次潜空间 %dx%d 不一致）" % (dropped_kf, dropped_ref, tw, th), flush=True)
+            print("[H3 Context Inject] geometry guard: dropped %d keyframes on a mismatched grid and %d reference blocks without a tensor"
+                  " (left-over conditioning does not match this %dx%d latent)" % (dropped_kf, dropped_ref, tw, th), flush=True)
         return cleaned, dropped_kf, dropped_ref
 
     def apply(self, conditioning, latent, enable_context=True, mode="auto_index",
@@ -1576,7 +1580,7 @@ class H3ContextInjectPro:
         context_image = kwargs.get("context_image", None)
         context_audio = kwargs.get("context_audio", None)
         if transition_mode == "latent":
-            raise ValueError("V2 节点仅支持「视频图像」衔接模式")
+            raise ValueError("V2 nodes only support the video_image transition mode")
         # 注入前先剔除网格不匹配的关键帧/引用块，避免模型打包行数错位
         conditioning, _, _ = self._guard_cond_geometry(conditioning, latent)
         # 引导窗口与音频窗口的请求值；无上下文/直通路径下，尾段保存长度
@@ -1594,16 +1598,16 @@ class H3ContextInjectPro:
         if mode == "upload":
             if not (manual_upload or "").strip():
                 raise ValueError(
-                    "h3_motion_context: 「上传」模式下需先通过「上传上下文」"
-                    "按钮上传媒体文件（.mp4），或填写「手动上传」路径。")
+                    "h3_motion_context: in upload mode, upload the context media first with the Upload Context "
+                    "button (.mp4), or fill in the manual_upload path.")
             media = _load_media_file(_resolve_manual_media_path(manual_upload),
                                      clip_index=None)
-            hint = "已上传上下文文件"
+            hint = "context file uploaded"
         elif mode == "port":
             if context_image is None:
                 raise ValueError(
-                    "h3_motion_context: 「端口」模式下「上下文图像」"
-                    "端口必须连接。")
+                    "h3_motion_context: in port mode the context_image "
+                    "port must be connected.")
             waveform = None
             sample_rate = 32000
             if isinstance(context_audio, dict):
@@ -1611,7 +1615,7 @@ class H3ContextInjectPro:
                 sample_rate = int(context_audio.get("sample_rate", 32000))
             media = {"pixels": context_image, "waveform": waveform,
                      "sample_rate": sample_rate}
-            hint = "已关联上下文"
+            hint = "context linked"
         else:  # 自动索引
             media = _load_context_media(storage_dir, clip_index)
             if media.get(CONTEXT_EMPTY_MARKER):
@@ -1653,11 +1657,11 @@ class H3ContextInjectPro:
         g = _snap_guide_frames(min(g_req, available))
         if g < 5:
             raise ValueError(
-                "h3_motion_context: 上下文媒体仅有 %d 帧画面，至少需要 5 帧"
-                "才能固定引导。" % available)
+                "h3_motion_context: the context media has only %d frames; at least 5 are required "
+                "to fix the guide." % available)
         if g > frame_count:
             raise ValueError(
-                "h3_motion_context: 引导片段 %d 帧超出本片段总长 %d 帧。"
+                "h3_motion_context: the %d-frame guide exceeds this clip's %d frames."
                 % (g, frame_count))
 
         # 引导帧：取尾部 g 帧，按官方 Add Guide 同款 center 裁剪缩放到
@@ -1666,27 +1670,27 @@ class H3ContextInjectPro:
         guide = _resize_guide(pixels[available - g:], width, height)
         if width % 16 or height % 16:
             raise ValueError(
-                "h3_motion_context: 本片段分辨率 %dx%d 不是 16 的倍数，无法"
-                "编码引导。请调整工作流的目标分辨率。"
+                "h3_motion_context: this clip resolution %dx%d is not a multiple of 16; the guide "
+                "cannot be encoded. Change the target resolution of the workflow."
                 % (width, height))
         if VAE is None:
             raise ValueError(
-                "h3_motion_context: 「视频图像」衔接模式需要连接 VAE（H3 视频"
-                "VAE）以编码引导画面；若要跳过解码/重编码请把「衔接模式」"
-                "改为「潜空间」。")
+                "h3_motion_context: video_image mode needs a VAE (H3 video "
+                "VAE) to encode the guide picture; to skip decode/re-encode set transition_mode "
+                "to latent.")
         try:
             keyframe = {"resolved_frame_index": 0,
                         "latent": _encode_guide_color_neutral(
                             VAE, guide, width, height, g)}
         except RuntimeError as e:
             raise RuntimeError(
-                "h3_motion_context: VAE 编码引导片段失败。\n"
-                "  引导帧形状 guide=%s（g=%d 帧, 目标分辨率 %dx%d）\n"
-                "  本片段视频潜空间形状=%s（像素 %dx%d, 共 %d 帧）\n"
-                "  原始错误：%s\n"
-                "请检查「H3 运动上下文」的「潜空间」是否接自 H3 采样器输出、"
-                "上下文的画面分辨率是否与片段一致（不一致时按本片段分辨率"
-                "缩放）。"
+                "h3_motion_context: VAE failed to encode the guide segment.\n"
+                "  guide frame shape=%s (g=%d frames, target resolution %dx%d)\n"
+                "  this clip video latent shape=%s (pixels %dx%d, %d frames total)\n"
+                "  original error: %s\n"
+                "Check that the H3 Motion Context latent input comes from the H3 sampler output "
+                "and that the context picture resolution matches the clip (it is scaled to the clip resolution "
+                "when it differs)."
                 % (tuple(guide.shape), g, width, height,
                    tuple(video.shape), width, height, frame_count, e))
 
@@ -1696,14 +1700,14 @@ class H3ContextInjectPro:
         if a_req > 0:
             if waveform is None or int(waveform.shape[-1]) < 1:
                 raise ValueError(
-                    "h3_motion_context: 「音频上下文长度」大于 0，但当前"
-                    "上下文%s无音频可用。「端口」模式需连接「上下文音频」，"
-                    "或把「音频上下文长度」设为 0。"
-                    % ("" if mode == "port" else "文件"))
+                    "h3_motion_context: audio_context_length is above 0 but the current "
+                    "context%s has no audio. Port mode needs context_audio connected, "
+                    "or set audio_context_length to 0."
+                    % ("" if mode == "port" else " file"))
             if audio_vae is None:
                 raise ValueError(
-                    "h3_motion_context: 「音频上下文长度」大于 0 时需连接 "
-                    "audio_vae（H3 音频 VAE）。")
+                    "h3_motion_context: audio_context_length above 0 requires "
+                    "audio_vae (the H3 audio VAE).")
             if waveform.ndim == 2:
                 waveform = waveform[None]
             sr = int(media.get("sample_rate") or 32000)
@@ -1714,8 +1718,8 @@ class H3ContextInjectPro:
             a = min(a_req, int(avail_frames), g)
             if a < 1:
                 raise ValueError(
-                    "h3_motion_context: 上下文音频可用时长不足 1 帧，无法固定"
-                    "音频引导。")
+                    "h3_motion_context: the context audio is shorter than one frame; the audio guide "
+                    "cannot be fixed.")
             z = _tail_audio_latent(audio_vae, waveform, sr, a)
             if track_steps is not None and int(z.shape[-1]) > track_steps:
                 z = z[..., :track_steps].clone()
@@ -1726,8 +1730,8 @@ class H3ContextInjectPro:
         cut = max(g, a)
         if cut >= frame_count:
             raise ValueError(
-                "h3_motion_context: 裁剪量 %d 帧达到/超过本片段总长 %d 帧。"
-                "请减小「上下文长度」或「音频上下文长度」。"
+                "h3_motion_context: the %d-frame trim reaches or exceeds this clip's %d frames."
+                "Reduce context_length or audio_context_length."
                 % (cut, frame_count))
 
         # 追加进正向条件化（与官方 Add Guide 相同：读取已有列表、追加、
@@ -1750,9 +1754,9 @@ class H3ContextInjectPro:
         # Legacy Chinese VALUES are accepted here so graphs saved before the
         # dropdowns were translated still validate; they are normalized in
         # `apply()` via `_normalize_inputs`.
-        if transition_mode not in ("video_image", "latent", "视频图像", "潜空间"):
+        if transition_mode not in ("video_image", "latent"):
             return "transition_mode must be video_image or latent (got %r)" % (transition_mode,)
-        if mode not in ("upload", "port", "auto_index", "上传", "端口", "自动索引"):
+        if mode not in ("upload", "port", "auto_index"):
             return "mode must be upload, port or auto_index (got %r)" % (mode,)
         return True
 
@@ -1772,14 +1776,14 @@ class H3ContextInjectPro:
         if mode == "upload":
             if not (manual_upload or "").strip():
                 raise ValueError(
-                    "h3_motion_context: 「上传」模式下需先通过「上传上下文」"
-                    "按钮上传 .safetensors 潜空间文件，或填写「手动上传」路径。")
+                    "h3_motion_context: in upload mode, upload the latent first with the Upload Context "
+                    "button (.safetensors latent), or fill in the manual_upload path.")
             context_latent = _load_context_latent(storage_dir, clip_index, manual_upload)
         elif mode == "port":
             if context_latent is None:
                 raise ValueError(
-                    "h3_motion_context: 「端口」模式下「上下文潜空间」"
-                    "端口必须连接。")
+                    "h3_motion_context: in port mode the context_latent "
+                    "port must be connected.")
         else:  # 自动索引
             context_latent = _load_context_latent(storage_dir, clip_index, "")
         # 第一个片段：上下文潜空间带空标记（片段序号 0 / 文件未找到），
@@ -1811,15 +1815,15 @@ class H3ContextInjectPro:
         _ensure_layout_patch()
         if int(src_video.shape[1]) != int(video.shape[1]):
             raise ValueError(
-                "h3_motion_context: 上下文潜空间有 %d 个通道，本片段有 %d 个。"
-                "它并非同一模型的 H3 视频潜空间。"
+                "h3_motion_context: the context latent has %d channels, this clip has %d."
+                "It is not an H3 video latent from the same model."
                 % (int(src_video.shape[1]), int(video.shape[1])))
 
         available = _pixel_frames(int(src_video.shape[2]))
         n = min(int(context_length), available)
         if n < 5:
             raise ValueError(
-                "h3_motion_context: 上下文潜空间仅有 %d 帧，不足最小引导窗 5 帧。"
+                "h3_motion_context: the context latent has only %d frames; the minimum guide window is 5."
                 % available)
         # 切片前对齐到整组网格，使切出的帧正好是整 VRF 组覆盖的帧
         n = next((g for g in VIDEO_RUN_GRID if g <= n), 0)
@@ -1831,23 +1835,23 @@ class H3ContextInjectPro:
                             if g <= max(n, int(audio_context_length), n + margin)), 0)
         if trim_frames < 5:
             raise RuntimeError(
-                "h3_motion_context: 无法从 VIDEO_RUN_GRID 选出裁剪长度，"
-                "请检查节点实现是否与 H3 VAE 匹配。")
+                "h3_motion_context: no trim length can be chosen from VIDEO_RUN_GRID;"
+                "check that the node matches this H3 VAE.")
 
         if n >= frame_count:
             raise ValueError(
-                "h3_motion_context: 要把 %d 帧锚定进一个只有 %d 帧的片段，"
-                "锚定窗必须远小于片段总长。" % (n, frame_count))
+                "h3_motion_context: cannot anchor %d frames into a clip with only %d frames;"
+                "the anchor window must be far shorter than the clip." % (n, frame_count))
         if trim_frames >= frame_count:
             raise ValueError(
-                "h3_motion_context: 衔接余量使裁剪量 %d 帧达到/超过本片段总长 "
-                "%d 帧。请减小「衔接余量」或「潜空间上下文长度」。"
+                "h3_motion_context: transition_margin makes the %d-frame trim reach or exceed this clip's "
+                "%d frames. Reduce transition_margin or the latent context length."
                 % (trim_frames, frame_count))
         if _steps_for_frames(n) is None:
             # 节点提供的窗口都是完整步数，到达这里说明网格变了
             raise RuntimeError(
-                "h3_motion_context: %d 帧窗口不是整数个潜空间步。"
-                "VIDEO_RUN_GRID 已与 VAE 不匹配；拒绝渲染以避免接缝错位。" % n)
+                "h3_motion_context: the %d-frame window is not a whole number of latent steps."
+                "VIDEO_RUN_GRID no longer matches this VAE; rendering is refused to avoid seam misalignment." % n)
 
         blocks, offsets, covered = _video_tail_from_latent(context_latent, n)
         span = covered
@@ -1900,7 +1904,7 @@ class H3ContextInjectPro:
         clip_idx = (context_latent.get(CONTEXT_CLIP_INDEX_KEY)
                     if isinstance(context_latent, dict) else None)
         hint = (("linked clip %s file" % clip_idx) if clip_idx is not None
-                else "已关联上下文")
+                else "context linked")
         if audio_silent:
             hint += ", audio context = silence"
         return {"result": (out, trim_str, out_audio, int(context_length)), "ui": {"h3_hint": hint}}
@@ -1920,7 +1924,7 @@ class H3ContextInjectPro:
         if mode == "port":
             return 0
         return _context_latent_fingerprint(storage_dir, clip_index, manual_upload,
-                                           latent_mode=(transition_mode == "潜空间"))
+                                           latent_mode=(transition_mode == "latent"))
 
 
 # ============================================================================
@@ -2011,13 +2015,15 @@ class H3ContextTrimPro:
                                "context node V2. Output as-is and feed to the VHS video "
                                "composite audio input."}),
                 # Legacy Chinese input-key aliases, optional, for old saved workflows.
-                "潜空间": ("LATENT", {}),
-                "衔接模式": (["视频图像", "解码模式", "潜空间"], {}),
-                "片段序号": ("INT", {}),
-                "保存到本地": ("BOOLEAN", {}),
-                "存储位置": ("STRING", {}),
-                "裁剪帧数": ("STRING", {"forceInput": True}),
-                "原音频": ("AUDIO", {}),
+                "潜空间": ("LATENT", {"display_name": "Latent (legacy)"}),
+                "衔接模式": (["video_image", "decode", "latent"],
+                          {"display_name": "Transition mode (legacy)"}),
+                "片段序号": ("INT", {"display_name": "Clip index (legacy)"}),
+                "保存到本地": ("BOOLEAN", {"display_name": "Save locally (legacy)"}),
+                "存储位置": ("STRING", {"display_name": "Storage folder (legacy)"}),
+                "裁剪帧数": ("STRING", {"forceInput": True,
+                                     "display_name": "Trim frames (legacy)"}),
+                "原音频": ("AUDIO", {"display_name": "Original audio (legacy)"}),
             },
         }
 
@@ -2040,7 +2046,7 @@ class H3ContextTrimPro:
     def VALIDATE_INPUTS(cls, transition_mode="video_image", **kwargs):
         # Legacy Chinese VALUES stay valid for graphs saved before the translation.
         if transition_mode not in ("video_image", "decode", "latent",
-                                   "视频图像", "解码模式", "潜空间"):
+                                   "video_image", "decode", "latent"):
             return ("transition_mode must be video_image, decode or latent (got %r)"
                     % (transition_mode,))
         return True
@@ -2061,14 +2067,14 @@ class H3ContextTrimPro:
                                       save_local, storage_dir, original_audio),)
         if VAE is None:
             raise ValueError(
-                "h3_motion_context: 「视频图像」衔接模式需要连接 VAE（H3 视频"
-                "VAE）以解码 AV 潜空间；若要直接裁切潜空间请把「衔接模式」"
-                "改为「潜空间」。")
+                "h3_motion_context: video_image mode needs a VAE (H3 video VAE) "
+                "to decode the AV latent; to slice the latent directly set "
+                "transition_mode to latent.")
         if audio_vae is None:
             raise ValueError(
-                "h3_motion_context: 「视频图像」衔接模式需要连接 audio_vae"
-                "（H3 音频 VAE）以解码音频流；若要直接裁切潜空间请把"
-                "「衔接模式」改为「潜空间」。")
+                "h3_motion_context: video_image mode needs audio_vae "
+                "(the H3 audio VAE) to decode the audio stream; to slice the latent "
+                "directly set transition_mode to latent.")
         # 「解码模式」：只走「视频图像」的解码段，不裁头、不存盘。前端在此模式已移除
         # 「裁剪帧数」输入端口并隐藏「片段序号」「保存到本地」「存储位置」，故这里
         # 不读这些参数，原样输出整段图像+音频。
@@ -2476,10 +2482,10 @@ async def _yuan_h3_motion_upload_latent(request):
         if not os.path.basename(file_path).lower().endswith(
                 (".mp4", ".safetensors")):
             return web.json_response(
-                {"error": "仅支持 .mp4 上下文媒体文件（兼容旧版 .safetensors）"},
+                {"error": "only .mp4 context media is supported (legacy .safetensors is accepted)"},
                 status=400)
         if not os.path.realpath(file_path).startswith(os.path.realpath(upload_dir)):
-            return web.json_response({"error": "无效的文件名"}, status=400)
+            return web.json_response({"error": "invalid file name"}, status=400)
         return None
 
     def _response_name(stored):
@@ -2496,18 +2502,24 @@ async def _yuan_h3_motion_upload_latent(request):
 def _resolve_manual_media_path(manual_upload):
     """解析「手动上传」媒体路径为绝对路径（空输入返回 None）。
 
-    支持 input:/output:/temp: 前缀与绝对路径；无前缀时依次在 input、output 目录查找。
+    只接受 ComfyUI input/output/temp 目录内的文件：支持 input:/output:/temp:
+    前缀，无前缀时依次在这三个目录下查找；绝对路径、网络共享与 `..` 一律拒绝，
+    解析出的 realpath 还必须落在上述目录内。
     """
     p = (manual_upload or "").strip().strip('"').strip("'")
     if not p:
         return None
-    candidates = []
-    matched = False
+    roots = []
     for prefix, base in (
         ("input:", folder_paths.get_input_directory()),
         ("output:", folder_paths.get_output_directory()),
         ("temp:", folder_paths.get_temp_directory()),
     ):
+        if base:
+            roots.append((prefix, os.path.realpath(base)))
+    candidates = []
+    matched = False
+    for prefix, base in roots:
         if p.startswith(prefix):
             rest = p[len(prefix):].lstrip("/\\")
             reason = _unsafe_path_text(rest)
@@ -2523,19 +2535,29 @@ def _resolve_manual_media_path(manual_upload):
             raise ValueError(
                 "h3_motion_context: manual_upload refused: %s (%r)" % (reason, p))
         if os.path.isabs(p):
-            candidates.append(p)
-        else:
-            candidates.append(os.path.join(
-                folder_paths.get_input_directory(), p))
-            candidates.append(os.path.join(
-                folder_paths.get_output_directory(), p))
+            raise ValueError(
+                "h3_motion_context: manual_upload refused: absolute paths are not "
+                "allowed; use input:/output:/temp: or a file name (%r)" % p)
+        for _prefix, base in roots:
+            candidates.append(os.path.join(base, p))
+    roots_only = [base for _prefix, base in roots]
     for c in candidates:
-        if os.path.isfile(c):
-            return c
+        full = os.path.realpath(c)
+        if not os.path.isfile(full):
+            continue
+        for base in roots_only:
+            try:
+                if os.path.commonpath([base, full]) == base:
+                    return full
+            except ValueError:
+                continue
+        raise ValueError(
+            "h3_motion_context: manual_upload refused: %r is outside the input, "
+            "output and temp directories" % p)
     raise FileNotFoundError(
-        "h3_motion_context: 手动上传的媒体文件未找到：%r"
-        "（支持 input:/output:/temp: 前缀、绝对路径；无前缀时在 input 与"
-        " output 目录下查找）。" % p)
+        "h3_motion_context: manual upload media not found: %r "
+        "(use the input:/output:/temp: prefix, or a file name under input, "
+        "output or temp)." % p)
 
 
 NODE_CLASS_MAPPINGS = {

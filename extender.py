@@ -18141,18 +18141,18 @@ class BSAIH3FilmFactory:
                     )
             except Exception as _rc_plan_err:
                 raise RuntimeError(
-                    f"[{_rp_tag}] 替换计划构建异常，本档中止（不会退回普通渲染）："
+                    f"[{_rp_tag}] replace plan build failed; this clip is aborted (no fallback render):"
                     f"{type(_rc_plan_err).__name__}: {_rc_plan_err}") from _rc_plan_err
             # v14.336: 计划为空 = 没有 @视频N / 资产库里没有该视频 → 本档直接中止。
             # 以前这里是"print 后回退普通渲染"，实测会带着 lip_audio 把分镜拉成
             # 200s 级长段再 OOM（渲染几十分钟才炸），静默降级比报错代价大得多。
             if _recast_plan is None:
                 raise RuntimeError(
-                    f"[{_rp_tag}] 本档（{_rp_mode}）无法建立替换计划：\n"
-                    "  1) 分镜提示词里必须出现 @视频N（例：@图1 替换 @视频1 里的主持人）；\n"
-                    "  2) 资产库 Videos 位要上传对应的源视频（文件在 input/bsai_assets/videos/）；\n"
-                    "  3) 参考图放资产库 Images 位，用 @图N 指定「谁换成谁」。\n"
-                    "修正后重新运行即可；本次已中止，不会退回普通渲染（那会把单段撑到 OOM）。")
+                    f"[{_rp_tag}] clip ({_rp_mode}) cannot build a replace plan:\n"
+                    "  1) the storyboard prompt must name @videoN (example: @img1 replaces the host in @video1);\n"
+                    "  2) upload the matching source video to the Asset Library Videos slot (files live in input/bsai_assets/videos/);\n"
+                    "  3) put reference images in the Asset Library Images slot and use @imgN to say who replaces whom.\n"
+                    "Fix these and run again; this run is aborted and will not fall back to a plain render (which stretches one segment until OOM).")
             if _recast_plan is not None:
                 # 替换档会自动追加 CLIP；clip_ref_plans 按原始 len(clips) 构建，
                 # 不同步扩展会在渲染循环里越界（与 v14.189 对口型自动续段同源问题）。
@@ -19146,13 +19146,13 @@ class BSAIH3FilmFactory:
             if lip_audio_segments is not None:
                 if i >= len(lip_audio_segments) or lip_audio_segments[i] is None:
                     raise RuntimeError(
-                        f"[H3 LipSync] clip[{i+1}] 缺少对口型音频段（共 {len(lip_audio_segments)} 段，"
-                        f"当前 clip 索引 {i}）。请检查 lip_audio 时长是否覆盖全部 CLIP。"
+                        f"[H3 LipSync] clip[{i+1}] has no lip-sync audio segment ({len(lip_audio_segments)} segments,"
+                        f"current clip index {i}). Check that the lip_audio length covers every CLIP."
                     )
                 _clip_ref_audio = ref_audio  # 音色参考（可能为 None）
                 _seg_dur = int(lip_audio_segments[i]["waveform"].shape[-1]) / float(lip_audio_segments[i]["sample_rate"])
                 print(f"[H3 LipSync] clip[{i+1}] 对口型驱动音频段: {_seg_dur:.2f}s"
-                      + (f"，音色参考: 已连接" if ref_audio is not None else ""))
+                      + (f", voice reference: connected" if ref_audio is not None else ""))
             else:
                 _clip_ref_audio = ref_audio
 
@@ -19718,8 +19718,8 @@ class BSAIH3FilmFactory:
                     _rc_hw_tgt = (int(_rc_vt.shape[3]), int(_rc_vt.shape[4]))
                     if (int(_rc_v.shape[3]), int(_rc_v.shape[4])) != _rc_hw_tgt:
                         raise RuntimeError(
-                            f"源 latent 画布 {_rc_v.shape[3]}x{_rc_v.shape[4]} 与本次 "
-                            f"{_rc_hw_tgt[0]}x{_rc_hw_tgt[1]} 不一致（画布分辨率被其它档改写？）")
+                            f"source latent canvas {_rc_v.shape[3]}x{_rc_v.shape[4]} does not match the "
+                            f"{_rc_hw_tgt[0]}x{_rc_hw_tgt[1]} canvas of this run (was the canvas rewritten by another preset?)")
                     if _rc_at is not None:
                         if _rc_az is not None:
                             _rc_a = _rc_az.to(device=_rc_at.device, dtype=_rc_at.dtype)
@@ -19822,18 +19822,18 @@ class BSAIH3FilmFactory:
                                   f"(latent {_vg_video_block['latent_t']}×"
                                   f"{_vg_video_block['latent_h']}×"
                                   f"{_vg_video_block['latent_w']}), "
-                                  f"参考图 {len(_vg_blocks)} 个, 目标 latent 全噪, "
-                                  f"音频行{'锁源原声' if _vg_at is not None else '交还模型'}")
+                                  f"{len(_vg_blocks)} reference images, target latent fully noised, "
+                                  f"audio rows: {'source audio locked' if _vg_at is not None else 'handed back to the model'}")
                         except Exception as _vg_cond_err:
                             raise RuntimeError(
-                                f"Viggle cond video 注入失败: {type(_vg_cond_err).__name__}: "
+                                f"Viggle cond video injection failed: {type(_vg_cond_err).__name__}: "
                                 f"{_vg_cond_err}") from _vg_cond_err
                 except Exception as _rc_err:
                     # v14.336: 本段替换不了就别渲 —— 静默当普通分镜渲出来的是"没替换的片子"，
                     # 用户要等十几分钟到出片才发现，代价比直接报错大得多。
                     raise RuntimeError(
-                        f"[{_rp_clip_tag}] clip[{i+1}] 源片段编码/注入失败，本档中止"
-                        "（不退回普通渲染）："
+                        f"[{_rp_clip_tag}] clip[{i+1}] source clip encode/inject failed; this preset is aborted"
+                        " (no fallback render):"
                         f"{type(_rc_err).__name__}: {_rc_err}") from _rc_err
 
             # v2.119: lip_audio 注入 AV latent 音频区 + zero-denoise 锁定
@@ -20503,8 +20503,8 @@ class BSAIH3FilmFactory:
             # 均被跳过（生成开关关闭，或不在 clip_select 选择范围内）。
             raise RuntimeError(
                 "MiniMax H3 Extender: sequence produced no cache handle — "
-                "磁盘缓存为空且所有 CLIP 均被跳过。请开启至少一个 CLIP 的生成开关，"
-                "或调整 clip_select 范围后重试。"
+                "the disk cache is empty and every CLIP was skipped. Enable generation for at least one CLIP,"
+                "or widen clip_select and retry."
             )
 
         # Restore saved tail latents after selective re-rendering.

@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """MiniMax H3 full-reference prompt extraction and reference-to-video nodes."""
+import ntpath
+import os
 import re
 
 import numpy as np
@@ -7,6 +9,7 @@ import torch
 from PIL import Image
 
 import comfy.utils
+import folder_paths
 
 try:
     import cv2
@@ -84,6 +87,85 @@ def _asset_path(entry):
     return str(entry)
 
 
+_ASSET_KIND_DIRS = {"images": "images", "videos": "videos", "audios": "audios"}
+
+
+def _windows_rooted_text(value):
+    """True when Windows treats the text as rooted or as a network share."""
+    text = str(value or "").strip().replace("/", "\\")
+    if not text:
+        return False
+    drive, _tail = ntpath.splitdrive(text)
+    return bool(drive) or text.startswith("\\")
+
+
+def _unsafe_path_text(value):
+    """Reject empty, URL, network-share, drive-rooted and '..' text."""
+    text = str(value or "").strip()
+    if not text:
+        return True
+    if "://" in text:
+        return True
+    if _windows_rooted_text(text):
+        return True
+    return ".." in [p for p in text.replace("\\", "/").split("/")]
+
+
+def _asset_path_bases(kind):
+    """Directories an asset may live in: bsai_assets/<kind>/ then the input root."""
+    try:
+        input_dir = os.path.realpath(folder_paths.get_input_directory())
+    except Exception:
+        return []
+    sub = _ASSET_KIND_DIRS.get(str(kind), str(kind))
+    return [os.path.realpath(os.path.join(input_dir, "bsai_assets", sub)), input_dir]
+
+
+def _stays_under(path, bases):
+    try:
+        real = os.path.realpath(str(path))
+    except Exception:
+        return None
+    for base in bases:
+        try:
+            if os.path.commonpath([base, real]) == base and os.path.isfile(real):
+                return real
+        except (ValueError, OSError):
+            continue
+    return None
+
+
+def _resolve_asset_file(entry, kind, label=""):
+    """Resolve an asset-library entry to a path proven inside bsai_assets/<kind>
+    or the input root. URLs, network shares, drive-rooted text and '..' are
+    refused before any file call; an entry that cannot be proven safe returns
+    None so the caller skips it."""
+    name = ""
+    path = ""
+    if isinstance(entry, dict):
+        name = str(entry.get("name") or entry.get("filename") or "")
+        path = str(entry.get("path") or "")
+    elif entry is not None:
+        name = str(entry)
+        path = str(entry)
+
+    bases = _asset_path_bases(kind)
+    if not bases:
+        print("[BSAI Storyboard] %s refused: the input directory is unavailable" % (label or kind))
+        return None
+    if name and not _unsafe_path_text(name):
+        found = _stays_under(os.path.join(bases[0], name), bases)
+        if found:
+            return found
+    if path and not _unsafe_path_text(path):
+        found = _stays_under(path, bases)
+        if found:
+            return found
+    print("[BSAI Storyboard] %s refused: %r is not a file under input/bsai_assets"
+          % (label or kind, name or path))
+    return None
+
+
 def _find_asset(items, index):
     for item in items:
         if isinstance(item, dict) and item.get("index") == index:
@@ -102,7 +184,7 @@ def _picture_library_for_source_ids(asset_library, source_image_refs):
     for source_index, picture_index in sorted(source_image_refs.items(), key=lambda item: item[1]):
         entry = _find_asset(images, int(source_index))
         if entry is None:
-            raise ValueError(f"@图{source_index} has no matching image in the BSAI Asset Library.")
+            raise ValueError(f"@img{source_index} has no matching image in the BSAI Asset Library.")
         if isinstance(entry, dict):
             mapped = dict(entry)
             path = _asset_path(entry)
@@ -110,7 +192,7 @@ def _picture_library_for_source_ids(asset_library, source_image_refs):
             path = _asset_path(entry)
             mapped = {"path": path}
         if not path:
-            raise ValueError(f"@图{source_index} has no valid file path in the asset library.")
+            raise ValueError(f"@img{source_index} has no valid file path in the asset library.")
         mapped["index"] = int(picture_index)
         mapped_images.append(mapped)
     return {
@@ -130,7 +212,9 @@ def _video_source(index, library_videos, external_videos, external_audio):
         entry = _find_asset(library_videos, index)
         if entry is None:
             raise ValueError(f"<Video {index}> has no matching video in the BSAI Asset Library.")
-        path = _asset_path(entry)
+        path = _resolve_asset_file(entry, "videos", f"<Video {index}>")
+        if path is None:
+            return None
         return _load_video_frames(path), path, external_audio[index - 1]
 
     external_index = index - len(library_videos) - 1
@@ -190,14 +274,20 @@ def build_official_clip_refs(prompt, asset_library, ext_videos, ext_video_audios
         entry = _find_asset(images_library, number)
         if entry is None:
             raise ValueError(f"<Picture {number}> has no matching image in the BSAI Asset Library.")
-        ref_images[f"ref_image_{number - 1}"] = _load_image_tensor(_asset_path(entry))
+        path = _resolve_asset_file(entry, "images", f"<Picture {number}>")
+        if path is None:
+            continue
+        ref_images[f"ref_image_{number - 1}"] = _load_image_tensor(path)
 
     videos = {}
     video_sources = {}
     for number in range(1, (video_numbers[-1] if video_numbers else 0) + 1):
-        frames, path, soundtrack = _video_source(
+        source = _video_source(
             number, videos_library, ext_videos, ext_video_audios
         )
+        if source is None:
+            continue
+        frames, path, soundtrack = source
         videos[f"ref_video_{number - 1}"] = frames
         video_sources[number] = (path, soundtrack)
 
@@ -217,6 +307,8 @@ def build_official_clip_refs(prompt, asset_library, ext_videos, ext_video_audios
     for number in range(1, (audio_numbers[-1] if audio_numbers else 0) + 1):
         if number in audio_sources:
             video_number = audio_sources[number]
+            if video_number not in video_sources:
+                continue
             path, external_audio = video_sources[video_number]
             if external_audio is not None:
                 audio = external_audio
@@ -232,10 +324,13 @@ def build_official_clip_refs(prompt, asset_library, ext_videos, ext_video_audios
             else:
                 ref_audios[f"ref_audio_{number - 1}"] = audio
         else:
+            audio = None
             entry = _find_asset(audios_library, standalone_index + 1)
             if entry is not None:
-                audio = _load_audio(_asset_path(entry))
-            else:
+                path = _resolve_asset_file(entry, "audios", f"<Audio {number}>")
+                if path is not None:
+                    audio = _load_audio(path)
+            if audio is None:
                 external_index = standalone_index - len(audios_library)
                 if 0 <= external_index < len(ext_audios) and ext_audios[external_index] is not None:
                     audio = ext_audios[external_index]
@@ -384,11 +479,11 @@ class A_MiniMaxH3StoryboardRefVideo:
                 "audio_vae": ("VAE", {"tooltip": "MiniMax H3 audio VAE."}),
                 "prompt_source": (
                     "STRING",
-                    {"forceInput": True, "multiline": True, "tooltip": "Select the full six-section prompt by outer prompt_N markers; BSAI @图N asset source ids are converted to consecutive H3 reference labels in this segment."},
+                    {"forceInput": True, "multiline": True, "tooltip": "Select the full six-section prompt by outer prompt_N markers; BSAI @imgN asset source ids are converted to consecutive H3 reference labels in this segment."},
                 ),
                 "asset_library": (
                     "ASSET_LIBRARY",
-                    {"forceInput": True, "tooltip": "Connect the BSAI Asset Library. @图N looks up the image by source id, then maps to consecutive <Picture N> in first-appearance order; internal H3 numbering is independent of the source @图N."},
+                    {"forceInput": True, "tooltip": "Connect the BSAI Asset Library. @imgN (image N) looks up the image by source id, then maps to consecutive <Picture N> in first-appearance order; internal H3 numbering is independent of the source @imgN."},
                 ),
                 "width": ("INT", {"default": 480, "min": 32, "max": 4096, "step": 32}),
                 "height": ("INT", {"default": 832, "min": 32, "max": 4096, "step": 32}),
@@ -487,14 +582,14 @@ class A_MiniMaxH3StoryboardViewer:
             "required": {
                 "prompt_source": (
                     "STRING",
-                    {"forceInput": True, "multiline": True, "tooltip": "Split by prompt_N markers; supports BSAI @图N source ids and the six-section official prompt."},
+                    {"forceInput": True, "multiline": True, "tooltip": "Split by prompt_N markers; supports BSAI @imgN source ids and the six-section official prompt."},
                 ),
                 "expand": ("BOOLEAN", {"default": False, "tooltip": "Preview collapsed by default; the board expands segments individually or all at once."}),
             },
             "optional": {
                 "asset_library": (
                     "ASSET_LIBRARY",
-                    {"forceInput": False, "tooltip": "Show asset thumbnails indexed by source @图N or official <Picture N>/<Video N>."},
+                    {"forceInput": False, "tooltip": "Show asset thumbnails indexed by source @imgN or official <Picture N>/<Video N>."},
                 ),
                 "segment_marker": SEGMENT_MARKER_INPUT,
             },
