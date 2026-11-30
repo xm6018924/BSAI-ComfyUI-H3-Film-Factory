@@ -8421,18 +8421,31 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     # 变成 1/(1-σ)², 乘回后仍偏大 3.58 倍 —— DiT 在超幅 latent 上出图, 解码即整屏
                     # 8-16px latent 格彩色马赛克(实测 h3cache std 2.249, 同管线健康档 1.042)。
                     # 故此处只做"原样承接", 逆缩放由二采采样器入口的一次乘回抵消, 不再重复补。
-                    _r_noise = None
+                    # v14.532 (2026-11-30): 对齐参考工作流 #610 的真实语义。
+                    # SamplerCustomAdvanced 的 noise 输入不是摆设: KSAMPLER 入口必执行
+                    # noise_scaling(σ_cut, ε, latent) = (1-σ)·x + σ·ε。参考 #610 把
+                    # **一采那颗同一个 RandomNoise(#505)** 接到二采, 所以它做的是
+                    # "同一颗 ε 重新加回去" -> x + σ·ε, 这才是严格续跑;
+                    # 旧实现传空噪声, 入口退化成 (1-σ)·x = x, ε 被抹成 0, 二采从
+                    # "去噪后的均值"起跑而不是"真实半噪状态", 高频随机性被抽走 ->
+                    # 画面偏软偏平。env BSAI_H3_SPLIT_KEEP_EPS=0 可回退旧行为。
+                    _split_keep_eps = str(os.environ.get("BSAI_H3_SPLIT_KEEP_EPS", "1")).strip().lower() in ("1", "true", "on", "yes")
+                    if _split_keep_eps:
+                        _r_noise = comfy.sample.prepare_noise(samples, int(seed), None)
+                    else:
+                        _r_noise = None
                     _r_latent = {"samples": samples}
+                    _nd532 = "带一采同颗 ε" if _split_keep_eps else "空噪声(旧行为)"
                     try:
                         _sm418, _ = _ff_extract_members(samples)
                         _std418 = float(_sm418[0].float().std())
                         _cut418 = float(_r_sigmas[0])
-                        print("[H3 Extender] v14.418 BSAI6+2: 二采续算(不加噪) —— "
+                        print(f"[H3 Extender] v14.532 BSAI6+2: 二采续算({_nd532}) —— "
                               f"承接一采切点 σ={_cut418:.4f} 的断点 latent "
                               f"(断点 std={_std418:.3f}, 二采入口乘回 (1-σ) 后 ≈"
                               f"{_std418 * (1.0 - _cut418):.3f}), 不重复逆缩放", flush=True)
                     except Exception:
-                        print("[H3 Extender] v14.418 BSAI6+2: 二采续算(不加噪) —— "
+                        print(f"[H3 Extender] v14.532 BSAI6+2: 二采续算({_nd532}) —— "
                               f"承接一采切点 σ={float(_r_sigmas[0]):.4f} 的断点 latent, 不重复逆缩放",
                               flush=True)
                 else:
