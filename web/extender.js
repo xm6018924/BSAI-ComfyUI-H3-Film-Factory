@@ -7471,6 +7471,65 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
         quickBar.append(btn);
     }
 
+    // ── v14.535: 「2采预设 ①~④」一键档按钮组 ─────────────────────────────
+    // 来源: 参考流《BSAI电影工厂默认参数1采共用参数+4套不同参数的2采》。
+    // 四个档直接做成快捷栏独立按钮, 不必进 Pipeline 的 50 项长菜单里翻找。
+    // 每个按钮只写 render_pipeline 一个值, 具体采样参数由后端同名 _rp_mode
+    // 分支强制覆盖(与 Pipeline 下拉选档完全同一路径, 不会分叉出第二套口径)。
+    // 刻意不加入 master gate 的禁用列表: PIPE OFF 时也能点, 点下去自动把
+    // PIPE 切 ON —— 否则用户想用预设却先被门控挡住, 体验上就是"按钮点不动"。
+    const PRESET_TIERS = [
+        { id: "①", label: "6+2 高低噪", value: "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", title: "预设① 6+2 高低噪切分: 一条 8 步 beta 曲线在 step=6 处 SplitSigmas 切开, 一采跑 6 步高噪到切点, 3D latent 放大 x2(align 32), 二采续跑 2 步低噪, 共 8 NFE (对齐参考 #502/#610)" },
+        { id: "②", label: "lms 2步", value: "BSAI Standard 2nd Pass (lms low-sigma 2-step)", title: "预设② 标准 lms 二采: 一采 6 步高噪, 二采 lms 2 步低噪段 (对齐参考 #639, 二采使用另一颗 noise seed 重新加噪)" },
+        { id: "③", label: "euler 3步", value: "BSAI HD 2nd Pass (euler beta 3-step 0.55)", title: "预设③ 高清 euler 3 步二采: 一采 6 步 + 二采 euler 走 BasicScheduler(beta, 3, 0.55) 独立曲线(非切分尾段), 3D latent 放大 x2 (对齐参考 #676/#663)" },
+        { id: "④", label: "SelfLift 3+1", value: "BSAI SelfLift 3+1 2nd Pass (progressive euler)", title: "预设④ SelfLift-Avatar 3+1: 整条 4 步曲线(H3SigmaRefiner 1/0.7/cosine), transition_step=3 → 低清腿 3 步 + 高清腿 1 步 (对齐参考 #679/#672)" },
+    ];
+    const presetBtns = [];
+    const refreshPresets = () => {
+        const rpw = node.widgets.find((x) => x && x.name === "render_pipeline");
+        const cur = (rpw && rpw.value) || "";
+        for (const it of presetBtns) {
+            const on = cur === it.tier.value;
+            it.btn.style.background = on ? "rgba(79,70,229,.62)" : "rgba(49,46,129,.26)";
+            it.btn.style.boxShadow = on ? "0 0 0 1px #6366f1, 0 0 9px rgba(129,140,248,.6)" : "none";
+            it.sub.textContent = on ? "ON" : it.tier.label;
+            it.lab.style.color = on ? "#ffffff" : "#a5b4fc";
+            it.sub.style.color = on ? "#e0e7ff" : "#a5b4fc";
+        }
+    };
+    for (const tier of PRESET_TIERS) {
+        const btn = document.createElement("button");
+        btn.style.cssText = "font-size:9px;line-height:1.15;padding:3px 8px;border-radius:4px;cursor:pointer;display:flex;flex-direction:column;align-items:center;font-family:inherit;background:rgba(49,46,129,.26);border:1px solid #4338ca;border-left:3px solid #818cf8;transition:background .12s,box-shadow .12s;flex-shrink:0;";
+        const lab = document.createElement("span");
+        lab.textContent = "预设" + tier.id;
+        lab.style.cssText = "font-weight:700;color:#a5b4fc;white-space:nowrap;";
+        const sub = document.createElement("span");
+        sub.textContent = tier.label;
+        sub.style.cssText = "font-size:7px;color:#a5b4fc;opacity:.78;white-space:nowrap;";
+        btn.append(lab, sub);
+        btn.title = tier.title + "\n一键写入 render_pipeline 并自动把 PIPE 切 ON（后端同名档会再强制覆盖全部采样参数）。";
+        btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const rpw = node.widgets.find((x) => x && x.name === "render_pipeline");
+            if (!rpw) return;
+            rpw.value = tier.value;
+            if (typeof rpw.callback === "function") { try { rpw.callback(tier.value); } catch (e) {} }
+            // 配方档必须在 PIPE ON 下才生效(后端 _recipe_bypass 会跳过 OFF 状态的配方)
+            if (masterW && !masterW.value) {
+                masterW.value = true;
+                if (typeof masterW.callback === "function") { try { masterW.callback(true); } catch (e) {} }
+                try { refreshMaster(); } catch (e) {}
+            }
+            try { refreshPresets(); } catch (e) {}
+            try { updateHidden(node, runtime); } catch (e) {}
+            try { render(node, runtime); } catch (e) {}
+            try { node.setDirtyCanvas(true, true); } catch (e) {}
+        });
+        presetBtns.push({ btn, lab, sub, tier });
+        quickBar.append(btn);
+    }
+    refreshPresets();
+
     // ── v14.422 渲染管线总开关（Master switch，放在快捷条最前）──────────────
     // 默认 OFF：render_pipeline 全部配方档（Pipeline 下拉 / 直播带货 / 视频替换 /
     // Remix / Viggle 一键档）一律禁用，后端也跳过配方覆盖，只走参数区一采/二采
@@ -7512,6 +7571,7 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
         try { refreshLiveSell(); } catch (e) {}
         try { refreshVideoRecast(); } catch (e) {}
         try { refreshViggle(); } catch (e) {}
+        try { refreshPresets(); } catch (e) {}
     }
     masterBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
