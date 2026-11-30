@@ -7478,11 +7478,85 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     // 分支强制覆盖(与 Pipeline 下拉选档完全同一路径, 不会分叉出第二套口径)。
     // 刻意不加入 master gate 的禁用列表: PIPE OFF 时也能点, 点下去自动把
     // PIPE 切 ON —— 否则用户想用预设却先被门控挡住, 体验上就是"按钮点不动"。
+    // v14.536: 每档附一份 params, 点击时同步写进参数区 widget —— 用户看得到的
+    // 参数值与后端档位实际执行值一致, 不再出现"按钮选了档但参数区还是旧值"。
+    // 取值逐项照抄 extender.py 的同名 _rp_mode 分支:
+    //   ①15507 / ②15784 / ③15979 / ④16008。
+    // 注意 scheduler: 后端内部用 "bsai6plus2_high" 表示切分曲线, 但该值不在
+    // 前端 scheduler 枚举里(只有 simple/beta/karras/...), 写进去会让整个 prompt
+    // 被判非法枚举丢弃。所以 UI 统一写 "beta"(同一条 beta 曲线族), 切分由后端
+    // _bsai_6plus2_split 按档位自行完成 —— 显示与执行同源, 只是枚举名更保守。
+    const _PU3D = "minimax_h3_latent_upscaler_3d_fp32.pth";
     const PRESET_TIERS = [
-        { id: "①", label: "6+2 高低噪", value: "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", title: "预设① 6+2 高低噪切分: 一条 8 步 beta 曲线在 step=6 处 SplitSigmas 切开, 一采跑 6 步高噪到切点, 3D latent 放大 x2(align 32), 二采续跑 2 步低噪, 共 8 NFE (对齐参考 #502/#610)" },
-        { id: "②", label: "lms 2步", value: "BSAI Standard 2nd Pass (lms low-sigma 2-step)", title: "预设② 标准 lms 二采: 一采 6 步高噪, 二采 lms 2 步低噪段 (对齐参考 #639, 二采使用另一颗 noise seed 重新加噪)" },
-        { id: "③", label: "euler 3步", value: "BSAI HD 2nd Pass (euler beta 3-step 0.55)", title: "预设③ 高清 euler 3 步二采: 一采 6 步 + 二采 euler 走 BasicScheduler(beta, 3, 0.55) 独立曲线(非切分尾段), 3D latent 放大 x2 (对齐参考 #676/#663)" },
-        { id: "④", label: "SelfLift 3+1", value: "BSAI SelfLift 3+1 2nd Pass (progressive euler)", title: "预设④ SelfLift-Avatar 3+1: 整条 4 步曲线(H3SigmaRefiner 1/0.7/cosine), transition_step=3 → 低清腿 3 步 + 高清腿 1 步 (对齐参考 #679/#672)" },
+        {
+            id: "①", label: "6+2 高低噪",
+            value: "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)",
+            title: "预设① 6+2 高低噪切分: 一条 8 步 beta 曲线在 step=6 处 SplitSigmas 切开, 一采跑 6 步高噪到切点, 3D latent 放大 x2(align 32), 二采续跑 2 步低噪, 共 8 NFE (对齐参考 #502/#610)",
+            params: [
+                ["steps", 6], ["sampler_name", "euler"], ["scheduler", "beta"], ["denoise", 1],
+                ["refine_enable", true], ["refine_steps", 2], ["refine_denoise", 0.45],
+                ["refine_upscale_factor", 2], ["refine_align_to", 32],
+                ["refine_upscaler_model", _PU3D], ["refine_sampler", "euler"],
+                ["tiled_refine", false], ["tile_count", 1], ["tile_overlap", 0],
+                ["shift_video", 12], ["shift_audio", 3], ["dual_track_shift", true],
+                ["temporal_chunk_tokens", 0],
+                ["upscale_per_clip", false], ["upscale_final", false],
+            ],
+        },
+        {
+            id: "②", label: "lms 2步",
+            value: "BSAI Standard 2nd Pass (lms low-sigma 2-step)",
+            title: "预设② 标准 lms 二采: 一采 6 步高噪, 二采 lms 2 步低噪段 (对齐参考 #639, 二采使用另一颗 noise seed 重新加噪)",
+            params: [
+                ["steps", 6], ["sampler_name", "euler"], ["scheduler", "beta"], ["denoise", 1],
+                ["refine_enable", true], ["refine_steps", 2], ["refine_denoise", 0.45],
+                ["refine_upscale_factor", 2], ["refine_align_to", 32],
+                ["refine_upscaler_model", _PU3D],
+                // 唯一例外: 后端档②实际用 refine_sampler="lms", 但该控件枚举只有
+                // inherit/euler/res_multistep/dpmpp_2m/lcm/ddim —— 写 lms 会被后端
+                // validate_prompt 判 "Value not in list" 并丢弃整个 prompt。
+                // 故 UI 写 inherit(合法), 实际采样器仍由后端档位强制为 lms。
+                // 若要让 UI 也如实显示 lms, 需先给 refine_sampler 枚举补 lms 再重启。
+                ["refine_sampler", "inherit"],
+                ["tiled_refine", false], ["tile_count", 1], ["tile_overlap", 0],
+                ["shift_video", 12], ["shift_audio", 3], ["dual_track_shift", true],
+                ["temporal_chunk_tokens", 0],
+                ["upscale_per_clip", false], ["upscale_final", false],
+            ],
+        },
+        {
+            id: "③", label: "euler 3步",
+            value: "BSAI HD 2nd Pass (euler beta 3-step 0.55)",
+            title: "预设③ 高清 euler 3 步二采: 一采 6 步 + 二采 euler 走 BasicScheduler(beta, 3, 0.55) 独立曲线(非切分尾段), 3D latent 放大 x2 (对齐参考 #676/#663)",
+            params: [
+                ["steps", 6], ["sampler_name", "euler"], ["scheduler", "beta"], ["denoise", 1],
+                ["refine_enable", true], ["refine_steps", 3], ["refine_denoise", 0.55],
+                ["refine_upscale_factor", 2], ["refine_align_to", 32],
+                ["refine_upscaler_model", _PU3D], ["refine_sampler", "euler"],
+                ["tiled_refine", false], ["tile_count", 16], ["tile_overlap", 0],
+                ["shift_video", 12], ["shift_audio", 3], ["dual_track_shift", true],
+                ["temporal_chunk_tokens", 0],
+                ["upscale_per_clip", false], ["upscale_final", false],
+            ],
+        },
+        {
+            id: "④", label: "SelfLift 3+1",
+            value: "BSAI SelfLift 3+1 2nd Pass (progressive euler)",
+            title: "预设④ SelfLift-Avatar 3+1: 整条 4 步曲线(H3SigmaRefiner 1/0.7/cosine), transition_step=3 → 低清腿 3 步 + 高清腿 1 步。注意 steps 显示 3 是低清腿步数, 总 4 NFE (对齐参考 #679/#672)",
+            // ④ 的 steps=3 / refine_steps=1 是渐进切点(transition_step=3, 总 4 步)的
+            // 直读结果, 与后端 `steps = _BSAI_SL20_TRANSITION_STEP` 一致;
+            // 不是笔误 —— 总步数由后端 _BSAI_SL20_TOTAL_STEPS=4 决定。
+            params: [
+                ["steps", 3], ["sampler_name", "euler"], ["scheduler", "beta"], ["denoise", 1],
+                ["refine_enable", true], ["refine_steps", 1], ["refine_denoise", 0.55],
+                ["refine_upscale_factor", 2], ["refine_align_to", 32],
+                ["refine_upscaler_model", _PU3D], ["refine_sampler", "euler"],
+                ["tiled_refine", false], ["tile_count", 16], ["tile_overlap", 128],
+                ["shift_video", 12], ["shift_audio", 3], ["dual_track_shift", true],
+                ["temporal_chunk_tokens", 0],
+                ["upscale_per_clip", false], ["upscale_final", false],
+            ],
+        },
     ];
     const presetBtns = [];
     const refreshPresets = () => {
@@ -7512,6 +7586,13 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
             ev.stopPropagation();
             const rpw = node.widgets.find((x) => x && x.name === "render_pipeline");
             if (!rpw) return;
+            // v14.536: 先写该档参数(参数区立即与档位一致), 再写 render_pipeline
+            for (const [k, v] of (tier.params || [])) {
+                const w = node.widgets.find((x) => x && x.name === k);
+                if (!w) continue;
+                w.value = v;
+                if (typeof w.callback === "function") { try { w.callback(v); } catch (e) {} }
+            }
             rpw.value = tier.value;
             if (typeof rpw.callback === "function") { try { rpw.callback(tier.value); } catch (e) {} }
             // 配方档必须在 PIPE ON 下才生效(后端 _recipe_bypass 会跳过 OFF 状态的配方)
