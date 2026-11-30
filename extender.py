@@ -119,7 +119,7 @@ from .patch_h3_audio_row_order import (
     is_applied as _row_order_patch_applied,
 )
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -9171,9 +9171,16 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 _chunked_ok = False
                 _bsa_bp_cnt = 0
                 try:
-                    _bsa_enable = str(os.environ.get("BSAI_H3_CHUNKED_BSA", "0")).strip().lower() in ("1", "true", "on")
+                    # v14.531 (2026-11-30): 病态区(n>=400k)默认改走 chunked 稀疏。
+                    # 旧默认 "0" 的依据是「三轮实测 233k 规模 chunked 慢于 dense」——
+                    # 但那是健康区结论; 750k(global 全序列) 走 dense 实测 209s/步
+                    # (本机二采 55~142s/瓦片/步, 单 clip ~50min)。分界取 400k:
+                    # 代码自身基准 n=440k 起才超线性病态, 400k 以下保持 dense 不退化。
+                    # env BSAI_H3_CHUNKED_BSA=0/1 仍可显式覆盖。
+                    _bsa_default = "1" if _r_call_tok >= 400000 else "0"
+                    _bsa_enable = str(os.environ.get("BSAI_H3_CHUNKED_BSA", _bsa_default)).strip().lower() in ("1", "true", "on")
                     if not _bsa_enable:
-                        raise RuntimeError("BSAI_H3_CHUNKED_BSA=0: chunked producer 默认关闭, 回退 v14.148 dense 门(三轮实测233k规模chunked慢于dense)")
+                        raise RuntimeError(f"BSAI_H3_CHUNKED_BSA=0: tokens={_r_call_tok:,} 未达 400k 病态线, 回退 v14.148 dense 门(健康区 chunked 慢于 dense)")
                     from comfy_extras.nodes_sparse_attention import (
                         apply_block_sparse_attention as _apply_bsa)
                     _refine_model = _apply_bsa(
@@ -13369,6 +13376,13 @@ _SP_TURBO = "BSAI Turbo 2nd (euler, beta 4-step 0.55)"
 _SP_SELF = "BSAI SelfLift 2nd (lcm + cosine refiner 0.7)"
 _SP_SELF20 = "BSAI SelfLift v2.0 2nd (progressive low-res leg, euler 2+2)"
 _SP_TILED = "BSAI Tiled 2nd (n_tiles 2, pad 128, batch 4)"
+# v14.531 (2026-11-30): 完美版 2 采第 3/4 套 —— 严格 1:1 复刻参考工作流。
+#   第3套 #676: BasicScheduler(beta, steps=3, denoise=0.55) + KSamplerSelect(euler)
+#               —— 独立 3 步 beta 曲线、从 σ≈0.5427 起步的真重绘, 不切低噪腿。
+#   第4套 #679: SelfLiftAvatarH3Sampler —— beta(3,0.55) + H3SigmaRefiner(1,0.7,cosine)
+#               整条 4 步曲线, transition_step=3 → 低清腿 3 步 / 高清腿 1 步。
+_SP_EULER3 = "BSAI HD 2nd (euler, beta 3-step 0.55)"
+_SP_SELF31 = "BSAI SelfLift 2nd (progressive 3+1, euler)"
 _SECOND_PASS_EN2ZH = {
     "Follow render_pipeline (default)": "跟随主档 (默认)",
     "Off - 1st pass only (single-pass output)": "关闭 (只跑1采直出)",
@@ -13377,6 +13391,8 @@ _SECOND_PASS_EN2ZH = {
     "BSAI SelfLift 2nd (lcm + cosine refiner 0.7)": "BSAI SelfLift二采 (lcm + cosine微雕)",
     "BSAI SelfLift v2.0 2nd (progressive low-res leg, euler 2+2)": "BSAI SelfLift v2.0 渐进二采 (低清腿 euler 2+2)",
     "BSAI Tiled 2nd (n_tiles 2, pad 128, batch 4)": "BSAI 分块二采 (n_tiles2 pad128 batch4)",
+    "BSAI HD 2nd (euler, beta 3-step 0.55)": "BSAI 高清二采 (euler beta 3步 0.55)",
+    "BSAI SelfLift 2nd (progressive 3+1, euler)": "BSAI SelfLift 3+1 二采 (euler 渐进)",
 }
 # v14.411: 后端分支比对以英文枚举为准; 旧工作流/前端若存中文标签, 反向映射回英文 canonical。
 _FIRST_PASS_ZH2EN = {v: k for k, v in _FIRST_PASS_EN2ZH.items()}
@@ -13944,7 +13960,7 @@ class BSAIH3FilmFactory:
              "tooltip": "v14.408: 1st-pass pipeline. Follow = obey the render_pipeline tier (default, zero change). Otherwise only the 1st pass is overridden so you can pair any 1st pass with any 2nd pass below. The sigma curve family follows this choice (Fast/SelfLift use the split curves, Full-res keeps a plain 6-step)."},
         )
         optional["second_pass_pipeline"] = (
-            ["Follow render_pipeline (default)", "Off - 1st pass only (single-pass output)", "BSAI Standard 2nd (lms, low-sigma 2-step)", "BSAI Turbo 2nd (euler, beta 4-step 0.55)", "BSAI SelfLift 2nd (lcm + cosine refiner 0.7)", "BSAI SelfLift v2.0 2nd (progressive low-res leg, euler 2+2)", "BSAI Tiled 2nd (n_tiles 2, pad 128, batch 4)"],
+            ["Follow render_pipeline (default)", "Off - 1st pass only (single-pass output)", "BSAI Standard 2nd (lms, low-sigma 2-step)", "BSAI Turbo 2nd (euler, beta 4-step 0.55)", "BSAI SelfLift 2nd (lcm + cosine refiner 0.7)", "BSAI SelfLift v2.0 2nd (progressive low-res leg, euler 2+2)", "BSAI Tiled 2nd (n_tiles 2, pad 128, batch 4)", "BSAI HD 2nd (euler, beta 3-step 0.55)", "BSAI SelfLift 2nd (progressive 3+1, euler)"],
             {"default": "Follow render_pipeline (default)",
              "tooltip": "v14.408: 2nd-pass pipeline. Follow = obey the render_pipeline tier (default, zero change). Off = single-pass output from the 1st pass only. Standard/Turbo/SelfLift/Tiled override the refine pass; the low-noise sigma slice is cut from the same curve family the 1st pass uses, so 1st+2nd stay continuous. v2.0 SelfLift = ported progressive_sample low-res leg + consistency-lift endpoint (reference flow #679), euler 2+2."},
         )
@@ -14429,6 +14445,9 @@ class BSAIH3FilmFactory:
         global _prog_enabled, _prog_transition
         _prog_enabled = False
         _prog_transition = 0
+        # v14.531: SelfLift 渐进切点每轮复位 2 —— 上一轮跑过「3+1」档后,
+        # 「2+2」档与主档不许继承 transition_step=3。
+        globals()["_BSAI_SL20_TRANSITION_STEP"] = 2
         # v14.402: Rhythm Music 卡点注入标志, 每轮复位(仅该档置 True)。
         _rhythm_cue_on = False
         # v14.422: 渲染管线总开关(默认关)。OFF 时下方三处 _rp_mode/_render_pipeline/
@@ -16478,6 +16497,25 @@ class BSAIH3FilmFactory:
                         _FF_SPLIT_SIGMA_MODE = False
                         _prog_enabled = True
                         _sp_sig = "euler 渐进低清腿 2+2 (progressive_sample, 一致性提升端点)"
+                    elif _sp_sel == _SP_EULER3:
+                        # v14.531: 完美版第3套 #676 —— BasicScheduler(beta, 3, 0.55) + euler。
+                        # 独立 3 步 beta 曲线, 起点 σ≈0.5427(0.55 精确映射), 不切低噪腿、
+                        # 不与一采共享曲线(_FF_SPLIT_SIGMA_MODE=False), 与参考工作流逐参一致。
+                        refine_sampler, refine_steps, refine_denoise = "euler", 3, 0.55
+                        refine_sigmas = None
+                        _FF_SPLIT_SIGMA_MODE = False
+                        _sp_sig = "euler beta 3 步 0.55(完美版第3套 #676)"
+                    elif _sp_sel == _SP_SELF31:
+                        # v14.531: 完美版第4套 #679 —— beta(3,0.55)+refiner(1,0.7,cosine)
+                        # 整条 4 步曲线, transition_step=3(低清腿3步/高清腿1步)。
+                        # 与 _SP_SELF20 同引擎, 只把切点从 2 挪到 3, 对齐参考 #670 Note
+                        # 「标准版 总步数6/transition4」外的 3+1 档。
+                        refine_sampler, refine_steps, refine_denoise = "euler", 4, 0.55
+                        refine_sigmas = None
+                        _FF_SPLIT_SIGMA_MODE = False
+                        _prog_enabled = True
+                        globals()["_BSAI_SL20_TRANSITION_STEP"] = 3
+                        _sp_sig = "euler 渐进 3+1 (progressive_sample, transition_step=3)"
                     elif _sp_sel == _SP_TILED:
                         refine_sampler, refine_steps, refine_denoise = "euler", 2, 0.45
                         _FF_SPLIT_SIGMA_MODE = True
@@ -16487,7 +16525,7 @@ class BSAIH3FilmFactory:
                         print(f"[H3 Extender] v14.408 2采管线: 未识别档位 {_sp_sel!r}, 沿用主档二采配方", flush=True)
                         _sp_sig = "未识别档位 (沿用主档)"
                     # 低噪段从"一采所用的那条曲线"切出来, 保证 1采+2采连续
-                    if _sp_sel != _SP_SELF20 and refine_sigmas is None:
+                    if _sp_sel not in (_SP_SELF20, _SP_EULER3, _SP_SELF31) and refine_sigmas is None:
                         try:
                             if str(scheduler) in ("bsai_selflift_high", "bsai_selflift_low"):
                                 _sp_hi, _sp_lo = _bsai_selflift_split(model, tag="1采+2采 低噪段")
