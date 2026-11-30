@@ -32,7 +32,8 @@ def inspect_hyper_vae_2x(path: str | Path) -> dict:
     """在加载 5 GB 前先用 safetensors 头校验, 拒绝不兼容文件。"""
     candidate = Path(path).expanduser().resolve(strict=True)
     if not candidate.is_file() or candidate.suffix.lower() != ".safetensors":
-        raise ValueError("请选择 MiniMax H3 HyperVAE 2x 的 .safetensors 文件")
+        raise ValueError(
+            "Pick the MiniMax H3 HyperVAE 2x .safetensors file")
     with safe_open(str(candidate), framework="pt", device="cpu") as weights:
         keys = set(weights.keys())
         required = {
@@ -43,21 +44,24 @@ def inspect_hyper_vae_2x(path: str | Path) -> dict:
         }
         for key, shape in required.items():
             if key not in keys or tuple(weights.get_slice(key).get_shape()) != shape:
-                raise ValueError(f"不是支持的 H3 2x VAE：{key} 形状不匹配")
+                raise ValueError(
+                    f"Not a supported H3 2x VAE: {key} shape mismatch")
         if "encoder.down.5.block.0.conv1.weight" not in keys:
-            raise ValueError("不是完整的 MiniMax H3 视频 VAE：缺少 encoder")
+            raise ValueError(
+                "Not a complete MiniMax H3 video VAE: encoder missing")
         metadata = weights.metadata() or {}
     try:
         adapter = json.loads(metadata["minimax_h3_x2_adapter"])
         video = json.loads(metadata["minimax_h3_video_vae"])
     except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError("缺少 HyperVAE MiniMax 2x 元数据") from exc
+        raise ValueError("HyperVAE MiniMax 2x metadata is missing") from exc
     if (adapter.get("version") != 1 or adapter.get("packed_output_channels") != 12
             or adapter.get("pixel_shuffle_factor") != 2
             or adapter.get("encoder_unchanged") is not True
             or video.get("decoder_pixel_shuffle_factor") != 2
             or video.get("packed_decoder_output_channels") != 12):
-        raise ValueError("HyperVAE 2x 元数据不符合当前解码合同")
+        raise ValueError(
+            "HyperVAE 2x metadata does not match the current decode contract")
     return {
         "path": str(candidate),
         "size_bytes": candidate.stat().st_size,
@@ -71,7 +75,8 @@ def inspect_hyper_vae_2x(path: str | Path) -> dict:
 def pixel_shuffle_h3_images(images: torch.Tensor) -> torch.Tensor:
     """把 [B,T,H,W,12] phase-packed RGB 转成 [B,T,2H,2W,3]。"""
     if images.ndim != 5 or images.shape[-1] != 3 * RGB_PHASES:
-        raise ValueError(f"HyperVAE 2x 解码预期 [B,T,H,W,12]，实际 {tuple(images.shape)}")
+        raise ValueError(
+            f"HyperVAE 2x decode expects [B,T,H,W,12], got {tuple(images.shape)}")
     batch, frames, height, width, _ = images.shape
     packed = images.permute(0, 1, 4, 2, 3).reshape(batch * frames, 12, height, width)
     rgb = F.pixel_shuffle(packed, upscale_factor=2)
@@ -81,7 +86,8 @@ def pixel_shuffle_h3_images(images: torch.Tensor) -> torch.Tensor:
 def _finalize_hyper_pixels(inner, part: torch.Tensor) -> torch.Tensor:
     """保持原生 3 通道 encoder 统计, 解码 12 phase。"""
     if part.shape[1] != 12:
-        raise ValueError(f"HyperVAE 解码头必须输出12通道，实际 {part.shape[1]}")
+        raise ValueError(
+            f"HyperVAE decode head must output 12 channels, got {part.shape[1]}")
     std = inner.pixel_std.repeat_interleave(RGB_PHASES, dim=1).to(
         device=part.device, dtype=torch.float32
     )
@@ -166,4 +172,6 @@ class HyperVAE2x(comfy.sd.VAE):
 
 def _check_h3_video_latent(samples: torch.Tensor) -> None:
     if samples.ndim != 5 or samples.shape[1] != 24:
-        raise ValueError(f"HyperVAE 2x 仅接受 H3 视频 latent [B,24,T,H,W]，实际 {tuple(samples.shape)}")
+        raise ValueError(
+            "HyperVAE 2x only accepts an H3 video latent [B,24,T,H,W], got "
+            f"{tuple(samples.shape)}")
