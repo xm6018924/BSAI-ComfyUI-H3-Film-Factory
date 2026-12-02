@@ -5216,7 +5216,7 @@ def _bsai_load_progressive_engine():
         _fac_dir = _os_p.path.dirname(_os_p.path.abspath(__file__))
         _pkgdir = _os_p.path.join(_fac_dir, "ported", "selflift_avatar")
         if not _os_p.path.isdir(_pkgdir):
-            raise FileNotFoundError(f"ported selflift_avatar 目录不存在: {_pkgdir}")
+            raise FileNotFoundError(f"ported selflift_avatar directory not found: {_pkgdir}")
         # 已加载过同名独立包则直接复用
         _pkg = _sys_p.modules.get(_BSAI_PROG_PKG_NAME)
         if _pkg is None:
@@ -5229,14 +5229,14 @@ def _bsai_load_progressive_engine():
                 continue
             _mod_path = _os_p.path.join(_pkgdir, f"{_sub}.py")
             if not _os_p.path.isfile(_mod_path):
-                raise FileNotFoundError(f"移植子模块缺失: {_mod_path}")
+                raise FileNotFoundError(f"ported submodule missing: {_mod_path}")
             _spec = _ilu_p.spec_from_file_location(_mod_name, _mod_path)
             _mod = _ilu_p.module_from_spec(_spec)
             _sys_p.modules[_mod_name] = _mod
             _spec.loader.exec_module(_mod)
         _nodes = _sys_p.modules[f"{_BSAI_PROG_PKG_NAME}.nodes"]
         if not hasattr(_nodes, "progressive_sample"):
-            raise AttributeError("progressive_sample 未在移植 nodes 模块中暴露")
+            raise AttributeError("progressive_sample is not exposed by the ported nodes module")
         _BSAI_PROG_MOD = _nodes
         print("[H3 Extender] v14.404 渐进低分辨率腿引擎已加载 "
               f"(独立包名 {_BSAI_PROG_PKG_NAME}, ported/selflift_avatar)")
@@ -9340,7 +9340,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     _bsa_default = "0"
                     _bsa_enable = str(os.environ.get("BSAI_H3_CHUNKED_BSA", _bsa_default)).strip().lower() in ("1", "true", "on")
                     if not _bsa_enable:
-                        raise RuntimeError(f"BSAI_H3_CHUNKED_BSA=0: tokens={_r_call_tok:,} 未达 400k 病态线, 回退 v14.148 dense 门(健康区 chunked 慢于 dense)")
+                        raise RuntimeError(f"BSAI_H3_CHUNKED_BSA=0: tokens={_r_call_tok:,} is below the pathological 400k line, falling back to the v14.148 dense gate (chunked is slower than dense in the healthy range)")
                     from comfy_extras.nodes_sparse_attention import (
                         apply_block_sparse_attention as _apply_bsa)
                     _refine_model = _apply_bsa(
@@ -13335,7 +13335,7 @@ def _load_fvrs_engine():
         import importlib.util as _ilu
         _spec = _ilu.spec_from_file_location("bsai_fvrs_pkg", _path, submodule_search_locations=[_dir])
         if _spec is None or _spec.loader is None:
-            raise ImportError(f"无法加载 TaoMate-FVSR 包规格: {_path}")
+            raise ImportError(f"Cannot load the TaoMate-FVSR package spec: {_path}")
         _mod = _ilu.module_from_spec(_spec)
         import sys as _sys
         _sys.modules["bsai_fvrs_pkg"] = _mod
@@ -17142,7 +17142,7 @@ class BSAIH3FilmFactory:
                         os.path.dirname(os.path.abspath(__file__)), "bsai_h3_hypervae_2x.py")
                     _hv2x_spec = _ilu_hv.spec_from_file_location("bsai_h3_hypervae_2x", _hv2x_mod_path)
                     if _hv2x_spec is None or _hv2x_spec.loader is None:
-                        raise ImportError(f"spec_from_file_location 失败: {_hv2x_mod_path}")
+                        raise ImportError(f"spec_from_file_location failed: {_hv2x_mod_path}")
                     _hv2x_mod = _ilu_hv.module_from_spec(_hv2x_spec)
                     _hv2x_spec.loader.exec_module(_hv2x_mod)
                     _load_hv2x = _hv2x_mod.load_hyper_vae_2x
