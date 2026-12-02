@@ -1654,13 +1654,18 @@ def _h264_enc_args(ffmpeg, preset="fast", crf=17):
     # v14.140: 显式 GOP=48 帧(2s@24fps)。旧默认 GOP=250(10.4s)导致 15s 预览
     # 尾部 4.6s 无 IDR(P帧链)，播放器 seek/播放尾部花屏雪花；2s IDR 间隔后
     # 任意位置解码/拖拽均正常。编码效率损失 <2%，可忽略。
+    # v14.553 (2026-12-01): 补 bt709 色彩标签。此前只写 yuv420p 无色彩元数据,
+    # 播放器按 bt601 解释 → 与完美版出片(yuv420p tv, bt709)比整体偏灰、饱和度
+    # 实测低 ~29%(98.8 vs 139.7)。此处显式声明 BT.709 矩阵/原色/传递函数。
     if _nvenc_available(ffmpeg, "h264"):
         p = _NVENC_PRESET.get(str(preset), "p4")
         return ["-c:v", "h264_nvenc", "-preset", p, "-cq", str(int(crf)),
                 "-rc", "vbr", "-g", "48",
-                "-pix_fmt", "yuv420p"]
+                "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
     return ["-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)),
-            "-g", "48", "-keyint_min", "48", "-pix_fmt", "yuv420p"]
+            "-g", "48", "-keyint_min", "48", "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
 
 
 def _hevc_enc_args(ffmpeg, preset="fast", crf=17):

@@ -119,7 +119,7 @@ from .patch_h3_audio_row_order import (
     is_applied as _row_order_patch_applied,
 )
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -4708,9 +4708,25 @@ def _bsai_6plus2_split(model, tag: str = ""):
         _sig = torch.flip(_sig, dims=[0])
     _hi = _sig[:_split + 1].clone()
     _lo = _sig[_split:].clone()
+    # v14.547 (2026-12-01): 低噪段默认加密 2 步。
+    # 实测: 2 步 euler 从 σ=0.7207 直落 0, 3D 放大在 latent 里留下的棋盘纹
+    # 恰好落在这个噪声档位, 2 步抹不掉 -> 成片整屏交叉网纹(结构对、全局细颗粒)。
+    # 起点 σ 与曲线头完全不变(不改变"承接一采切点"的语义), 只在 0.7207->0
+    # 之间按余弦插值多切两刀, 给低噪段足够的步数把放大器纹理还原成真细节。
+    # env BSAI_H3_6P2_LOW_EXTRA=0 可回退严格 2 步(参考 #610 原样)。
+    try:
+        _lo_extra = int(str(os.environ.get("BSAI_H3_6P2_LOW_EXTRA", "2")).strip() or "2")
+    except Exception:
+        _lo_extra = 2
+    if _lo_extra > 0 and float(_lo[0]) > 0.0:
+        _lo_dense = _bsai_h3_sigma_refiner(_lo, _lo_extra, float(_lo[0]), 0.0, "cosine")
+        print(f"[H3 Extender] v14.547 二采低噪段加密({_lo_extra} 步加分): "
+              f"σ={[round(float(v), 4) for v in _lo.tolist()]} -> "
+              f"σ={[round(float(v), 4) for v in _lo_dense.tolist()]}", flush=True)
+        _lo = _lo_dense
     print(f"[H3 Extender] v14.401 SplitSigmas{(' ' + tag) if tag else ''}: "
           f"beta {_total} 步在 step={_split} 切开 -> 高噪 {_split} 步 "
-          f"σ={[round(float(v), 4) for v in _hi.tolist()]} / 低噪 {_total - _split} 步 "
+          f"σ={[round(float(v), 4) for v in _hi.tolist()]} / 低噪 {int(_lo.shape[0]) - 1} 步 "
           f"σ={[round(float(v), 4) for v in _lo.tolist()]}", flush=True)
     return _hi, _lo
 
@@ -4795,14 +4811,22 @@ def _bsai_selflift20_split(model, tag: str = ""):
     sigmas[:transition_step+1] / sigmas[transition_step:] 切低清/高清腿。
     """
     ms = model.get_model_object("model_sampling")
-    _steps, _dn = 3, 0.55
+    # v14.551 (2026-12-01): 步数/denoise/refiner 加密量改为可环境变量覆盖。
+    # 参考工作流是「一采 8 步 @0.5MP + SelfLift 3 NFE」≈11 NFE; 本档默认只有
+    # 低清腿 3 步 + 高清腿 1 步 = 4 NFE, 基础 latent 去噪不足 -> 结构细节出不来,
+    # 2MP 那一步只是把糊的底图放大(实测锐度 LapVar 40 vs 参考 57)。默认值不变,
+    # 需要画质档时用 env 抬步数, 不动前端下拉语义。
+    _steps = max(1, int(os.environ.get("BSAI_H3_SELF31_BASE_STEPS", "3") or 3))
+    _dn = max(0.05, min(1.0, float(os.environ.get("BSAI_H3_SELF31_DENOISE", "0.55") or 0.55)))
+    _extra = max(0, int(os.environ.get("BSAI_H3_SELF31_EXTRA", "1") or 1))
     _tot = max(_steps, int(_steps / _dn))          # 原生 BasicScheduler: int(3/0.55)=5
     _sig = comfy.samplers.calculate_sigmas(ms, "beta", _tot).cpu()
     if float(_sig[0]) < float(_sig[-1]):
         _sig = torch.flip(_sig, dims=[0])
-    _sig = _sig[-(_steps + 1):].clone()            # 取末 4 点
+    _sig = _sig[-(_steps + 1):].clone()            # 取末 _steps+1 点
     _pre = [round(float(v), 4) for v in _sig.tolist()]
-    _sig = _bsai_h3_sigma_refiner(_sig, 1, 0.7, 0.0, "cosine")
+    if _extra > 0:
+        _sig = _bsai_h3_sigma_refiner(_sig, _extra, 0.7, 0.0, "cosine")
     _split = max(1, min(int(_sig.shape[0]) - 2, int(_BSAI_SL20_TRANSITION_STEP)))
     print(f"[H3 Extender] v14.404 SelfLift20{(' ' + tag) if tag else ''}: "
           f"beta(3,0.55) σ={_pre} -> H3SigmaRefiner(1,0.7,cosine) σ="
@@ -5829,12 +5853,26 @@ def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model="
     if use_model:
         try:
             dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            model_dtype = torch.bfloat16
+            # v14.548 (2026-12-01): 3D latent 放大器精度对齐参考工作流 #606 的 fp16。
+            # 旧实现固定 bf16: bf16 只有 8 位尾数, 345M 参数做 latent 2x 重采样时
+            # 量化误差会落成规则网格, 低 denoise 二采抹不掉 -> 成片细密交叉网纹
+            # (本文件插值回退处也写明 "fp16/bf16 插值会量化新网格, 二采出现斑点")。
+            # fp16 尾数 10 位, 显存与 bf16 相同, CPU 不支持则回退 bf16。
+            _up_prec_env = str(os.environ.get("BSAI_H3_UPSCALER_PREC", "fp16")).strip().lower()
+            if _up_prec_env in ("fp32", "float32"):
+                model_dtype, _up_prec = torch.float32, "fp32"
+            elif _up_prec_env in ("bf16", "bfloat16"):
+                model_dtype, _up_prec = torch.bfloat16, "bf16"
+            elif dev.type == "cuda":
+                model_dtype, _up_prec = torch.float16, "fp16"
+            else:
+                model_dtype, _up_prec = torch.bfloat16, "bf16"
             s = video.to(device=dev, dtype=model_dtype, copy=True)
             if s.ndim == 4:
                 s = s.unsqueeze(2)
             T = s.shape[2]
-            model = _FF_UPSCALER_MOD.load_model(upscaler_model, dev, "bf16")
+            model = _FF_UPSCALER_MOD.load_model(upscaler_model, dev, _up_prec)
+            print(f"[H3 Extender] v14.548 3D 放大器精度: {_up_prec} (对齐参考 #606)", flush=True)
             norm_mean, norm_std = _FF_UPSCALER_MOD._make_norm_tensors(dev, model_dtype)
             with torch.inference_mode():
                 s.sub_(norm_mean).div_(norm_std)
@@ -7582,8 +7620,27 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     #
     # 重采样保持同一份 latent_image / noise_mask —— 段间 motion context 锚点
     # (上一段尾 latent)不动, 所以段间接缝不受影响; 只换噪声种子重掷这一段。
-    _cut_guard_on = str(os.environ.get("BSAI_H3_CUT_GUARD", "1")).strip().lower() \
-        not in ("0", "false", "off")
+    # v14.549 (2026-12-01, 用户口径): 硬切拦截只在「一镜到底」模式下才有意义。
+    # 分镜模式本来就是一段一镜、段内换场属正常叙事, 判废重采纯浪费时间(实测
+    # 20:26 预设④ clip0 row=61 在分镜模式下被打回重采样)。旧版只看环境变量且
+    # 默认开, 与 one_shot_mode 完全无关, 属于误开。现改为: 默认 auto 跟随
+    # one_shot_mode(由 extend() 在采样前写入 _BSAI_ONE_SHOT_ACTIVE), 环境变量
+    # 仍可 1/0 强制覆盖。
+    _cut_env = str(os.environ.get("BSAI_H3_CUT_GUARD", "auto")).strip().lower()
+    _cut_oneshot = bool(globals().get("_BSAI_ONE_SHOT_ACTIVE", False))
+    if _cut_env in ("0", "false", "off"):
+        _cut_guard_on = False
+    elif _cut_env in ("1", "true", "on"):
+        _cut_guard_on = True
+    else:
+        _cut_guard_on = _cut_oneshot
+    if not globals().get("_BSAI_CUTGATE_LOGGED", False):
+        globals()["_BSAI_CUTGATE_LOGGED"] = True
+        print("[H3 Extender] v14.549 硬切拦截门控: one_shot="
+              f"{'on' if _cut_oneshot else 'off'} env={_cut_env} -> "
+              + ("启用" if _cut_guard_on
+                 else "不启用(分镜模式段内换镜属正常; 需强制请设 BSAI_H3_CUT_GUARD=1)"),
+              flush=True)
     try:
         _cut_retries = max(0, int(os.environ.get("BSAI_H3_CUT_RETRIES", "2")))
         _cut_pthr = float(os.environ.get("BSAI_H3_CUT_PIX_THR", "1.6"))
@@ -8429,13 +8486,74 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     # 旧实现传空噪声, 入口退化成 (1-σ)·x = x, ε 被抹成 0, 二采从
                     # "去噪后的均值"起跑而不是"真实半噪状态", 高频随机性被抽走 ->
                     # 画面偏软偏平。env BSAI_H3_SPLIT_KEEP_EPS=0 可回退旧行为。
-                    _split_keep_eps = str(os.environ.get("BSAI_H3_SPLIT_KEEP_EPS", "1")).strip().lower() in ("1", "true", "on", "yes")
+                    # v14.541 (fix): 「同一颗 ε」必须在一采形状上生成, 再插值到二采形状。
+                    # v14.532 直接把 (已 3D 放大的) samples 喂给 prepare_noise —— 形状变了,
+                    # torch.randn 出的是**另一颗**噪声, 与一采 ε 毫无关系; 入口 (1-σ)x+σε
+                    # 等于给结构糊上一层 0.72 强度的异源噪声, 2 步去不掉 -> 整屏拉丝(实测)。
+                    # v14.537 干脆置 ε=0 回避拉丝, 但入口退化成 (1-σ)·x = 0.279×1.497 ≈ 0.42,
+                    # 远低于健康区间 0.68~1.13 -> 软糊灰雾(实测)。
+                    # 参考 #610 的清晰来自: ε 与一采同源(同一 RandomNoise/同一 seed/同一形状),
+                    # 噪声与结构天然对齐, 2 步即可把该噪声还原掉、细节回来。
+                    # 这里用一采 latent(_samples_pre_upscale, 34x60)生成 ε, 再 trilinear 插值到
+                    # 二采尺寸(68x120)并归一化到单位标准差, 等价复现「同一颗 ε 放大后重新加回」。
+                    # v14.546 (2026-12-01, 对齐参考 #610 真实口径):
+                    #   BSAI_H3_SPLIT_KEEP_EPS=0 -> 空噪声(入口退化成 (1-σ)x, 实测软糊灰雾)
+                    #   =1 -> 一采形状生成 ε 再 trilinear 插值到二采形状
+                    #        ⚠️ 插值会把白噪声变成低频相关的平滑场, DiT 当结构去解释
+                    #        -> 成片出现 8~16px latent 方格/拉丝(实测 v14.544)
+                    #   =2 (新默认) -> 直接在二采形状上按同 seed 生成白噪声
+                    #        参考 #610 的 SamplerCustomAdvanced 就是在二采 packed latent
+                    #        形状内 prepare_noise, 从不插值; 白性保住, 2 步才能把噪声还原成活细节
+                    _eps_mode = str(os.environ.get("BSAI_H3_SPLIT_KEEP_EPS", "2")).strip().lower()
+                    if _eps_mode in ("", "default"):
+                        _eps_mode = "2"
+                    _split_keep_eps = _eps_mode not in ("0", "false", "off", "no")
+                    _eps_interp = _eps_mode in ("1", "true", "on", "yes")
+                    _r_latent = {"samples": samples}
                     if _split_keep_eps:
-                        _r_noise = comfy.sample.prepare_noise(samples, int(seed), None)
+                            _r_noise = None
+                            try:
+                                _eps_mem, _eps_nst = _ff_extract_members(samples)
+                                _eps_src = None
+                                try:
+                                    _eps_pv_m, _ = _ff_extract_members(_samples_pre_upscale)
+                                    if _eps_pv_m:
+                                        _eps_src = _eps_pv_m[0]
+                                except Exception:
+                                    _eps_src = None
+                                _nl = []
+                                _src_name = "目标形状直生成"
+                                for _ei, _em in enumerate(_eps_mem):
+                                    # v14.544: 视频部分必须用一采形状生成再插值放大 = 真"同源 ε";
+                                    # 音频两采形状一致, 按同 seed 生成天然同源。
+                                    if (_eps_interp and _ei == 0 and _eps_src is not None
+                                            and tuple(_eps_src.shape[-2:]) != tuple(_em.shape[-2:])):
+                                        _n = comfy.sample.prepare_noise(_eps_src, int(seed), None)
+                                        if isinstance(_n, dict):
+                                            _n = _n.get("samples", _n)
+                                        _n = torch.nn.functional.interpolate(
+                                            _n.to(torch.float32),
+                                            size=(int(_em.shape[2]), int(_em.shape[3]), int(_em.shape[4])),
+                                            mode="trilinear", align_corners=False)
+                                        _src_name = "一采形状%s插值" % (tuple(_eps_src.shape[-2:]),)
+                                    else:
+                                        _n = comfy.sample.prepare_noise(_em, int(seed), None)
+                                        if isinstance(_n, dict):
+                                            _n = _n.get("samples", _n)
+                                    _n = _n.to(device=_em.device, dtype=_em.dtype)
+                                    _ns = float(_n.std())
+                                    if _ns > 1e-6:
+                                        _n = _n / _ns
+                                    _nl.append(_n)
+                                _r_noise = _ff_wrap_members(_nl, _eps_nst) if len(_nl) > 1 else _nl[0]
+                                _r_noise_same = _r_noise
+                                _nd532 = "同源 ε(%s,已归一)" % _src_name
+                            except Exception as _eps_err:
+                                _r_noise = None
+                                _nd532 = "同源ε失败→空噪声(%s)" % _eps_err
                     else:
                         _r_noise = None
-                    _r_latent = {"samples": samples}
-                    _nd532 = "带一采同颗 ε" if _split_keep_eps else "空噪声(旧行为)"
+                        _nd532 = "空噪声(旧行为)"
                     try:
                         _sm418, _ = _ff_extract_members(samples)
                         _std418 = float(_sm418[0].float().std())
@@ -8444,6 +8562,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                               f"承接一采切点 σ={_cut418:.4f} 的断点 latent "
                               f"(断点 std={_std418:.3f}, 二采入口乘回 (1-σ) 后 ≈"
                               f"{_std418 * (1.0 - _cut418):.3f}), 不重复逆缩放", flush=True)
+                        # v14.546 入口探针: 判定 ε 是否能被 2 步还原
+                        try:
+                            _nprobe = locals().get("_r_noise", None)
+                            if _nprobe is not None:
+                                _npm, _ = _ff_extract_members(_nprobe)
+                                if _npm:
+                                    _nstd = float(_npm[0].float().std())
+                                    # 相邻差分/整体 std 比值: 白噪声≈1.41, 插值平滑后会显著低于此值
+                                    _nd = _npm[0].float()
+                                    _diff = float((_nd[..., 1:, :] - _nd[..., :-1, :]).std())
+                                    _white = _diff / max(1e-6, _nstd)
+                                    _wtag = "白噪声(健康)" if _white > 1.25 else "平滑/相关(会把噪声当结构 -> 方格)"
+                                    print(f"[H3 Extender] v14.546 二采 ε 白性检查: std={_nstd:.3f} "
+                                          f"邻差std={_diff:.3f} 比值={_white:.3f} -> {_wtag}", flush=True)
+                        except Exception as _pnpe:
+                            print(f"[H3 Extender] v14.546 二采 ε 白性检查失败(可忽略): {_pnpe}", flush=True)
                     except Exception:
                         print(f"[H3 Extender] v14.532 BSAI6+2: 二采续算({_nd532}) —— "
                               f"承接一采切点 σ={float(_r_sigmas[0]):.4f} 的断点 latent, 不重复逆缩放",
@@ -8662,7 +8796,8 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                             if _r_hc166 != 4:
                                                 print(f"[H3 Extender] v14.179 二采 delegate head_chunks "
                                                       f"{_r_hc166}->4 (回退 v14.166, 恢复 KJNodes 分组稀疏)")
-                                        print(f"[H3 Extender] v14.145 KJNodes 低显存补丁已重建绑定到 delegate({len(_r_deleg_blocks145)} blocks)")
+                                        print(f"[H3 Extender] v14.543 KJNodes 低显存补丁已写入 delegate 对象({len(_r_deleg_blocks145)} blocks) "
+                                              f"—— 尚未生效: 需下一步显存门控判定 delegate 实际驻留后才走这条路")
                                     else:
                                         print(f"[H3 Extender] v14.145 KJNodes 补丁重建跳过(模块/blocks 不可用), 走原生 forward")
                                 except Exception as _re145:
@@ -8677,7 +8812,8 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     _r_to3 = _r_delegate_dyn.model_options.get("transformer_options", {})
                                     if isinstance(_r_to3, dict) and (
                                             _r_to3.get("optimized_attention_override") or _r_to3.get("sol_compose")):
-                                        print(f"[H3 Extender] v14.145 Sol-Attn 已挂载, 走 KJNodes head 分组稀疏路径")
+                                        print(f"[H3 Extender] v14.543 delegate 上检测到 Sol-Attn override 键 "
+                                              f"—— 尚未生效: 需 delegate 实际驻留后才走 KJNodes head 分组稀疏")
                                 except Exception:
                                     pass
                                 # v14.435: delegate 整块驻留前显存门控。non-dynamic 驻留后
@@ -8688,6 +8824,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 # 余量不足时不硬驻留, 保持 _refine_model=model 走 DynamicVRAM 流式
                                 # (一采同路径可跑, LoRA 随层换页非常驻), 宁可慢也要跑通。
                                 _delegate_ok = True
+                                globals()["_BSAI_V14545_DELEGATE_RESIDENT"] = False
                                 try:
                                     _free_pre_dyn = _torch3.cuda.mem_get_info()[0] / 1024 ** 3
                                     _delegate_total_gb = _r_delegate_dyn.model_size() / 1024 ** 3
@@ -8695,9 +8832,11 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     # ~1.5GB + 安全余量 ~1.5GB。
                                     if _free_pre_dyn - _delegate_total_gb < 6.5:
                                         _delegate_ok = False
-                                        print(f"[H3 Extender] v14.435 显存不足: free={_free_pre_dyn:.1f}GB "
+                                        print(f"[H3 Extender] v14.543 显存不足: free={_free_pre_dyn:.1f}GB "
                                               f"delegate全量={_delegate_total_gb:.1f}GB, 驻留后余量<6.5GB"
-                                              f"(LoRA+activation), 回退 DynamicVRAM 流式二采(不硬驻留防OOM)")
+                                              f"(LoRA+activation), 回退 DynamicVRAM 流式二采(不硬驻留防OOM)"
+                                              f" —— 注意: 刚才那两条 delegate 补丁/Sol-Attn 键本次【不生效】, "
+                                              f"实际注意力路径由 DynamicVRAM 流式下的 model 决定")
                                 except Exception:
                                     _delegate_ok = True
                                 if _delegate_ok:
@@ -8716,6 +8855,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     except Exception:
                                         pass
                                     _refine_model = _r_delegate_dyn
+                                    globals()["_BSAI_V14545_DELEGATE_RESIDENT"] = True
                             except Exception as _de142:
                                 _refine_model = model
                                 print(f"[H3 Extender] v14.145 non-dynamic delegate 创建失败, 回退 DynamicVRAM 流式: {_de142}")
@@ -9086,7 +9226,11 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             # 130k 确保 x1.0 218k 自动分块(4 块 x ~55k/块, 每块稳在健康区
             # ~76s/步一采基准, 二采 4 块 x overlap 后仍 < 240s/步目标),
             # 同时 x2.0 873k 等更高倍率仍走原 dense 回退门。
-            _REFINE_MAX_SOL_TOKENS = 130000
+            # v14.540 (fix): 600000 -> 900000。参考工作流 1采 960x544 二采 x2 到 1920x1088,
+            # latent 120x68 x87 帧 = 709,920 tokens —— 完美版就是在这个规模上直跑 sol-attn 稀疏。
+            # 600k 门会把它误判为病态并降级 dense(SageAttention) 导致发糊, 故抬到 900k,
+            # 只有超过 873k 基准病态线(>600s/步)的超大分辨率才回退 dense。
+            _REFINE_MAX_SOL_TOKENS = 900000
             try:
                 _r_tok_gate = 0
                 _r_m_gate, _ = _ff_extract_members(samples)
@@ -9189,8 +9333,11 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     # 但那是健康区结论; 750k(global 全序列) 走 dense 实测 209s/步
                     # (本机二采 55~142s/瓦片/步, 单 clip ~50min)。分界取 400k:
                     # 代码自身基准 n=440k 起才超线性病态, 400k 以下保持 dense 不退化。
+                    # v14.537 (fix): 默认关回 "0"。v14.531 曾按 tok>=400k 自动开 chunked,
+                    # 实测 528k 二采在 tau=0.8 的 4K 切片稀疏下 attention 塌陷, 画面块状拉丝报废。
+                    # 画质优先: 默认走 v14.148 dense 门; 需要提速时 env BSAI_H3_CHUNKED_BSA=1 显式打开。
                     # env BSAI_H3_CHUNKED_BSA=0/1 仍可显式覆盖。
-                    _bsa_default = "1" if _r_call_tok >= 400000 else "0"
+                    _bsa_default = "0"
                     _bsa_enable = str(os.environ.get("BSAI_H3_CHUNKED_BSA", _bsa_default)).strip().lower() in ("1", "true", "on")
                     if not _bsa_enable:
                         raise RuntimeError(f"BSAI_H3_CHUNKED_BSA=0: tokens={_r_call_tok:,} 未达 400k 病态线, 回退 v14.148 dense 门(健康区 chunked 慢于 dense)")
@@ -9471,7 +9618,12 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     # spatial 前提)时打开高清腿空间分块; 带段头锁 keep 区的场景引擎 spatial 不支持,
                     # 保持 highres_tiling=False 全帧续算, 避免 mask 裁剪错位。
                     _prog_has_mask = isinstance(_prog_r_latent, dict) and "noise_mask" in _prog_r_latent
-                    _prog_highres_tiling = (not _prog_has_mask)
+                    # v14.552: 高清腿分块开关可环境变量覆盖。参考流 #679 是 highres_tiling=false
+                    # 全帧续算; 工厂 v14.424 为省显存默认 auto spatial 分块(68 行时 6 块),
+                    # 块内时间上下文变短、块间有接缝, 与参考流不是同一算法。
+                    # BSAI_H3_PROG_TILING=0 -> 全帧(与参考流一致, 但每步明显更慢)
+                    _prog_tiling_env = str(os.environ.get("BSAI_H3_PROG_TILING", "1")).strip().lower()
+                    _prog_highres_tiling = (not _prog_has_mask) and _prog_tiling_env not in ("0", "off", "false", "no")
                     if _prog_highres_tiling:
                         print("[H3 Extender] v14.424 渐进二采高清腿 spatial 分块已启用: "
                               "mode=auto(块数按显存预算 1-8 自适应), overlap=引擎默认 patch halo, "
@@ -9565,8 +9717,16 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 # 修复后: 跳过原生 prepare 的 load_models_gpu/free_memory, 保持已驻留
                 # 的 13.8GB 在 GPU, 仅 offload 尾部 6.8GB 换页 -> 预计 200-300s/it.
                 _sh59._prepare_sampling = _bsai_refine_prepare
-                print(f"[H3 Extender] v14.209 驻留补丁已安装 (tile_count={tile_count}, "
-                      f"跳过原生 prepare 的全卸, 保持已驻留权重在 GPU)")
+                # v14.545: 补丁确实装上了(monkey-patch), 但「保持已驻留权重在 GPU」只有在
+                # delegate 真的驻留过(_delegate_ok=True 且加载成功)时才成立。走 DynamicVRAM
+                # 流式时 0 权重驻留, 原文案会让人误以为提速生效 —— 按实际状态播报。
+                if bool(globals().get("_BSAI_V14545_DELEGATE_RESIDENT", False)):
+                    print(f"[H3 Extender] v14.209 驻留补丁已安装 (tile_count={tile_count}, "
+                          f"跳过原生 prepare 的全卸, 保持已驻留权重在 GPU)")
+                else:
+                    print(f"[H3 Extender] v14.545 驻留补丁已安装 (tile_count={tile_count}), "
+                          f"但本次 delegate 未驻留(走 DynamicVRAM 逐层流式): 该补丁只跳过原生 "
+                          f"prepare 的全卸, 不带来「权重常驻 GPU」的提速, 每步仍按需换页")
                 # v1.91: 解除 torch allocator 人为 16GB fraction 限制——运行中
                 # 某库调用过 set_per_process_memory_fraction, 使 torch 可用上限
                 # 仅 16GB, 二采全帧 staged 15.25GB + 4K workspace 3.05GB = 18.3GB
@@ -9801,10 +9961,29 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 print("[BSAI-PROF] torch.profiler 已开启(CUDA only), 整段二采采样中...", flush=True)
                             except Exception as _pe:
                                 print(f"[BSAI-PROF] profiler启动失败(可忽略): {_pe}", flush=True)
+                        _r_noise_seed = None
+                        try:
+                            _nm_d = str(os.environ.get("BSAI_H3_REFINE_NOISE", "seed")).strip().lower()
+                            if _nm_d in ("seed", "1", "true", "on"):
+                                _same_n = locals().get("_r_noise_same", None)
+                                if _same_n is not None:
+                                    _r_noise_seed = _same_n
+                                    print(f"[H3 Extender] v14.544 二采 noise: 同源 ε(一采形状→二采形状,已归一) "
+                                          f"与一采 latent 内的噪声同一颗 (seed={int(seed)})", flush=True)
+                                else:
+                                    _r_noise_seed = comfy.sample.prepare_noise(samples, int(seed), None)
+                                    if isinstance(_r_noise_seed, (list, tuple)):
+                                        _r_noise_seed = comfy.nested_tensor.NestedTensor(tuple(_r_noise_seed))
+                                    print(f"[H3 Extender] v14.544 二采 noise: 无同源 ε 可用, 回退 prepare_noise "
+                                          f"按二采形状生成 (seed={int(seed)})", flush=True)
+                        except Exception as _nse:
+                            _r_noise_seed = None
+                            print(f"[H3 Extender] v14.544 二采 noise 生成失败回退空噪声: {_nse}", flush=True)
                         try:
                             with _aimdo_disabled():
                                 _r_samples = _r_guider.sample(
-                                comfy.sample.prepare_empty_noise(samples),
+                                (_r_noise_seed if _r_noise_seed is not None
+                                 else comfy.sample.prepare_empty_noise(samples)),
                                 _r_latent["samples"],
                                 _r_sampler,
                                 _r_sigmas,
@@ -15563,23 +15742,45 @@ class BSAIH3FilmFactory:
                 # refine_upscale_factor + refine_align_to 换算, 工作流里是 1280x704/32)。
                 _b62_pick = ""
                 try:
-                    for _nm in _ff_get_upscaler_models():
-                        _nml = str(_nm).lower()
-                        if "latent_upscaler_3d" in _nml and "fp16" in _nml:
+                    _b62_all = list(_ff_get_upscaler_models())
+                    # v14.538 (fix): 严格对齐参考工作流 #606 —— 优先精确锁定
+                    # minimax_h3_latent_upscaler_3d_fp32.pth(原版 3D 放大器)。
+                    # 旧逻辑遍历 "bf16|fp32" 时先命中 conv_v1_bf16(完全不同的卷积版网络),
+                    # 放大产物偏糊, 二采在糊 latent 上微调 -> 成片整屏发糊(实测)。
+                    # conv 版只在用户没有原版权重时才兜底, 不再抢占首选。
+                    for _nm in _b62_all:
+                        if str(_nm).lower().endswith("minimax_h3_latent_upscaler_3d_fp32.pth"):
                             _b62_pick = _nm
                             break
                     if not _b62_pick:
-                        for _nm in _ff_get_upscaler_models():
+                        for _nm in _b62_all:
                             _nml = str(_nm).lower()
-                            if ("latent_upscaler_3d" in _nml
-                                    and ("bf16" in _nml or "fp32" in _nml)):
+                            if ("latent_upscaler_3d" in _nml and "fp16" in _nml
+                                    and "conv" not in _nml):
                                 _b62_pick = _nm
                                 break
                     if not _b62_pick:
-                        for _nm in _ff_get_upscaler_models():
+                        for _nm in _b62_all:
+                            _nml = str(_nm).lower()
+                            if ("latent_upscaler_3d" in _nml
+                                    and ("bf16" in _nml or "fp32" in _nml)
+                                    and "conv" not in _nml):
+                                _b62_pick = _nm
+                                break
+                    if not _b62_pick:
+                        for _nm in _b62_all:
+                            _nml = str(_nm).lower()
+                            if "latent_upscaler_3d" in _nml and "conv" not in _nml:
+                                _b62_pick = _nm
+                                break
+                    if not _b62_pick:
+                        for _nm in _b62_all:
                             if "latent_upscaler_3d" in str(_nm).lower():
                                 _b62_pick = _nm
                                 break
+                    if _b62_pick:
+                        print(f"[H3 Extender] v14.538 BSAI6+2 3D放大器选定: {_b62_pick} "
+                              f"(优先参考工作流原配 3d_fp32.pth)", flush=True)
                 except Exception:
                     _b62_pick = ""
                 if _b62_pick:
@@ -16010,9 +16211,21 @@ class BSAIH3FilmFactory:
                 # #672 H3SigmaRefiner(1, 0.7, 0, "cosine") 给出整条 4 步曲线,
                 # transition_step=3 → 低清腿 3 步 / 高清腿 1 步(与 v2.0 的 2+2 同引擎)。
                 # 与二采下拉 _SP_SELF31 同口径。
-                globals()["_BSAI_SL20_TRANSITION_STEP"] = 3
-                steps = int(_BSAI_SL20_TRANSITION_STEP)
-                refine_steps = int(_BSAI_SL20_TOTAL_STEPS) - int(_BSAI_SL20_TRANSITION_STEP)
+                # v14.551: 总步数/切点可用 env 覆盖(默认 4/3 保持不变)。
+                _sl_trans = max(1, int(os.environ.get("BSAI_H3_SELF31_TRANS", "3") or 3))
+                _sl_total = int(os.environ.get("BSAI_H3_SELF31_TOTAL", "0") or 0)
+                if _sl_total <= 0:
+                    _sl_total = int(_BSAI_SL20_TOTAL_STEPS)
+                _sl_total = max(_sl_trans + 1, _sl_total)
+                globals()["_BSAI_SL20_TRANSITION_STEP"] = _sl_trans
+                globals()["_BSAI_SL20_TOTAL_STEPS"] = _sl_total
+                # v14.552 (2026-12-01): 一采步数与二采切点解耦。此前 steps 直接取
+                # _sl_trans, 想抬一采步数就必须把 transition 推到很低的 σ(实测 7/8 档
+                # 切点 σ=0.2278, 2MP 高清腿只剩 1 步轻描 -> 锐度反降)。参考流第 4 套是
+                # 「一采 8 步 @0.5MP + 二采 denoise 0.55 起 3 NFE」, 两者互不相干。
+                _sl_first = int(os.environ.get("BSAI_H3_SELF31_FIRST_STEPS", "0") or 0)
+                steps = int(_sl_first) if _sl_first > 0 else int(_sl_trans)
+                refine_steps = int(_sl_total) - int(_sl_trans)
                 tile_count = 16
                 refine_enable = True
                 refine_upscale_factor = 2.0
@@ -16036,7 +16249,8 @@ class BSAIH3FilmFactory:
                 _prog_enabled = True
                 print("[H3 Extender] 🪄 v14.533 BSAI SelfLift3+1二采 (渲染管道, progressive_sample): "
                       f"一采 {steps} 步 @{_dff_first_mp}MP + 二采 {refine_steps} 步 euler @{_dff_target_mp}MP "
-                      "(低清腿 3 步 + 一致性提升端点 + 高清腿 1 步, transition_step=3); "
+                      f"(低清腿 {steps} 步 + 一致性提升端点 + 高清腿 {refine_steps} 步, "
+                      f"transition_step={_sl_trans}, 总 {_sl_total} NFE); "
                       "照源第4套 #679 SelfLiftAvatarH3Sampler / #672 H3SigmaRefiner(1,0.7,cosine) / #663 契约")
             elif _rp_mode == "BSAI分块二采 (n_tiles=2 pad128 batch4)":
                 # v14.407: 源 #699 GoohaiMinimaxH3TiledSampler(True, 2, 128, False, 4)
@@ -16497,10 +16711,38 @@ class BSAIH3FilmFactory:
             # ===== v14.408: 「1采管线」+「2采管线」双下拉 =====
             # 两个下拉默认都是 Follow(跟随主档)。默认值下下面这段一个变量都不碰,
             # 所以 46 个既有档的行为与 v14.407 逐项一致。只有显式选了非 Follow 值才覆盖。
-            _fp_raw = str(kwargs.get("first_pass_pipeline", "") or "")
+            _fp_raw = str(kwargs.get("first_pass_pipeline", "") or "").strip()
             _fp_sel = _FIRST_PASS_ZH2EN.get(_fp_raw, _fp_raw)
-            _sp_raw = str(kwargs.get("second_pass_pipeline", "") or "")
+            _sp_raw = str(kwargs.get("second_pass_pipeline", "") or "").strip()
             _sp_sel = _SECOND_PASS_ZH2EN.get(_sp_raw, _sp_raw)
+            # v14.545 (2026-12-01): 下拉值容错 —— 根治「横幅说 A、实际跑 B」。
+            # 事故现场: 工作流存的是 first_pass_pipeline='Single-pass seamless (recommended)'
+            # 与 second_pass_pipeline='inherit'(都是别的下拉的遗留值, 不是本下拉的合法档位)。
+            # 旧逻辑把它们判为「未识别档位」后不退出覆盖分支, 继续往下走, 触发
+            # _bsai_6plus2_split 把主档刚设好的「3 步 / denoise 0.55」覆盖成「2 步 / σ0.7207」,
+            # 而主档横幅早已打印「3 步 0.55」-> 日志自相矛盾, 配方被打坏且无人察觉。
+            # 现规则: 非合法档位一律按「跟随主档」处理(一个变量都不碰), 并明说原因。
+            _VALID_FP = {_FP_FOLLOW, _FP_FAST6, _FP_SELF5, _FP_FULL6}
+            _VALID_SP = {_SP_FOLLOW, _SP_OFF, _SP_STD, _SP_TURBO, _SP_SELF,
+                         _SP_SELF20, _SP_TILED, _SP_EULER3, _SP_SELF31}
+            _sel_alias = {"", "inherit", "inherit (跟随一采)", "inherit(跟随一采)",
+                          "follow", "跟随主档", "跟随主档 (默认)",
+                          str(_FP_FOLLOW).strip().lower(), str(_SP_FOLLOW).strip().lower()}
+            if str(_fp_sel).strip().lower() in _sel_alias:
+                _fp_sel = _FP_FOLLOW
+            if str(_sp_sel).strip().lower() in _sel_alias:
+                _sp_sel = _SP_FOLLOW
+            if _fp_sel not in _VALID_FP:
+                print(f"[H3 Extender] v14.545 1采管线: 值 {_fp_raw!r} 不是该下拉的合法档位"
+                      f"(旧工作流遗留/前端默认值), 按「跟随主档」处理, 主档一采配方不受影响",
+                      flush=True)
+                _fp_sel = _FP_FOLLOW
+            if _sp_sel not in _VALID_SP:
+                print(f"[H3 Extender] v14.545 2采管线: 值 {_sp_raw!r} 不是该下拉的合法档位"
+                      f"(旧工作流遗留/前端默认值), 按「跟随主档」处理, 主档二采配方保持不变",
+                      flush=True)
+                _sp_sel = _SP_FOLLOW
+            _sp_explicit_override = False
             if _fp_sel and _fp_sel != _FP_FOLLOW:
                 if _fp_sel == _FP_FAST6:
                     steps, sampler_name = 6, "euler"
@@ -16522,6 +16764,7 @@ class BSAIH3FilmFactory:
                     # v14.411: 未识别档位不静默落空, 播报后沿用主档一采配方
                     print(f"[H3 Extender] v14.408 1采管线: 未识别档位 {_fp_sel!r}, 沿用主档一采配方", flush=True)
             if _sp_sel and _sp_sel != _SP_FOLLOW:
+                _sp_explicit_override = True
                 refine_upscale_factor = max(float(refine_upscale_factor or 0.0), 2.0)
                 refine_align_to = 32
                 _rp_no_temp_chunk = True
@@ -16602,12 +16845,16 @@ class BSAIH3FilmFactory:
                         refine_sampler, refine_steps, refine_denoise = "euler", 2, 0.45
                         _FF_SPLIT_SIGMA_MODE = True
                         _sp_sig = "euler 低噪 2 步 + 真分块 2 tiles/pad 128/batch 4"
+                    _sp_unknown = False
                     if _sp_sig is None:
-                        # v14.411: 未知/未映射档位不再抛 UnboundLocalError, 沿用主档二采配方并播报
-                        print(f"[H3 Extender] v14.408 2采管线: 未识别档位 {_sp_sel!r}, 沿用主档二采配方", flush=True)
-                        _sp_sig = "未识别档位 (沿用主档)"
+                        # v14.545: 兜底 —— 走到这里说明档位枚举有值但没写分支。
+                        # 绝不在此回落切分(会把主档配方改写成 σ0.72+2步), 只保持主档配方并如实播报。
+                        print(f"[H3 Extender] v14.545 2采管线: 档位 {_sp_sel!r} 暂无对应分支实现, "
+                              f"按「沿用主档二采配方」处理(不做任何切分改写)", flush=True)
+                        _sp_sig = "未经分支实现 (沿用主档)"
+                        _sp_unknown = True
                     # 低噪段从"一采所用的那条曲线"切出来, 保证 1采+2采连续
-                    if _sp_sel not in (_SP_SELF20, _SP_EULER3, _SP_SELF31) and refine_sigmas is None:
+                    if (not _sp_unknown) and _sp_sel not in (_SP_SELF20, _SP_EULER3, _SP_SELF31) and refine_sigmas is None:
                         try:
                             if str(scheduler) in ("bsai_selflift_high", "bsai_selflift_low"):
                                 _sp_hi, _sp_lo = _bsai_selflift_split(model, tag="1采+2采 低噪段")
@@ -16623,7 +16870,9 @@ class BSAIH3FilmFactory:
                           f"{refine_sampler} {refine_steps} 步, 起点 σ={float(refine_denoise):.4f}, "
                           f"放大 x{refine_upscale_factor}", flush=True)
             if _rp_handled:
-                print(f"[H3 Extender] v14.172 渲染管道: {_rp_mode} -> 一采steps={steps} 二采steps={refine_steps} tile={tile_count} denoise={refine_denoise} (速度档不叠加)")
+                _ovr_note = (" [注意] 下方「2采管线」下拉已显式覆盖: 实际二采配方见上一行, 不以本条渲染管道横幅为准"
+                             if locals().get("_sp_explicit_override") else "")
+                print(f"[H3 Extender] v14.172 渲染管道: {_rp_mode} -> 一采steps={steps} 二采steps={refine_steps} tile={tile_count} denoise={refine_denoise} (速度档不叠加){_ovr_note}")
                 speed_preset = "custom"  # 防下方 speed_preset 分支再覆盖配方档参数
                 # v14.375 (2026-11-11): 采样档 vs 渲染管道，谁说了算 —— 一镜到底「单采无缝」
                 # 不再静默吃掉管线二采。
@@ -16668,17 +16917,19 @@ class BSAIH3FilmFactory:
             _ext_summary = " / ".join(
                 f"{_kw}: {', '.join(_hits[:3])}{' ...' if len(_hits) > 3 else ''}"
                 for _kw, _hits in _ext_sparse_seen.items())
-            print(f"[H3 Extender] v14.258 已检测到外部稀疏注意力节点: {_ext_summary}")
+            print(f"[H3 Extender] v14.543 环境信息: ComfyUI 已注册外部稀疏注意力节点【类】: {_ext_summary} "
+                  f"(只说明这些节点可用, 不代表本图接入)")
             if "veda" in _ext_sparse_seen or "spark" in _ext_sparse_seen:
-                print("[H3 Extender] ⚠️ v14.258 警告: 同时挂 Veda/Spark-H3 外部稀疏注意力与插件 "
-                      "sol_attn(sol_max_tokens 门控)会互相抢占/踢掉对方, 请只保留一个 —— "
-                      "用插件 Sol-Attn 就别接外部稀疏节点, 反之亦然")
+                print("[H3 Extender] v14.543 提示: 环境里装有 Veda/Spark-H3 稀疏注意力节点【类】, "
+                      "这只是节点类可用的信息, 不代表当前工作流已接入它们。仅当图中【实际连接且未旁路】"
+                      "这类节点时, 才会与插件 sol_attn(sol_max_tokens 门控)互相抢占, 那时二选一; "
+                      "未连接/旁路(mode=4)时无需任何处理, 本条不影响出图")
         if _has_segattn:
-            print("[H3 Extender] v14.234 ✅ 已检测到 KJNodes PathchSageAttentionKJ (SegAttention 2.2.0) — "
-                  "插件注意力 override 让位协同, 稀疏注意力交 SegAttention 接管")
+            print("[H3 Extender] v14.543 环境信息: 已安装 KJNodes PathchSageAttentionKJ(SegAttention) —— "
+                  "仅表示该节点类可用, 不表示本图已接入; 本插件不会因此改变或让出任何注意力行为")
         else:
-            print("[H3 Extender] v14.234 未检测到 SegAttention: 安装 KJNodes + SegAttention 2.2.0 环境包 "
-                  "(匹配 Python/Torch/CUDA) 叠加可再降 81% 耗时 — 平缓文戏场景推荐, 高动态场景请酌情")
+            print("[H3 Extender] v14.543 环境信息: 未检测到 SegAttention(KJNodes PathchSageAttentionKJ), "
+                  "如需额外提速可安装匹配 Python/Torch/CUDA 的 SegAttention 环境包; 不装不影响出图")
         # v14.220 直播带货配音模式音频参数精修（在采样配方之后、进采样之前生效）。
         # 01/02 走「全自动」配方的音频重绘 0.7（精修模型生成人声清晰度）；
         # 03 声音完全由外部 lip_voice 提供 → 锁定（0.0）不重绘，避免外部原声被二次处理。
@@ -17586,8 +17837,36 @@ class BSAIH3FilmFactory:
                 _df_ref_h = int(requested_resolution.get("height") or 0)
             except (TypeError, ValueError):
                 _df_ref_w, _df_ref_h = 0, 0
-            _df_fw, _df_fh = _ff_director_canvas(_dff_first_mp, _df_ref_w, _df_ref_h)
-            _df_tw, _df_th = _ff_director_canvas(_dff_target_mp, _df_ref_w, _df_ref_h)
+            # v14.550 (2026-12-01, 用户口径): 显式目标尺寸旁路。
+            # 参考工作流 #606 MinimaxH3LatentUpscaler3D 用 'target dimensions'
+            # 直接写死 1920x1088; 而本插件按「面积(MP)+参考宽高比+32px 对齐」反推,
+            # #226 参考画布 992x544 的宽高比是 1.8235, 1920x1088 是 1.7647, 比例
+            # 不同 -> 任何 MP 值都反推不出 1088(实测 2.0MP -> 1920x1056, 再被单标量
+            # 因子取整成 1920x1024)。另外 1088 = 2x544, 需要一采交 960x544
+            # (0.5314MP), 但一采有 0.5MP 面积上限, 会被收紧循环压成 512。
+            # 现在: 设 BSAI_H3_REFINE_TARGET=1920x1088 即走直通 —— 一采取目标的
+            # 1/2(32px 对齐), 二采仍是单一因子 2.000 精确命中双轴, 不做非均匀拉伸。
+            _df_exp = str(os.environ.get("BSAI_H3_REFINE_TARGET", "")).strip().lower()
+            _df_ew = _df_eh = 0
+            if _df_exp and _df_exp not in ("0", "off", "false", "none"):
+                try:
+                    _sep = "x" if "x" in _df_exp else "*"
+                    _a, _b = _df_exp.split(_sep, 1)
+                    _df_ew, _df_eh = int(float(_a)), int(float(_b))
+                except Exception:
+                    _df_ew = _df_eh = 0
+            if _df_ew >= 256 and _df_eh >= 256:
+                _df_tw = _ff_snap_to_multiple(_df_ew, 32)
+                _df_th = _ff_snap_to_multiple(_df_eh, 32)
+                _df_fw = max(256, _ff_snap_to_multiple(int(_df_tw) // 2, 32))
+                _df_fh = max(256, _ff_snap_to_multiple(int(_df_th) // 2, 32))
+                print(f"[H3 Extender] v14.550 二采显式目标尺寸: "
+                      f"BSAI_H3_REFINE_TARGET={_df_ew}x{_df_eh} -> 一采 "
+                      f"{_df_fw}x{_df_fh} + 二采 x2.000 -> "
+                      f"{_df_tw}x{_df_th} (直通, 不按面积反推)", flush=True)
+            else:
+                _df_fw, _df_fh = _ff_director_canvas(_dff_first_mp, _df_ref_w, _df_ref_h)
+                _df_tw, _df_th = _ff_director_canvas(_dff_target_mp, _df_ref_w, _df_ref_h)
             _df_best = _ff_director_refine_factor(_df_fw, _df_fh, _df_tw, _df_th, int(refine_align_to))
             _df_factor = float(_df_best[1])
             requested_resolution = {
@@ -20417,6 +20696,10 @@ class BSAIH3FilmFactory:
                     print(f"[H3 Extender] v14.419 clip{i + 1} 计划内切点: "
                           f"{[round(s, 3) for s in _planned_secs]}s -> "
                           f"成片帧 {[round(f) for f in _planned_out_frames]}", flush=True)
+                # v14.549: 把最终定稿的一镜到底开关同步到模块全局, 供 _sample_h3
+                # 的硬切拦截门控判定(分镜模式不拦)。每段重置一次日志闸门。
+                globals()["_BSAI_ONE_SHOT_ACTIVE"] = bool(one_shot_enabled)
+                globals()["_BSAI_CUTGATE_LOGGED"] = False
                 sampled = _sample_h3(
                     sampling_model,
                     positive,
