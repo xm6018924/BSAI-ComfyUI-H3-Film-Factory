@@ -1706,7 +1706,7 @@ def _start_video_encoder(ffmpeg, temp_video, width, height, fps, codec, crf, pre
 
 
 def _despeckle_frames(images, chroma_radius=13, chroma_knee=0.07, chroma_span=0.12,
-                      luma_thr=0.16, luma_span=0.12, luma_ratio=2.5):
+                      luma_thr=0.16, luma_span=0.12, luma_ratio=2.5, _chunk_stage=False):
     """v14.190: 去除 VAE 解码产生的彩点/亮点(青/绿/品红/红/白 小块色斑)。
 
     成因: 低步数采样后 VAE 解码在轮廓/高光处逐通道过冲(如 R=1.4/G=0.1/B=0.05),
@@ -1727,6 +1727,38 @@ def _despeckle_frames(images, chroma_radius=13, chroma_knee=0.07, chroma_span=0.
     import torch as _t
     if images is None or int(images.numel()) == 0 or int(images.shape[-1]) < 3:
         return images
+    # v14.562 (2026-12-03): 搬 GPU 分块执行。原实现整段 [328,1088,1984,3] 在 CPU
+    # 单线程跑, 实测 ~8 分钟/段 + 30GB 内存; 1280 万像素 × 13×13/5×5 均值池化在
+    # cuda 上快两个数量级。按时间块切分以限制显存(默认 24 帧 ≈ 0.6GB 峰值)。
+    if (not _chunk_stage) and images.dim() >= 4 and int(images.shape[0]) > 1 \
+            and _t.cuda.is_available() \
+            and str(os.environ.get("BSAI_H3_DESPECKLE_DEVICE", "auto")).strip().lower() != "cpu":
+        _n = max(1, int(os.environ.get("BSAI_H3_DESPECKLE_CHUNK", "12")))
+        _out_chunks = []
+        _use_gpu = True
+        for _s in range(0, int(images.shape[0]), _n):
+            _blk = images[_s:_s + _n]
+            _kw = dict(chroma_radius=chroma_radius, chroma_knee=chroma_knee,
+                       chroma_span=chroma_span, luma_thr=luma_thr,
+                       luma_span=luma_span, luma_ratio=luma_ratio, _chunk_stage=True)
+            if _use_gpu:
+                try:
+                    with _t.no_grad():
+                        _r = _despeckle_frames(_blk.to("cuda", non_blocking=True), **_kw)
+                    _out_chunks.append(_r.to("cpu"))
+                    del _r
+                    continue
+                except Exception as _ge:
+                    _use_gpu = False
+                    try:
+                        _t.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    logging.warning("[despeckle] GPU 分块失败, 回退 CPU: %s: %s",
+                                    type(_ge).__name__, _ge)
+            with _t.no_grad():
+                _out_chunks.append(_despeckle_frames(_blk, **_kw))
+        return _t.cat(_out_chunks, dim=0)
     _was_u8 = images.dtype == _t.uint8
     _x = images[..., :3].to(_t.float32)
     if _was_u8:
