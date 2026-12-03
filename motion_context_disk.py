@@ -1078,57 +1078,13 @@ def _restore_tail_latents(data_path, manifest_path, saved_latents):
     return _load_manifest_from_paths(data_path, manifest_path)
 
 
-def _save_tail_latents_to_disk(data_path, manifest, from_index, owner_id):
-    """Save tail latents to a .pt file on disk for cross-execution persistence.
-
-    This is used by the single-clip regenerate flow: when the user clicks ↻
-    on one clip, tail latents are saved to disk before truncation, and restored
-    later when the user clicks '合并输出' (Merge Output).
-    """
-    import torch
-    root = _ensure_cache_root()
-    tail_file = root / f"tail_{_safe_name(owner_id)}.pt"
-
-    segments = manifest.get("segments", [])
-    saved = []
-    for i in range(int(from_index), len(segments)):
-        seg = segments[i]
-        video = _load_segment_video(data_path, seg).clone()
-        audio = _load_segment_audio(data_path, seg).clone()
-        saved.append({
-            "video": video,
-            "audio": audio,
-            "frames": int(seg["frames"]),
-            "trim_frames": int(seg.get("trim_frames", 0)),
-            "color_adjustment": seg.get("color_adjustment"),
-        })
-
-    torch.save(saved, str(tail_file))
-    print(f"[H3 Disk Cache] Saved {len(saved)} tail clip(s) to disk: {tail_file}")
-    return saved
-
-
-def _load_tail_latents_from_disk(owner_id):
-    """Load previously saved tail latents from disk.
-
-    Returns the saved list or None if no file exists.
-    """
-    import torch
-    root = _ensure_cache_root()
-    tail_file = root / f"tail_{_safe_name(owner_id)}.pt"
-    if not tail_file.exists():
-        return None
-    try:
-        saved = torch.load(str(tail_file), weights_only=False)
-        print(f"[H3 Disk Cache] Loaded {len(saved)} tail clip(s) from disk: {tail_file}")
-        return saved
-    except Exception as e:
-        print(f"[H3 Disk Cache] Failed to load tail latents: {e}")
-        return None
-
-
 def _delete_tail_latents_from_disk(owner_id):
-    """Delete the saved tail latents file after successful merge."""
+    """Delete a legacy tail-latents file left by an older build.
+
+    The on-disk tail cache is no longer written anywhere: it used to be read
+    back with an unrestricted pickle load. This helper only removes stale
+    artifacts so an old file cannot influence a run.
+    """
     root = _ensure_cache_root()
     tail_file = root / f"tail_{_safe_name(owner_id)}.pt"
     if tail_file.exists():
@@ -1140,7 +1096,7 @@ def _delete_tail_latents_from_disk(owner_id):
 
 
 def _has_tail_latents_on_disk(owner_id):
-    """Check if saved tail latents exist on disk."""
+    """Legacy check: does a tail-latents file from an older build still exist?"""
     root = _ensure_cache_root()
     tail_file = root / f"tail_{_safe_name(owner_id)}.pt"
     return tail_file.exists()

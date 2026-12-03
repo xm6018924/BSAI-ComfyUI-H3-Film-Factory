@@ -101,8 +101,6 @@ from .motion_context_disk import (
     _comfy_media_item,
     _save_tail_latents,
     _restore_tail_latents,
-    _save_tail_latents_to_disk,
-    _load_tail_latents_from_disk,
     _delete_tail_latents_from_disk,
     _has_tail_latents_on_disk,
     _snapshot_chain,
@@ -10021,7 +10019,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     _wv_w = next((m for m in _wflat_w if m.dim() == 5), None)
                     if _wv_w is None:
                         raise RuntimeError(
-                            "samples 里没有 5 维视频成员: type=%s shapes=%s"
+                            "samples has no 5-D video member: type=%s shapes=%s"
                             % (type(_w_lat_src.get("samples")).__name__,
                                [tuple(m.shape) for m in _wflat_w]))
                     _wa_w = next((m for m in _wflat_w
@@ -17785,9 +17783,10 @@ class BSAIH3FilmFactory:
                         _os_tpl_name = str(_os_tpl.get("name") or "")
                     else:
                         _os_tpl_prompt = (
-                            "镜头持续跟随主体运动，不切场、不转场、一镜到底，"
-                            "主体在画面中连续完成动作，空间与时间连续，"
-                            "音乐情绪与画面节奏同步。"
+                            "The camera keeps following the subject without cuts or "
+                            "transitions in one continuous take; the subject performs "
+                            "in-frame continuously, with continuous space and time, and the "
+                            "music mood stays in sync with the visual rhythm."
                         )
                     # 每段时长: 前 target-1 段 = 目标时长, 最后一段 = 歌曲剩余
                     _os_seg_dur = [_os_dur] * _os_target
@@ -18843,32 +18842,23 @@ class BSAIH3FilmFactory:
         generated = []
         statuses = []
 
-        # ── Merge Output mode: restore tail + produce merged video ────
-        # When user clicks "合并输出" button, this flag is set. We skip all
-        # rendering, restore any saved tail latents from disk, mark all clips
-        # as validated, and produce the merged output.
-        #
-        # Also auto-trigger merge_output if there are saved tail latents on
-        # disk and no replace_mode is active — this prevents accidental
-        # re-rendering of tail clips when the user clicks Queue without
-        # explicitly clicking "合并输出".
-        if merge_output or (not any(c.get("replace_mode", False) for c in clips)
-                             and _has_tail_latents_on_disk(owner)):
-            print("[H3 Extender] merge_output mode: restoring tail + producing merged output")
+        # ---- Merge Output mode: produce the merged video ----
+        # When the user clicks the "Merge Output" button this flag is set. We
+        # skip all rendering, mark every clip as validated, and merge from the
+        # chain that is already on disk.
+        if merge_output:
+            print("[H3 Extender] merge_output mode: producing merged output from the existing chain")
             # Clear all replace_mode flags
             for cfg in clips:
                 cfg["replace_mode"] = False
 
-            # Load saved tail latents from disk (if any)
-            disk_tail = _load_tail_latents_from_disk(owner)
-            if disk_tail is not None:
-                print(f"[H3 Extender] merge_output: restoring {len(disk_tail)} tail clip(s) from disk")
-                restored_manifest = _restore_tail_latents(data_path, manifest_path, disk_tail)
-                if restored_manifest is not None:
-                    manifest = restored_manifest
+            # The on-disk tail cache was removed: it was read back with an
+            # unrestricted pickle load (weights_only=False) while nothing in this
+            # repo ever wrote it. Only a stale file from an older build can still
+            # be present, so drop it and merge from the existing chain.
+            if _has_tail_latents_on_disk(owner):
                 _delete_tail_latents_from_disk(owner)
-            else:
-                print("[H3 Extender] merge_output: no saved tail latents found, using existing chain as-is")
+                print("[H3 Extender] merge_output: removed legacy tail-latent file, merging from the existing chain")
 
             # Mark all clips as validated
             final_manifest = _load_manifest_from_paths(data_path, manifest_path)
