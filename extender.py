@@ -4300,6 +4300,22 @@ def _make_ref2va_conditioning(
         # 采样后 staged 池/prefetch 队列不随 ComfyUI unload 释放, 物理 free 被占 ~7GB,
         # TE 14.96GB 全量驻留后 843MiB 激活即 OOM(free according to CUDA=0)。
         _vram_preflight_guard("te-cond")
+        # v14.570 (2026-12-03 根治): TE 阶段显存超卖。
+        # 实测 clip2 TE 40 分钟不动: 编码中 local=22.6GB + shared=2.7GB = 25.4GB, 超过 24.4GB
+        # 物理容量, WDDM 在专用显存/系统内存间反复搬页(local/shared 反向摆动 ±200MB),
+        # SM 报 99% 但只有 90W(显存带宽 2%), CPU 单核 100% 全在 cuda 同步自旋 —— 不是算不动,
+        # 是在换页。做法: 给 TE 阶段额外预留 3GB 预算, 让 load_models_gpu 认为可用仅 ~16.5GB,
+        # TE 全量 14.6GB 仍装得下, 但激活超额时走部分加载/流式, 而不是把卡吃穿交给 WDDM。
+        # 编码结束(下方 finally)恢复原值, 不影响一采/二采的显存门控。
+        _extra_res_before = None
+        try:
+            _extra_res_before = _cmm.EXTRA_RESERVED_VRAM
+            _cmm.EXTRA_RESERVED_VRAM = _extra_res_before + 3 * 1024**3
+            print(f"[H3 Extender] v14.570 TE 阶段额外预留 3.00GB: EXTRA_RESERVED_VRAM "
+                  f"{_extra_res_before/1024**3:.2f}GB -> {_cmm.EXTRA_RESERVED_VRAM/1024**3:.2f}GB "
+                  f"(防 WDDM 超卖换页)", flush=True)
+        except Exception as _e_res:
+            print(f"[H3 Extender] v14.570 TE 预留设置失败(忽略): {_e_res}", flush=True)
     except Exception:
         pass
     # v1.24: TE 计算临时切 bf16——ComfyUI sd1_clip forward 把 dtype hardcode 为 float32，
@@ -4340,6 +4356,15 @@ def _make_ref2va_conditioning(
     try:
         cond = clip.encode_from_tokens_scheduled(tokens)
     finally:
+        # v14.570: 恢复 TE 阶段临时加的 3GB 预留, 让一采/二采沿用原来的显存预算。
+        try:
+            if '_extra_res_before' in locals() and _extra_res_before is not None:
+                import comfy.model_management as _cmm_res
+                _cmm_res.EXTRA_RESERVED_VRAM = _extra_res_before
+                print(f"[H3 Extender] v14.570 TE 阶段预留已恢复: EXTRA_RESERVED_VRAM "
+                      f"-> {_extra_res_before/1024**3:.2f}GB", flush=True)
+        except Exception:
+            pass
         if _te_bf16_patched and _tf_target is not None and _orig_tf_forward is not None:
             try:
                 _tf_target.forward = _orig_tf_forward
@@ -9385,7 +9410,12 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             # latent 120x68 x87 帧 = 709,920 tokens —— 完美版就是在这个规模上直跑 sol-attn 稀疏。
             # 600k 门会把它误判为病态并降级 dense(SageAttention) 导致发糊, 故抬到 900k,
             # 只有超过 873k 基准病态线(>600s/步)的超大分辨率才回退 dense。
-            _REFINE_MAX_SOL_TOKENS = 900000
+            # v14.571 (2026-12-03): 900k 硬门把 396 帧段(986,544 tokens)误判病态 ->
+            # 降级 dense(SageAttention) 全序列注意力, 24GB 卡上 local+shared 冲到 46GB
+            # 换页, 二采首步 24 分钟零进度。实测 817,904 tokens 走稀疏 192.9s/步,
+            # 门限抬到 1.10M 让 ~1M 规模继续走 Sol-Attn 稀疏; 真病态(>1.1M)仍回退 dense。
+            # 回退开关: BSAI_H3_REFINE_MAX_SOL_TOKENS=900000 恢复旧门。
+            _REFINE_MAX_SOL_TOKENS = int(os.environ.get("BSAI_H3_REFINE_MAX_SOL_TOKENS", "1100000"))
             try:
                 _r_tok_gate = 0
                 _r_m_gate, _ = _ff_extract_members(samples)
@@ -9941,8 +9971,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 try:
                     import torch as _t91
                     # v14.425: 无条件 set 1.0 (get 被 VRAM-Unlock 恒返回 1.0, 判断失效)
-                    _t91.cuda.set_per_process_memory_fraction(1.0)
-                    print("[H3 Extender] v1.91/v14.425 二采前 fraction 无条件重置为 1.0 (二采可用 23.86GB)")
+                    # v14.572 (2026-12-03): 超大 token 二采不再无条件吃满。986,544 tokens 时
+                    # 权重 21.98GB 全驻留 + Sol-Attn workspace 4.06GB = 26GB > 23.86GB ->
+                    # OOM -> 回退一采。按 token 规模给 fraction 留出 workspace 头寸,
+                    # DynamicVRAM 才会提前页出权重而不是撞墙。
+                    _frac91 = 1.0
+                    try:
+                        _m91, _ = _ff_extract_members(samples)
+                        _tk91 = (int(_m91[0].shape[2]) * int(_m91[0].shape[-2])
+                                 * int(_m91[0].shape[-1]))
+                        if _tk91 > 920000:
+                            _frac91 = float(os.environ.get("BSAI_H3_REFINE_FRACTION", "0.80"))
+                    except Exception:
+                        _tk91, _frac91 = 0, 1.0
+                    _t91.cuda.set_per_process_memory_fraction(_frac91)
+                    print(f"[H3 Extender] v1.91/v14.425 二采前 fraction 重置为 {_frac91:.2f} "
+                          f"(二采可用 {23.86*_frac91:.2f}GB, tokens={_tk91:,})", flush=True)
                 except Exception as _e91:
                     print(f"[H3 Extender] v1.91 fraction reset 失败: {_e91}")
                 # v14.251 (2026-10-29): 二采首步预热 —— 第 1 大步的"初始化税"

@@ -1009,10 +1009,20 @@ def _truncate_chain(data_path, manifest_path, manifest, index, reason=""):
     _write_json_atomic(manifest_path, reduced)
 
     _ensure_data_file(data_path)
-    with open(data_path, "r+b") as f:
-        f.truncate(truncate_at)
-        f.flush()
-        os.fsync(f.fileno())
+    # v14.572 (2026-12-03): 链文件被其它句柄占用(预览读取/杀毒/播放器)时 truncate 会抛
+    # PermissionError 直接把整个任务打挂。改成短间隔重试, 仍失败才抛出。
+    _trunc_at = int(truncate_at)
+    for _trunc_try in range(8):
+        try:
+            with open(data_path, "r+b") as f:
+                f.truncate(_trunc_at)
+                f.flush()
+                os.fsync(f.fileno())
+            break
+        except PermissionError:
+            if _trunc_try >= 7:
+                raise
+            time.sleep(0.5)
     return reduced
 
 
