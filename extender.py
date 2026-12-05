@@ -119,7 +119,7 @@ from .patch_h3_audio_row_order import (
 # v2.140: 字幕烧录（clips_json 的 subtitle 字段 → ffmpeg drawtext 上屏）
 from . import bsai_h3_subtitle_burn as subtitle_burn
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -22137,7 +22137,88 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 }
 
 
+_SYSTEM_FONT_CACHE = None
+
+
+def _list_system_fonts(force=False):
+    """v2.141: 枚举 C:\\Windows\\Fonts 下可给 ffmpeg drawtext 用的字体。
+
+    返回 [{"file": "msyh.ttc", "label": "Microsoft YaHei & Microsoft YaHei UI"}, ...]
+    label 取自注册表 Fonts 键（安装时的显示名），拿不到就用文件名；
+    只保留磁盘上真实存在的文件（注册表可能残留已删除字体）。
+    结果进程内缓存（装了新字体重启 ComfyUI 即可刷新）。
+    """
+    global _SYSTEM_FONT_CACHE
+    if _SYSTEM_FONT_CACHE is not None and not force:
+        return _SYSTEM_FONT_CACHE
+    names = {}
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+        )
+        i = 0
+        while True:
+            try:
+                disp, val, _ = winreg.EnumValue(key, i)
+            except OSError:
+                break
+            i += 1
+            if not isinstance(val, str):
+                continue
+            fn = val.replace("\\", "/").split("/")[-1].strip()
+            if not fn:
+                continue
+            label = str(disp or "").strip()
+            for junk in ("(TrueType)", "(OpenType)", "(All Res)", "(PostScript)"):
+                label = label.replace(junk, "")
+            label = label.strip() or fn
+            if fn.lower() not in names:
+                names[fn.lower()] = {"file": fn, "label": label}
+        try:
+            winreg.CloseKey(key)
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[H3 Extender] 读取字体注册表失败(回退文件名): {e}")
+
+    disk_set = set()
+    try:
+        fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        for p in sorted(fonts_dir.glob("*")):
+            if p.suffix.lower() not in (".ttf", ".ttc", ".otf") or not p.is_file():
+                continue
+            k = p.name.lower()
+            disk_set.add(k)
+            if k in names:
+                names[k]["file"] = p.name
+            else:
+                names[k] = {"file": p.name, "label": p.stem}
+    except Exception as e:
+        print(f"[H3 Extender] 枚举字体目录失败: {e}")
+
+    if disk_set:
+        names = {k: v for k, v in names.items() if k in disk_set}
+
+    out = list(names.values())
+    pin = ["msyh.ttc", "msyhbd.ttc", "msyhl.ttc", "simhei.ttf", "simsun.ttc", "arial.ttf"]
+    rank = {n: i for i, n in enumerate(pin)}
+    out.sort(key=lambda x: (rank.get(x["file"].lower(), 99), x["label"].lower()))
+    _SYSTEM_FONT_CACHE = out
+    print(f"[H3 Extender] 系统字体清单: {len(out)} 个")
+    return out
+
+
 if getattr(PromptServer, "instance", None) is not None:
+    @PromptServer.instance.routes.get("/h3_extender/fonts")
+    async def h3_extender_fonts(request):
+        """v2.141: 列出 C:\\Windows\\Fonts 可用字体（卡片 Font 下拉全量同步）。"""
+        try:
+            return web.json_response({"fonts": _list_system_fonts()})
+        except Exception as e:
+            return web.json_response({"fonts": [], "error": str(e)})
+
     @PromptServer.instance.routes.post("/h3_extender/ref/upload")
     async def h3_extender_ref_upload(request):
         """Upload one image reference and store the actual pixels internally."""

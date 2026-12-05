@@ -4,6 +4,19 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.141 (2026-12-06) 修复 — 字幕字体下拉全量同步 C:\Windows\Fonts / Font list synced with system fonts
+
+**问题**：CLIP 卡片 Subtitle 的 Font 下拉只有 4 个写死的选项（Microsoft YaHei / SimHei / SimSun / Arial），装了别的字体也用不上。
+
+**改动**
+- 后端新增 `GET /h3_extender/fonts`：读注册表 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts` 取安装显示名，再与 `C:\Windows\Fonts` 里的 `.ttf/.ttc/.otf` 求交集（注册表残留的已删字体不会出现在列表里，避免选了静默回退）；进程内缓存，装新字体重启 ComfyUI 即刷新；常用中文字体（雅黑常规/粗/细、黑体、宋体、Arial）置顶，其余按名称排序。
+- 前端 `web/extender.js`：Font 下拉初始化先用 5 个内置回退项保证可用，随后 `fetch("/h3_extender/fonts")` 一次性拉全量并重建选项（全局 Promise 缓存，节点里多少张卡片都只请求一次）；当前 clip 已选但列表里没有的字体自动补一条「(当前)」；下拉宽度放宽到 190px。
+- 烧录侧 `resolve_font` 沿用文件名解析，下拉里的任何字体文件都能直接被 ffmpeg drawtext 使用。
+
+**实测**：本机返回 **545** 个字体，前 6 项为 msyh.ttc / msyhbd.ttc / msyhl.ttc / simhei.ttf / simsun.ttc / arial.ttf。
+
+**English**: The subtitle Font dropdown was hardcoded to 4 faces. Added `GET /h3_extender/fonts` which merges the Windows font registry (display names) with the actual files in `C:\Windows\Fonts`, caches the list, pins common CJK faces on top, and the card UI now loads the full list once per page (5 built-in fallbacks if the request fails).
+
 ### v2.140 (2026-12-06) 修复 — CLIP 卡片字幕不上屏 / Subtitle text never burned into output
 
 **问题**：CLIP 卡片 Subtitle 输入框填了文本，出片 mp4 里没有字幕。

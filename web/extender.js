@@ -4663,9 +4663,48 @@ function buildClipCard(node, runtime, clip, index) {
         fontLabel.style.cssText = "color:#888;margin-right:2px;";
         subCtrlRow.appendChild(fontLabel);
         const fontSelect = document.createElement("select");
-        fontSelect.style.cssText = "background:#1a1a1a;color:#c8c8c8;border:1px solid #333;border-radius:3px;padding:1px 3px;font-size:11px;max-width:100px;";
-        fontSelect.innerHTML = '<option value="msyh.ttc">Microsoft YaHei</option><option value="simhei.ttf">SimHei</option><option value="simsun.ttc">SimSun</option><option value="arial.ttf">Arial</option>';
-        fontSelect.value = clip.subtitle_font || "msyh.ttc";
+        fontSelect.style.cssText = "background:#1a1a1a;color:#c8c8c8;border:1px solid #333;border-radius:3px;padding:1px 3px;font-size:11px;max-width:190px;";
+        // v2.141: 字体清单全量同步 C:\Windows\Fonts（后端 /h3_extender/fonts）
+        const FALLBACK_FONTS = [
+            { file: "msyh.ttc", label: "Microsoft YaHei" },
+            { file: "msyhbd.ttc", label: "Microsoft YaHei Bold" },
+            { file: "simhei.ttf", label: "SimHei" },
+            { file: "simsun.ttc", label: "SimSun" },
+            { file: "arial.ttf", label: "Arial" },
+        ];
+        const curFont = String(clip.subtitle_font || "msyh.ttc");
+        const renderFontOptions = (list) => {
+            if (!fontSelect.isConnected) return;
+            const opts = (Array.isArray(list) && list.length) ? list : FALLBACK_FONTS;
+            fontSelect.innerHTML = "";
+            const seen = new Set();
+            for (const f of opts) {
+                if (!f || !f.file) continue;
+                const o = document.createElement("option");
+                o.value = f.file;
+                o.textContent = f.label || f.file;
+                seen.add(String(f.file).toLowerCase());
+                fontSelect.appendChild(o);
+            }
+            if (!seen.has(curFont.toLowerCase())) {
+                const o = document.createElement("option");
+                o.value = curFont;
+                o.textContent = curFont + " (当前)";
+                fontSelect.appendChild(o);
+            }
+            fontSelect.value = curFont;
+        };
+        renderFontOptions(FALLBACK_FONTS);
+        try {
+            if (!window.__bsaiH3FontsPromise) {
+                window.__bsaiH3FontsPromise = fetch("/h3_extender/fonts")
+                    .then((r) => r.json())
+                    .then((d) => (d && d.fonts) || null)
+                    .catch(() => null);
+            }
+            window.__bsaiH3FontsPromise.then(renderFontOptions).catch(() => {});
+        } catch (e) { /* 离线/旧后端：保留回退清单 */ }
+        fontSelect.value = curFont;
         fontSelect.addEventListener("change", () => {
             clip.subtitle_font = fontSelect.value;
             updateHidden(node, runtime);
