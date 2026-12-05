@@ -116,8 +116,10 @@ from .patch_h3_audio_row_order import (
     apply_patch as _apply_row_order_patch,
     is_applied as _row_order_patch_applied,
 )
+# v2.140: 字幕烧录（clips_json 的 subtitle 字段 → ffmpeg drawtext 上屏）
+from . import bsai_h3_subtitle_burn as subtitle_burn
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -11066,6 +11068,16 @@ def _default_clip(index: int = 0):
         "validated": False,
         "context_enabled": True,
         "color_adjustment": _normalize_color_adjustment(),
+        # v2.140 字幕默认值（与前端 web/extender.js 保持一致）
+        "subtitle": "",
+        "subtitle_enabled": False,
+        "subtitle_mode": "manual",
+        "subtitle_font": "msyh.ttc",
+        "subtitle_font_size": 24,
+        "subtitle_color": "#FFFFFF",
+        "subtitle_box": False,
+        "subtitle_box_color": "#000000",
+        "subtitle_box_width": 2,
     }
 
 
@@ -12483,6 +12495,15 @@ def _parse_clips_json(value: str):
         if _up_raw not in (None, True, False):
             _up_raw = None
 
+        _sub_text = str(raw.get("subtitle", "") or "")
+        try:
+            _sub_size = int(raw.get("subtitle_font_size") or 24)
+        except Exception:
+            _sub_size = 24
+        try:
+            _sub_bw = int(raw.get("subtitle_box_width") or 2)
+        except Exception:
+            _sub_bw = 2
         out.append(
             {
                 "id": str(raw.get("id") or f"clip_{i + 1}"),
@@ -12497,6 +12518,16 @@ def _parse_clips_json(value: str):
                 "render_enabled": bool(raw.get("render_enabled", True)),
                 "replace_mode": bool(raw.get("replace_mode", False)),
                 "upscale": _up_raw,
+                # v2.140 字幕：旧版白名单把 subtitle* 全丢了，后端永远拿不到文本
+                "subtitle": _sub_text,
+                "subtitle_enabled": bool(raw.get("subtitle_enabled", False)) or bool(_sub_text.strip()),
+                "subtitle_mode": str(raw.get("subtitle_mode", "manual") or "manual"),
+                "subtitle_font": str(raw.get("subtitle_font", "msyh.ttc") or "msyh.ttc"),
+                "subtitle_font_size": _sub_size,
+                "subtitle_color": str(raw.get("subtitle_color", "#FFFFFF") or "#FFFFFF"),
+                "subtitle_box": bool(raw.get("subtitle_box", False)),
+                "subtitle_box_color": str(raw.get("subtitle_box_color", "#000000") or "#000000"),
+                "subtitle_box_width": _sub_bw,
             }
         )
 
@@ -17877,6 +17908,12 @@ class BSAIH3FilmFactory:
         stored_prompt_pack_signature = _prompt_pack_signature_from_state(clips_json)
         clips = _parse_clips_json(clips_json)
         merge_output = _merge_output_from_state(clips_json)
+        # v2.140: 把每段的字幕配置登记给烧录层（disk 导出/预览也只认 segments，
+        # 看不到 clips_json，所以必须在这里注入一次）。
+        try:
+            subtitle_burn.set_clips(clips)
+        except Exception as _sub_err:
+            print(f"[H3 Extender] 字幕登记失败(不影响出片): {_sub_err}")
 
         # v14.285 (多人对话修复): 前端 card UI 手动编辑 clip.prompt 时极易误删
         # @图N / @音频N 标签（尤其多角色分镜里 @图2/@图3/@图4），被删后资产参考
@@ -17975,6 +18012,21 @@ class BSAIH3FilmFactory:
         # proven inside output/bsai_clips before it is created.
         owner_fs = _safe_name(owner)
         _register_render_ctl(owner)
+
+        # v2.140: 字幕配置写进链缓存 manifest —— 用户只重跑 FinalDecode（Extender
+        # 走缓存不执行）时，磁盘导出层仍能从 manifest 取回字幕。
+        try:
+            _sub_state = subtitle_burn.state_for_manifest()
+            if any(_sub_state.get("clips") or []):
+                _sub_dp, _sub_mp = _chain_paths(f"extender_{owner_fs}")
+                _sub_m = _load_manifest_from_paths(_sub_dp, _sub_mp)
+                if _sub_m is not None and (_sub_m.get("subtitles") or {}).get("sig") != _sub_state.get("sig"):
+                    _sub_m = dict(_sub_m)
+                    _sub_m["subtitles"] = _sub_state
+                    _write_json_atomic(_sub_mp, _sub_m)
+                    print(f"[H3 Extender] 字幕配置已写入链缓存 manifest (sig={_sub_state.get('sig')})")
+        except Exception as _sub_me:
+            print(f"[H3 Extender] 字幕配置写 manifest 跳过: {_sub_me}")
 
         # ── v14.159 (2026-10-21): 一镜到底 × 歌曲自动分 CLIP ──────────────
         # 结合现有对口型模式的歌曲驱动逻辑(_split_lip_audio_by_clips 按 CLIP
@@ -19637,6 +19689,12 @@ class BSAIH3FilmFactory:
                                     _out_name = _out_path.name
                                     _copy_blob_to_file(data_path, _blob, _out_path)
                                     _clip_video_path = str(_out_path)
+                                    # v2.140: 该段有字幕就烧进 per-clip 成片
+                                    try:
+                                        if subtitle_burn.burn_for_index(_find_ffmpeg(), _out_path, _gidx):
+                                            print(f"[H3 Extender] per-clip 字幕已烧 clip {_gidx + 1}")
+                                    except Exception as _sub_e:
+                                        print(f"[H3 Extender] per-clip 字幕烧录失败 clip={_gidx}: {_sub_e}")
                                     print(f"[H3 Extender] per-clip video ready: clip {_gidx + 1} -> {_out_path}")
                     except Exception as _ve:
                         print(f"[H3 Extender] per-clip video extract failed clip={_j}: {_ve}")
@@ -21840,6 +21898,12 @@ class BSAIH3FilmFactory:
                         out_path = _clip_output_path(owner_fs, si, int(time.time()))
                         out_name = out_path.name
                         _copy_blob_to_file(data_path, blob, out_path)
+                        # v2.140: 该段有字幕就烧进 clip_videos 成片（供给 Premiere/合并）
+                        try:
+                            if subtitle_burn.burn_for_index(_find_ffmpeg(), out_path, si):
+                                print(f"[H3 Extender] clip_videos 字幕已烧 clip {si+1}")
+                        except Exception as _sub_e:
+                            print(f"[H3 Extender] clip_videos 字幕烧录失败 clip={si+1}: {_sub_e}")
                         trim = int(seg.get("trim_frames", 0)) if si > 0 else 0
                         total_frames = int(seg.get("frames", 0))
                         out_frames = total_frames - trim

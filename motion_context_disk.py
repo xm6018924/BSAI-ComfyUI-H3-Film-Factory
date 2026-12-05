@@ -47,6 +47,12 @@ try:
 except Exception:  # static tests outside ComfyUI
     folder_paths = None
 
+# v2.140: 字幕烧录（extender 解析 clips_json 后 set_clips，这里按段号烧录）
+try:
+    from . import bsai_h3_subtitle_burn as subtitle_burn
+except Exception:  # 独立运行/单元测试
+    import bsai_h3_subtitle_burn as subtitle_burn
+
 from .motion_context_ram import (
     FPS,
     _audio_exact_frames,
@@ -4199,6 +4205,20 @@ def _render_one_final_segment(
     return current_video, audio, int(shift)
 
 
+def _seed_subtitles_from_manifest(manifest):
+    """v2.140: Extender 重跑被缓存跳过时，从链缓存 manifest 取回字幕配置。"""
+    try:
+        if subtitle_burn.enabled():
+            return
+        st = manifest.get("subtitles") if isinstance(manifest, dict) else None
+        if isinstance(st, dict) and isinstance(st.get("clips"), list):
+            subtitle_burn.set_cfgs(st["clips"])
+            if any(st["clips"]):
+                print(f"[H3 Subtitle] 从链缓存恢复字幕配置 (sig={st.get('sig')})")
+    except Exception as _e:
+        print(f"[H3 Subtitle] 恢复字幕配置失败: {_e}")
+
+
 def _sync_committed_preview(
     data_path,
     manifest_path,
@@ -4212,10 +4232,18 @@ def _sync_committed_preview(
 ):
     target = max(0, int(target_count))
     segments = [dict(x) for x in manifest.get("segments", [])]
+    _seed_subtitles_from_manifest(manifest)
     committed_path = _decoded_preview_cache_path(data_path)
     committed_video_path = _decoded_preview_video_cache_path(data_path)
     current_count = int(manifest.get("preview_committed_count", 0))
     current_audio_mode = str(manifest.get("preview_audio_mode", ""))
+    # v2.140: 字幕签名 —— 变则整条预览必须重建（旧预览里烧的是旧字幕/无字幕）
+    try:
+        _sub_sig = str(subtitle_burn.signature() or "")
+        _sub_on = bool(subtitle_burn.enabled())
+    except Exception:
+        _sub_sig, _sub_on = "", False
+    _prev_sub_sig = str(manifest.get("preview_subtitle_sig", "") or "")
 
     if target <= 0:
         for p in (committed_path, committed_video_path):
@@ -4227,6 +4255,7 @@ def _sync_committed_preview(
         updated = dict(manifest)
         updated["preview_committed_count"] = 0
         updated.pop("preview_audio_mode", None)
+        updated.pop("preview_subtitle_sig", None)
         updated["build"] = BUILD
         updated["updated_at"] = time.time()
         _write_json_atomic(manifest_path, updated)
@@ -4238,6 +4267,7 @@ def _sync_committed_preview(
     if (
         current_count == target
         and current_audio_mode == PREVIEW_AUDIO_MODE
+        and _prev_sub_sig == _sub_sig
         and committed_path.exists()
         and committed_video_path.exists()
     ):
@@ -4262,6 +4292,7 @@ def _sync_committed_preview(
         or current_count <= 0
         or current_count > target
         or not committed_video_path.exists()
+        or _prev_sub_sig != _sub_sig
     )
     if not rebuild:
         for i in range(current_count):
@@ -4344,6 +4375,16 @@ def _sync_committed_preview(
                 f.flush()
                 os.fsync(f.fileno())
 
+        # v2.140: 字幕烧在持久化之后 —— blob 里必须是干净画面，只烧拼接用的分段副本，
+        # 否则下次从 blob 恢复会叠加第二遍字幕。
+        if _sub_on:
+            for _k, _seg_path in enumerate(temp_segments):
+                try:
+                    if subtitle_burn.burn_for_index(ffmpeg, _seg_path, start_i + _k):
+                        print(f"[H3 Subtitle] committed preview 段 {start_i + _k + 1} 字幕已烧")
+                except Exception as _sub_e:
+                    print(f"[H3 Subtitle] committed preview 段 {start_i + _k + 1} 烧字幕失败: {_sub_e}")
+
         _concat_mp4_video_stream_copy(
             ffmpeg,
             video_inputs,
@@ -4393,6 +4434,7 @@ def _sync_committed_preview(
     updated["segments"] = segments
     updated["preview_committed_count"] = target
     updated["preview_audio_mode"] = PREVIEW_AUDIO_MODE
+    updated["preview_subtitle_sig"] = _sub_sig
     updated["build"] = BUILD
     updated["updated_at"] = time.time()
     _write_json_atomic(manifest_path, updated)
@@ -4518,6 +4560,12 @@ def _export_live_candidate_preview(
         )
 
         preview_path = _reserve_preview_temp_path(unique_id)
+
+        # v2.140: 尾部候选段同样烧字幕（blob 已在缓存里保持干净，只烧预览用副本）
+        try:
+            subtitle_burn.burn_for_index(ffmpeg, candidate_mp4, candidate_index)
+        except Exception as _sub_e:
+            print(f"[H3 Subtitle] 候选段烧字幕失败 clip={candidate_index + 1}: {_sub_e}")
 
         # FULL VIDEO preview: stream-copy only the H.264 video.  Audio is
         # rebuilt from lossless per-clip PCM and encoded ONCE for the complete
@@ -4655,6 +4703,11 @@ def _restore_cached_preview_without_decode(owner_id, final_id):
 
             segment_path = root / f"_{token}_{i:04d}.mp4"
             _copy_blob_to_file(data_path, blob, segment_path)
+            # v2.140: 恢复预览同样按段烧字幕
+            try:
+                subtitle_burn.burn_for_index(_find_ffmpeg(), segment_path, i)
+            except Exception as _sub_e:
+                print(f"[H3 Subtitle] 恢复预览段 {i + 1} 烧字幕失败: {_sub_e}")
             segment_files.append(segment_path)
             video_inputs.append(segment_path)
 
@@ -5173,6 +5226,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
         segments = [dict(x) for x in manifest.get("segments", [])]
         if not segments:
             raise ValueError("Disk Final Decode: empty cache.")
+        _seed_subtitles_from_manifest(manifest)
 
         # ── Validate all unvalidated segments upfront ────────────────
         # The Extender renders clips with validated=False in clip_by_clip
@@ -5275,6 +5329,12 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                     with open(raw_audio, "wb") as af:
                         _write_audio_raw(af, wave)
                     _mux_final(ffmpeg, temp_video, raw_audio, clip_path, sr, channels, codec, audio_bitrate, mux_log)
+                    # v2.140: 该段有字幕就烧进成片（仅 H.264/MP4 路径）
+                    try:
+                        if str(codec).upper().startswith("H") and Path(clip_path).suffix.lower() == ".mp4":
+                            subtitle_burn.burn_for_index(ffmpeg, clip_path, ci)
+                    except Exception as _sub_e:
+                        print(f"[H3 Subtitle] selective export 烧字幕失败 clip={ci + 1}: {_sub_e}")
 
                     item = _comfy_media_item(clip_path, fps, "output")
                     output_ui_videos.append(item)
@@ -5505,6 +5565,22 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 raise RuntimeError(
                     f"Disk Final Decode wrote {written_frames} frames, expected {expected_frames}."
                 )
+
+            # v2.140: 整片导出在 mux 之前按段落时间轴烧字幕（同一文件多段文本）
+            try:
+                if str(codec).upper().startswith("H") and Path(temp_video).suffix.lower() == ".mp4":
+                    _spans = []
+                    _acc = 0.0
+                    for _i, _seg in enumerate(segments):
+                        _f = int(_seg.get("frames", 0)) - (int(_seg.get("trim_frames", 0) or 0) if _i > 0 else 0)
+                        if _f <= 0:
+                            continue
+                        _st = _acc
+                        _acc += float(_f) / float(fps)
+                        _spans.append((_i, _st, _acc))
+                    subtitle_burn.burn_timeline(ffmpeg, temp_video, _spans)
+            except Exception as _sub_e:
+                print(f"[H3 Subtitle] 整片烧字幕跳过: {_sub_e}")
 
             # AUDIO - same pair-local policy, exact video seam shift, streaming
             # raw f32 to disk. RAM holds only the current pair plus one small

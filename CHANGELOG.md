@@ -4,6 +4,30 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.140 (2026-12-06) 修复 — CLIP 卡片字幕不上屏 / Subtitle text never burned into output
+
+**问题**：CLIP 卡片 Subtitle 输入框填了文本，出片 mp4 里没有字幕。
+
+**根因（三条，缺一不可）**
+1. 前端 `web/extender.js` 只在 `input` 事件里写 `clip.subtitle`，从不把 `subtitle_enabled` 置真 —— 全文件无任何位置把它设为 true。
+2. 后端 `_parse_clips_json` 的字段白名单把 `subtitle*` 全部丢弃，Extender 拿到的 clip 里根本没有字幕字段。
+3. 出片链路（`motion_context_disk.py` / per-clip 抽取）从来没有字幕代码，`git log -S subtitle -- extender.py` 为空 —— 历史上就没实现过。
+
+**实现（新模块 `bsai_h3_subtitle_burn.py`，ffmpeg drawtext 后处理）**
+- 每段字幕按段号烧：per-clip 成片 `output/bsai_clips/h3_clip_*.mp4`、committed preview 分段、候选尾段、恢复预览分段、导出分片、整片合并（按时间轴 `enable='between(t,a,b)'` 多段 drawtext）。
+- 字体/字号/颜色/描边底框全部走卡片设置：`subtitle_font`（默认 `C:\Windows\Fonts\msyh.ttc`）、`subtitle_font_size`（按 544 高预览标定，实际像素 = size×H/544）、`subtitle_color`、`subtitle_box`/`subtitle_box_color`/`subtitle_box_width`。
+- 位置：底部居中，下边距 5% 高；文本走 UTF-8 无 BOM textfile + `expansion=none`，中文与 `%` 均安全。
+- 编码：`libx264 -crf 16 -preset medium`（可 `BSAI_H3_SUBTITLE_CRF` / `BSAI_H3_SUBTITLE_PRESET` 覆盖），音轨 `-c:a copy`，bt709 标签保留。
+- 缓存一致性：`subtitle_burn.signature()` 写入 manifest（`preview_subtitle_sig`），字幕改动即强制重建预览；字幕配置另存 `manifest["subtitles"]`，只重跑 FinalDecode（Extender 走缓存）也能取回。
+- blob 保持干净：字幕只烧分段副本/成片，`.h3cache` 里的 `decoded_mp4_blob` 永不带字幕，避免恢复预览时叠第二遍。
+- 幂等：同一文件 + 同一签名只烧一次。
+- 关闭开关：`BSAI_H3_SUBTITLE_BURN=0`。
+
+**实测**：1920×1088 / 24fps 单段（294 帧）烧录 3.5s，输出 h264 yuv420p bt709 + AAC 保留；抽帧确认「柳香如：这一秒，让霓虹先亮起来 / 第二行测试字幕」两行白字 + 半透明黑底居中；整片时间轴版 t=2s 显示第 1 段文本、t=8s 显示第 2 段黄色无底文本。
+
+**English**: Fixed the CLIP-card subtitle never reaching the render. Front-end never set `subtitle_enabled`, `_parse_clips_json` dropped every `subtitle*` key, and no backend code existed. New `bsai_h3_subtitle_burn.py` burns per-clip text with ffmpeg drawtext across every export path (per-clip mp4, committed/restored preview, candidate tail, selective export, full-timeline merge), keeps `.h3cache` blobs subtitle-free, invalidates the preview on subtitle-signature change, and honors font/size/color/box settings from the card.
+
+
 ### v14.588 (2026-12-05) 里程碑 — 4 预设固化 + 完美段首（段首马赛克根治）/ Milestone: 4 second-pass presets + clean clip heads
 
 **段首马赛克三条根因**：① 二采 motion-context keyframe 由一采 34×60 经 trilinear 放大 2 倍，自带 16/32px 块且 `resolved_frame_index=0` 落在段首；② 一采段头凸形锁行 `_n_head = max(1, …)` 有 1 行硬下限、永远到不了 0，1x 锁行漏约 9 帧到输出段首；③ 二采段记录 `decode_native_hw=[34,60]` + `decoded_mp4_native=True` 使整段按 1x 几何解码（clip6 整段方块、clip5 上下叠影的来源）。

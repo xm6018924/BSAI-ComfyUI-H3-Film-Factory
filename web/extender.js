@@ -1056,7 +1056,7 @@ function parseState(raw) {
                     clip.card_height = c?.card_height || 0;
                     clip.collapsed = c?.collapsed || false;
                     clip.subtitle = c?.subtitle || "";
-                    clip.subtitle_enabled = c?.subtitle_enabled || false;
+                    clip.subtitle_enabled = c?.subtitle_enabled || !!(c?.subtitle && String(c.subtitle).trim());
                     clip.subtitle_mode = c?.subtitle_mode || "manual";
                     clip.subtitle_auto_dialogue = c?.subtitle_auto_dialogue !== undefined ? c.subtitle_auto_dialogue : true;
                     clip.subtitle_auto_narration = c?.subtitle_auto_narration || false;
@@ -4556,6 +4556,8 @@ function buildClipCard(node, runtime, clip, index) {
         subtitleInput.style.cssText = "width:100%;height:36px;min-height:24px;resize:vertical;background:#1a1a1a;color:#c8c8c8;border:1px solid #333;border-radius:3px;padding:4px 6px;font-size:12px;margin-bottom:4px;";
         subtitleInput.addEventListener("input", () => {
             clip.subtitle = subtitleInput.value;
+            // v2.140: 有文本即视为开启字幕（旧版此标志从未被置真 → 后端不烧字幕）
+            clip.subtitle_enabled = subtitleInput.value.trim().length > 0;
             updateHidden(node, runtime);
         });
         rightPanel.appendChild(subtitleInput);
@@ -4602,6 +4604,7 @@ function buildClipCard(node, runtime, clip, index) {
         function refreshAutoSubtitles() {
             const extracted = autoExtractSubtitles();
             clip.subtitle = extracted;
+            clip.subtitle_enabled = !!String(extracted || "").trim();
             subtitleInput.value = extracted;
             subAutoPreview.textContent = extracted || "(No match)";
             updateHidden(node, runtime);
