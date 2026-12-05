@@ -3022,6 +3022,11 @@ CANVAS_MULTIPLE = 32
 # 768 短边 visual token 再减 ~45%（1024: ~46000 → 768: ~25000），MLP 激活内存同比下降，
 # 角色参考图细节仍足够识别（ref 图仅用于特征提取，不影响输出分辨率 768×1344）。
 REF_IMAGE_SHORT_EDGE = 768
+# v14.585 (2026-12-04 实机死机取证): 只压短边会漏掉「超长立绘」——738x3008 的设定图短边
+# 738 < 768 因此 scale=1.0 原样进 TE, visual token ≈ 11000, Qwen3VL-32B 在 24GB 卡上
+# MLP 激活峰值直接顶穿 23.86GB → WDDM 超卖 → nvlddmkm TDR(153) → 整机死机。
+# 这里补一条长边硬上限(默认 1024, 可用 BSAI_H3_REF_MAX_EDGE 覆盖; <=0 关闭)。
+REF_IMAGE_MAX_EDGE = 1024
 MAX_CLIPS = 512
 DEFAULT_DURATION = 10.0
 DEFAULT_MEGAPIXELS = 0.40
@@ -3946,6 +3951,22 @@ def _prepare_shared_refs(
         else:
             scale = min(1.0, REF_IMAGE_SHORT_EDGE / float(min(w, h)))
 
+        # v14.585 长边硬上限: 防止 4:1 超长立绘绕过短边限制原样进 TE
+        try:
+            _mx_edge = int(os.environ.get("BSAI_H3_REF_MAX_EDGE", str(REF_IMAGE_MAX_EDGE)) or 0)
+        except Exception:
+            _mx_edge = REF_IMAGE_MAX_EDGE
+        if _mx_edge > 0 and max(w, h) * scale > _mx_edge:
+            _scale_edge = _mx_edge / float(max(w, h))
+            scale = min(scale, _scale_edge)
+            print(
+                f"[H3 Extender] v14.585 参考图长边封顶: {w}x{h} -> "
+                f"{max(CANVAS_MULTIPLE, round(w * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)}x"
+                f"{max(CANVAS_MULTIPLE, round(h * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)} "
+                f"(上限 {_mx_edge}px)",
+                flush=True,
+            )
+
         tw = max(
             CANVAS_MULTIPLE,
             round(w * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
@@ -4064,7 +4085,8 @@ def _ref2va_cache_key(vae, width, height, ref_image_size, refs, cache_bias=""):
     # v14.378: "|s3" = 确定性切版器(v14.378)取正面立绘; 旧 s2 缓存是"未裁切/取到侧立绘"
     # 的版本, 不失效等于新裁切逻辑完全没生效 —— 必须换 key。
     # 旧 key 的缓存是未裁剪/单立绘版本, 必须失效, 否则裁图逻辑等于没生效。
-    raw = f"r2v|s3|{sig}|{int(width)}x{int(height)}|{str(ref_image_size)}|se{REF_IMAGE_SHORT_EDGE}|{vae_tag}|b{cache_bias}".encode("utf-8")
+    # v14.585: key 追加 |me{长边上限}——否则封顶逻辑不生效, 旧的大图缓存会被继续命中。
+    raw = f"r2v|s3|{sig}|{int(width)}x{int(height)}|{str(ref_image_size)}|se{REF_IMAGE_SHORT_EDGE}|me{REF_IMAGE_MAX_EDGE}|{vae_tag}|b{cache_bias}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:40]
 
 
@@ -5338,6 +5360,11 @@ _RP_LEGACY_LABELS = {
 # 静默退成 bislerp 插值 —— 画质明显变软却看不出原因。
 # 这里自己读 safetensors 头做判定(只解析 header, 不加载任何张量, 毫秒级)。
 _FF_UPSCALER_ARCH_CACHE = {}
+
+# v14.588 (2026-12-05 段首糊根治): 一采阶段把「上一段二采(2x)输出的尾 latent」缓存下来,
+# 二采的 motion-context keyframe 直接用这份高清 latent 当锚点, 不再用一采 34x60 低清
+# latent 三线性放大到 68x120(自带 2x 块状)。键: prev_video / at_clip。
+_FF_SEAM_CACHE = {}
 
 
 def _ff_upscaler_weight_path(name):
@@ -7196,8 +7223,30 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     else:
                         break
                 if _zr_os >= 1:
-                    _os_head_rows = _zr_os
-                    print(f"[H3 Extender] v14.240 二采段头锁: 检测到一采段头锁 {_os_head_rows} latent 行, 二采将保持该区(不二次重绘)")
+                    # v14.583 (2026-12-04 实机取证): 段头锁行必须砍到 trim 边界以内。
+                    # 一采段头锁行覆盖的是"上一段尾延续画面"(低分辨率 1 采 latent),
+                    # 二采把这些行原样挪过来并 mask=0 不重绘 → 它们在成片里就是
+                    # 1920 尺寸下的"直接 2 倍放大块"。实测 clip4 大特写: 输出第 0~8 帧
+                    # 块状 MSE 9~11(正常帧 24~53)、lapvar 230 vs 530, 肉眼就是马赛克;
+                    # 第 9 帧突然变清晰 = 锁区正好在 trim(22) 之后还残留约 3 行。
+                    # 处置: 锁行数减去 env 给的额外行数(默认 0 兼容旧行为), 让锁区
+                    # 在 trim 边界前结束; 接缝连续性仍由二采保留的尾帧 keyframe 兜底。
+                    try:
+                        _hextra_os = int(str(os.environ.get("BSAI_H3_REFINE_HEAD_LOCK_EXTRA", "0")).strip() or 0)
+                    except (TypeError, ValueError):
+                        _hextra_os = 0
+                    if _hextra_os > 0:
+                        _zr_before_os = _zr_os
+                        _zr_os = max(0, _zr_os - _hextra_os)
+                        print(f"[H3 Extender] v14.583 二采段头锁行削减: {_zr_before_os} -> {_zr_os} 行 "
+                              f"(减 {_hextra_os} 行, 防止 1 采放大块残留在成片段首)")
+                    if _zr_os >= 1:
+                        _os_head_rows = _zr_os
+                        print(f"[H3 Extender] v14.240 二采段头锁: 检测到一采段头锁 {_os_head_rows} latent 行, 二采将保持该区(不二次重绘)")
+                    else:
+                        _os_head_rows = 0
+                        print(f"[H3 Extender] v14.583 二采段头锁已全部解除: 段首改由二采全量重绘 "
+                              f"(尾帧 keyframe 继续锚定接缝)")
     except Exception:
         _os_head_rows = 0
 
@@ -8304,6 +8353,40 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     # 占位/空槽关键帧(无画面 latent)不进入二采保留链,
                                     # 避免脏 None 块带到二采 conditioning 触发下游崩溃。
                                     continue
+                                # v14.588 (2026-12-05 段首糊根治): 段首 keyframe 换成
+                                # 「上一段二采(2x)输出的尾 latent」——本来就在 68x120 空间,
+                                # 天然清晰; 而旧路径是一采 34x60 latent trilinear 放大, 自带
+                                # 2x 块状, 又锚在 resolved_frame_index=0(段首) → 段首 2~3
+                                # latent 行被拖成低频(实测高频 0.14 vs 中段 0.36) = 8~9 帧马赛克。
+                                if str(os.environ.get("BSAI_H3_REFINE_KF_HIRES", "0")).strip().lower() \
+                                        not in ("0", "false", "off", "no"):
+                                    try:
+                                        _pv588 = _FF_SEAM_CACHE.get("prev_video")
+                                        _fi588 = int(_kf14.get("resolved_frame_index", 0) or 0)
+                                        if _pv588 is not None and _fi588 == 0 and hasattr(_kl14, "shape"):
+                                            _cand = _pv588.to(dtype=_kl14.dtype)[:, -1:]
+                                            if int(_cand.shape[-3]) != int(_kl14.shape[-3]):
+                                                _cand = _cand[:, :max(1, int(_kl14.shape[-3]))]
+                                            if tuple(_cand.shape[-2:]) != tuple(_kl14.shape[-2:]):
+                                                _c5 = _cand if _cand.dim() == 5 else _cand.unsqueeze(0)
+                                                _c5 = torch.nn.functional.interpolate(
+                                                    _c5,
+                                                    size=(int(_c5.shape[2]), int(_kl14.shape[-2]), int(_kl14.shape[-1])),
+                                                    mode="trilinear", align_corners=False)
+                                                _cand = _c5 if _cand.dim() == 5 else _c5.squeeze(0)
+                                            while _cand.dim() < _kl14.dim():
+                                                _cand = _cand.unsqueeze(0)
+                                            while _cand.dim() > _kl14.dim() and _cand.shape[0] == 1:
+                                                _cand = _cand.squeeze(0)
+                                            if tuple(_cand.shape) == tuple(_kl14.shape):
+                                                _kl14 = _cand.contiguous().to(dtype=_kl14.dtype)
+                                                print(f"[H3 Extender] v14.588 二采 keyframe 用上一段 2x 高清尾 latent "
+                                                      f"替换 (shape={tuple(_kl14.shape)})", flush=True)
+                                            else:
+                                                print(f"[H3 Extender] v14.588 kf 高清替换形状不匹配, 保留原块: "
+                                                      f"{tuple(_cand.shape)} vs {tuple(_kl14.shape)}", flush=True)
+                                    except Exception as _kh588:
+                                        print(f"[H3 Extender] v14.588 kf 高清替换失败(忽略): {_kh588}", flush=True)
                                 if _kl14.ndim == 5 \
                                         and tuple(_kl14.shape[-2:]) != _tgt_hw14:
                                     try:
@@ -8323,6 +8406,43 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 _nkf14 = dict(_kf14)
                                 _nkf14["latent"] = _kl14
                                 _nfs14.append(_nkf14)
+                            # v14.582 (2026-12-04 实机): 二采 keyframe 上限。
+                            # 真机对照: 0.5 画布 / ctx39 / 13 个 keyframe @120x68, 二采单步
+                            # 直接掉进 WDDM 换页(util 100% + 功耗 90W + 12 分钟无一步),
+                            # 因为每块 keyframe 都按整帧 token 记入 attention。
+                            # 上限只保留尾部 N 块, 尾帧锚定不丢(链式连续性靠的就是尾帧)。
+                            # 关掉: BSAI_H3_REFINE_KF_MAX=0。
+                            try:
+                                _kfmax14 = int(str(os.environ.get("BSAI_H3_REFINE_KF_MAX", "0")).strip() or 0)
+                            except (TypeError, ValueError):
+                                _kfmax14 = 0
+                            try:
+                                if _nfs14 and isinstance(_nfs14[0], dict):
+                                    _kfmi = []
+                                    for _kk, _vv in _nfs14[0].items():
+                                        if _kk == "latent":
+                                            continue
+                                        _vs = (str(tuple(_vv.shape)) if hasattr(_vv, "shape")
+                                               else (str(_vv)[:40]))
+                                        _kfmi.append(f"{_kk}={_vs}")
+                                    print("[H3 Extender] v14.588 kf元信息(首块): " + ", ".join(_kfmi)[:300], flush=True)
+                            except Exception:
+                                pass
+                            # v14.588 (2026-12-05 段首糊实验): 二采彻底不带 keyframe。
+                            # 段首糊的实测特征 = 成品 latent 段头 2~3 行高频能量只有中段
+                            # 35~40%(0.13~0.22 vs 0.33~0.37), 即采样器没在段首画细节;
+                            # 二采保留的尾部 keyframe latent 是从一采 34x60 trilinear 放大到
+                            # 68x120, 自带 2x 块状, 且锚定在 t=0 → 段首被它拖糊。
+                            # BSAI_H3_REFINE_KF_DROP=1 时整段不带 keyframe, 看段首能否画清。
+                            if str(os.environ.get("BSAI_H3_REFINE_KF_DROP", "0")).strip().lower() in ("1", "true", "on"):
+                                _ndrop14 = len(_nfs14)
+                                _nfs14 = []
+                                print(f"[H3 Extender] v14.588 二采 keyframe 全部丢弃({_ndrop14} 块) —— 段首糊对照实验")
+                            if _kfmax14 > 0 and len(_nfs14) > _kfmax14:
+                                _kdrop14 = len(_nfs14) - _kfmax14
+                                _nfs14 = _nfs14[-_kfmax14:]
+                                print(f"[H3 Extender] v14.582 二采 keyframe 上限: 丢弃头部 {_kdrop14} 块, "
+                                      f"只保留尾部 {_kfmax14} 块 (尾帧锚定保留, 防 tokens 越界换页)")
                             _cond_kc["minimax_keyframes"] = _nfs14
                             print(f"[H3 Extender] v14.162 二采保留 {len(_nfs14)} 个 motion-context keyframe"
                                   f" (resize {_resized14} 块到 {_tgt_hw14[1]}x{_tgt_hw14[0]} 二采空间), "
@@ -9390,6 +9510,34 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     _r_cb_t0["t"] = _now56
                 except Exception:
                     pass
+                # v14.586 (2026-12-04 实测 389.7s -> 574.8s 单调恶化取证):
+                # expandable_segments 把 22.09GB 的换页缓冲揽在 allocator 里不还,
+                # 第二步要重新 evict 才能腾出 vbar 空间 -> 每步多付 185s。
+                # 这里在每步边界主动回收一次(默认开, BSAI_H3_REFINE_STEP_RECLAIM=0 关闭)。
+                try:
+                    if str(os.environ.get("BSAI_H3_REFINE_STEP_RECLAIM", "1")).strip().lower() not in ("0", "false", "off"):
+                        import gc as _gc586
+                        from comfy import model_management as _mm586
+                        # v14.586b (2026-12-05 实测反证): 无条件回收会把 21.88GB 里
+                        # 已热起来的权重一起赶走, 下一步整段 19.9GB 重新搬 -> 574.8s
+                        # 恶化到 >800s。改为「只在真的快没余量时」才回收, 保住热权重。
+                        _free586 = torch.cuda.mem_get_info()[0] / 1024 ** 3
+                        _floor586 = float(os.environ.get("BSAI_H3_REFINE_RECLAIM_FLOOR", "2.5") or 2.5)
+                        if _free586 >= _floor586:
+                            print(f"[H3 Extender] v14.586b 步间回收跳过: free={_free586:.2f}GB "
+                                  f">= {_floor586:.1f}GB (保住热权重, 不清换页缓冲)", flush=True)
+                        else:
+                            _rr0 = torch.cuda.memory_reserved() / 1024 ** 3
+                            _ra0 = torch.cuda.memory_allocated() / 1024 ** 3
+                            _gc586.collect()
+                            _mm586.soft_empty_cache()
+                            _rr1 = torch.cuda.memory_reserved() / 1024 ** 3
+                            _ra1 = torch.cuda.memory_allocated() / 1024 ** 3
+                            print(f"[H3 Extender] v14.586b 步间回收(低余量触发): reserved {_rr0:.2f}->{_rr1:.2f}GB "
+                                  f"alloc {_ra0:.2f}->{_ra1:.2f}GB "
+                                  f"free={torch.cuda.mem_get_info()[0] / 1024 ** 3:.2f}GB", flush=True)
+                except Exception as _rec586:
+                    print(f"[H3 Extender] v14.586 步间回收失败(忽略): {_rec586}", flush=True)
                 # v1.62: Sol-Attn sigma 门修复(工作流 end_percent 0.9->1.0)已验证:
                 # step4 428s -> 134s. 原 sol_attn 计数诊断因模块以 spec 方式加载
                 # 无法共享 _stats, 移除, 保留耗时诊断即可.
@@ -9449,6 +9597,47 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 _r_gate_limit = 300000
             else:
                 _r_gate_limit = _REFINE_MAX_SOL_TOKENS
+            # v14.587 (2026-12-04): 二采注意力实况自证 + 层1 部分驻留预算探针。
+            # 之前只在 delegate 分支打印 override 键, 走到 DynamicVRAM 流式时无法确认
+            # 稀疏到底有没有生效、sol_max_tokens 有没有被注入降级 dense。
+            try:
+                _to587 = _refine_model.model_options.get("transformer_options", {}) or {}
+                _ov587 = _to587.get("optimized_attention_override") or _to587.get("sol_compose")
+                print(f"[H3 Extender] v14.587 二采注意力实况: override={type(_ov587).__name__ if _ov587 else None} "
+                      f"head_chunks={_to587.get('minimax_head_chunks')} "
+                      f"sol_max_tokens={_to587.get('sol_max_tokens')} "
+                      f"tokens={_r_call_tok:,} gate={_r_gate_limit:,} "
+                      f"model={type(_refine_model).__name__}", flush=True)
+            except Exception as _d587:
+                print(f"[H3 Extender] v14.587 实况打印失败(忽略): {_d587}", flush=True)
+            try:
+                _free587 = torch.cuda.mem_get_info()[0] / 1024 ** 3
+                _tot587 = _refine_model.model_size() / 1024 ** 3
+                # 默认留 6GB 给「LoRA + activation + 流式剩余块」, 比 4GB 保守, 防 OOM。
+                _head587 = float(os.environ.get("BSAI_H3_REFINE_PIN_HEADROOM", "6.0") or 6.0)
+                _bud587 = _free587 - _head587
+                print(f"[H3 Extender] v14.587 驻留预算探针: free={_free587:.2f}GB 模型={_tot587:.2f}GB "
+                      f"留给驻留={_bud587:.2f}GB -> 理论可常驻 "
+                      f"{max(0.0, min(1.0, _bud587 / max(_tot587, 1e-6))) * 100:.0f}% 权重"
+                      f" (整块驻留门槛 6.5GB 余量)", flush=True)
+                if str(os.environ.get("BSAI_H3_REFINE_PARTIAL_PIN", "0")).strip().lower() in ("1", "true", "on"):
+                    from comfy import model_prefetch as _pf587
+                    _dm587 = _refine_model.get_model_object("diffusion_model")
+                    _blocks587 = getattr(_dm587, "blocks", None) or []
+                    _dev587 = _refine_model.load_device
+                    _pinned587, _gacc587 = 0, 0.0
+                    for _blk587 in reversed(list(_blocks587)):
+                        _mods587 = [s for s in _blk587.modules() if hasattr(s, "_v")]
+                        _sz587 = sum(p.numel() * p.element_size() for p in _blk587.parameters()) / 1024 ** 3
+                        if _gacc587 + _sz587 > _bud587:
+                            break
+                        _pf587.pin_modules(_mods587, _dev587)
+                        _gacc587 += _sz587
+                        _pinned587 += 1
+                    print(f"[H3 Extender] v14.587 部分驻留: 常驻 {_pinned587}/{len(_blocks587)} blocks "
+                          f"≈{_gacc587:.2f}GB, 其余走流式", flush=True)
+            except Exception as _p587:
+                print(f"[H3 Extender] v14.587 部分驻留失败(回退纯流式, 不中断): {_p587}", flush=True)
             # v14.164 (2026-10-22 fix #v14.173): 方案A — 先分块再决定 dense 降级。
             # 旧顺序(v14.148 先注入 sol_max_tokens -> v14.164 后分块)导致分块成功后
             # dense 门仍留在 transformer_options 里, 每个 262k token 的 tile 强制
@@ -10237,6 +10426,42 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 except Exception as _pe2:
                                     print(f"[BSAI-PROF] profiler导出失败(可忽略): {_pe2}", flush=True)
 
+            # v14.588 (2026-12-05 段首糊取证): 二采 latent 存盘 + 按 T 行高频能量统计。
+            # 目的: 判定段首糊发生在「采样器没画细节」(成品 latent 段头行低频)
+            # 还是「解码/放大」(latent 段头高频但像素仍糊)。BSAI_H3_REFINE_LATDUMP=1 开启。
+            if str(os.environ.get("BSAI_H3_REFINE_LATDUMP", "0")).strip().lower() in ("1", "true", "on"):
+                try:
+                    _ld_dir = os.path.join(os.environ.get("TEMP", "."), "h3refdump")
+                    os.makedirs(_ld_dir, exist_ok=True)
+                    _ld_tag = "c%d" % int(clip_index)
+                    def _ff_ld_stat(_t, _name):
+                        _mm, _ = _ff_extract_members(_t)
+                        _v = _mm[0].detach().float()
+                        if _v.dim() != 5:
+                            print(f"[H3 Extender] LD {_name}: 非5D shape={tuple(_v.shape)}", flush=True)
+                            return
+                        torch.save(_v.half().cpu(), os.path.join(_ld_dir, f"{_name}_{_ld_tag}.pt"))
+                        _g = _v[0]  # (C,T,H,W)
+                        _rows = []
+                        for _i in range(int(_g.shape[1])):
+                            _fr = _g[:, _i]
+                            _dh = (_fr[:, 1:, :] - _fr[:, :-1, :]).abs().mean()
+                            _dw = (_fr[:, :, 1:] - _fr[:, :, :-1]).abs().mean()
+                            _rows.append(float((_dh + _dw) / 2))
+                        _n = len(_rows)
+                        _s_head = " ".join(f"{_rows[_i]:.4f}" for _i in range(min(6, _n)))
+                        _s_mid = " ".join(f"{_rows[_i]:.4f}" for _i in range(max(0, _n // 2 - 3), min(_n, _n // 2 + 3)))
+                        _s_tail = " ".join(f"{_rows[_i]:.4f}" for _i in range(max(0, _n - 4), _n))
+                        print(f"[H3 Extender] LD {_name} shape={tuple(_v.shape)} std={float(_v.std()):.3f} "
+                              f"| 行高频 头[{_s_head}] 中[{_s_mid}] 尾[{_s_tail}]", flush=True)
+                    _ff_ld_stat(_r_latent["samples"], "in")
+                    try:
+                        if "_r_samples" in locals() and _r_samples is not None:
+                            _ff_ld_stat(_r_samples, "out")
+                    except Exception as _lde2:
+                        print(f"[H3 Extender] LD out 失败(可忽略): {_lde2}", flush=True)
+                except Exception as _lde:
+                    print(f"[H3 Extender] LD 取证失败(可忽略): {_lde}", flush=True)
             # v14.418: 二采成品 latent 幅值自检 —— 健康的去噪终态 std 应在 1 附近
             # (同管线历史健康档 1.042); 明显超幅(如 2.2+)说明又被重复逆缩放,
             # 这时 VAE 解码必成整屏 latent 格马赛克, 提前用日志暴露而不是等成片。
@@ -20714,6 +20939,20 @@ class BSAIH3FilmFactory:
                             # < trim(22帧), 残留区由模型在 mask 边界按锁区锚点画面
                             # 自然重绘(延续语义保留), 输出首帧锐利且画面连续。
                             _n_head = max(1, _n_head - 1)
+                            # v14.584 (2026-12-04 实机取证): 6 行凸形锁(≈20 帧)在实际
+                            # 双采档里仍会漏出约 9 帧到输出段首 —— clip4 前 9 帧块状
+                            # MSE 9~11(2x 放大特征)/lapvar 230, 第 10 帧突跳到 103/538。
+                            # 这里按 env 再削行数, 让锁区彻底落在 trim(22帧) 以内;
+                            # 段间连续性由二采保留的尾帧 keyframe + 8→20% 凸形扰动兜底。
+                            try:
+                                _hx = int(str(os.environ.get("BSAI_H3_HEAD_LOCK_EXTRA", "0")).strip() or 0)
+                            except (TypeError, ValueError):
+                                _hx = 0
+                            if _hx > 0:
+                                _n_head_old = _n_head
+                                _n_head = max(1, _n_head - _hx)
+                                print(f"[H3 Extender] v14.584 段头凸形锁行削减: {_n_head_old} -> {_n_head} 行 "
+                                      f"(减 {_hx} 行, 让锁区落在 trim 内, 成片段首全量重绘)")
                         else:
                             _n_head = 1
                         _prev_samples = previous_proxy.get("samples") if isinstance(previous_proxy, dict) else previous_proxy
@@ -20725,6 +20964,12 @@ class BSAIH3FilmFactory:
                             if isinstance(_last, dict) and isinstance(_last.get("samples"), comfy.nested_tensor.NestedTensor):
                                 _tail_v = _last["samples"].tensors[0]
                         if _tail_v is not None:
+                            # v14.588: 缓存上一段二采(2x)尾 latent, 供本段二采 keyframe 高清替换
+                            try:
+                                _FF_SEAM_CACHE["prev_video"] = _tail_v.detach().to("cpu").half().contiguous()
+                                _FF_SEAM_CACHE["at_clip"] = int(clip_index)
+                            except Exception:
+                                pass
                             _smp = latent["samples"]
                             if isinstance(_smp, comfy.nested_tensor.NestedTensor):
                                 _vv, _aa = _smp.tensors[0], _smp.tensors[1]
