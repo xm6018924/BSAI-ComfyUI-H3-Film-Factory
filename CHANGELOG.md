@@ -4,6 +4,25 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v14.588 (2026-12-05) 里程碑 — 4 预设固化 + 完美段首（段首马赛克根治）/ Milestone: 4 second-pass presets + clean clip heads
+
+**段首马赛克三条根因**：① 二采 motion-context keyframe 由一采 34×60 经 trilinear 放大 2 倍，自带 16/32px 块且 `resolved_frame_index=0` 落在段首；② 一采段头凸形锁行 `_n_head = max(1, …)` 有 1 行硬下限、永远到不了 0，1x 锁行漏约 9 帧到输出段首；③ 二采段记录 `decode_native_hw=[34,60]` + `decoded_mp4_native=True` 使整段按 1x 几何解码（clip6 整段方块、clip5 上下叠影的来源）。
+
+**改动**
+- v14.588 `BSAI_H3_REFINE_KF_DROP=1`：二采整段不带 motion-context keyframe（配合 `KF_MAX=1`），根治段首 1x 放大块。
+- v14.588 `BSAI_H3_REFINE_KF_HIRES`：一采缓存上段二采 2x 尾 latent 做 kf 高清替换通道；实机形状 `(1,1,92,34,60) vs (1,24,1,34,60)` 不匹配自动回退，默认 0（当前无效但保留）。
+- v14.588 `BSAI_H3_REFINE_LATDUMP=1`：二采 latent 存盘 + 按 T 行高频能量统计，供段首取证。
+- v14.583 `BSAI_H3_REFINE_HEAD_LOCK_EXTRA`、v14.240/584 `BSAI_H3_HEAD_LOCK_EXTRA`：段头锁行削减加码（12 / 6）。
+- v14.585：参考图压缩追加长边上限 `|me{n}` 进缓存 key，防 4:1 超长立绘绕过短边限制原样进 TE（12-04 死机取证）。
+- v14.586b：步间显存回收改为按余量触发（无条件回收会把驻留热权重挤走）。
+- v14.587：二采注意力实况自证 + 层 1 部分驻留预算探针（驻留默认关）。
+
+**实机验证**（960×544 / clip_by_clip / 单段 clip4 / 空链）：`kf=0` 生效、解码几何 `(1,24,87,68,120)` 原生 2x、出片 294 帧 1920×1088 / 24,210,842 B / MD5 `A3BB402B63FCDC18B357FB4668121181`；段首 0 帧周期性块（B<0.65）、前 12 帧锐度 15.64→14.35 无台阶，旧版同段前 9 帧 12.9 后第 10 帧突跳 20.4。
+
+**量化口径**：段首马赛克是 16px/32px 方块，旧的 2×2 BOX→NEAREST 块状 MSE 会误判柔焦，改用周期性块梯度比 + 逐帧锐度。
+
+详见 `docs/里程碑-v14.588-4预设+完美段首-20261205.md`、`docs/验收报告-v14.588-段首马赛克根治-20261205.md`。
+
 ### v14.438 (2026-11-19) 里程碑 — PIPE 总开关 + MANUAL 手动展开 + OOM 统一预检守卫 / Milestone: PIPE master switch + MANUAL expand + unified VRAM preflight guard
 
 **本里程碑合并两条开发线**：v14.422~v14.426（G 盘工作线：PIPE 开关 / MANUAL 展开 / OOM 根治）与 v14.435~v14.437（C 盘工作线：delegate 驻留门控 / 单采直出高噪腿兜底 / 一镜到底隔离）。
