@@ -1753,7 +1753,13 @@ class H3ContextInjectPro:
     def VALIDATE_INPUTS(cls, transition_mode="video_image", mode="auto_index", **kwargs):
         # Legacy Chinese VALUES are accepted here so graphs saved before the
         # dropdowns were translated still validate; they are normalized in
-        # `apply()` via `_normalize_inputs`.
+        # `apply()` via `_normalize_inputs`. Same normalization is applied here,
+        # otherwise the raw persisted value (`视频图像` / `自动索引`) would be
+        # rejected before apply() ever runs.
+        kwargs = _normalize_inputs(kwargs)
+        transition_mode = _map_enum_value(
+            "transition_mode", kwargs.get("transition_mode", transition_mode))
+        mode = _map_enum_value("mode", kwargs.get("mode", mode))
         if transition_mode not in ("video_image", "latent"):
             return "transition_mode must be video_image or latent (got %r)" % (transition_mode,)
         if mode not in ("upload", "port", "auto_index"):
@@ -2044,9 +2050,13 @@ class H3ContextTrimPro:
 
     @classmethod
     def VALIDATE_INPUTS(cls, transition_mode="video_image", **kwargs):
-        # Legacy Chinese VALUES stay valid for graphs saved before the translation.
-        if transition_mode not in ("video_image", "decode", "latent",
-                                   "video_image", "decode", "latent"):
+        # Legacy Chinese VALUES stay valid for graphs saved before the translation:
+        # normalize them exactly like trim() does, or the persisted `视频图像`
+        # would be rejected before the node ever runs.
+        kwargs = _normalize_inputs(kwargs)
+        transition_mode = _map_enum_value(
+            "transition_mode", kwargs.get("transition_mode", transition_mode))
+        if transition_mode not in ("video_image", "decode", "latent"):
             return ("transition_mode must be video_image, decode or latent (got %r)"
                     % (transition_mode,))
         return True
