@@ -7569,10 +7569,10 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
         {
             id: "3", label: "euler 3-step",
             value: "BSAI HD 2nd Pass (euler beta 3-step 0.55)",
-            title: "Preset 3 - HD euler 3-step second pass: 6 first-pass steps plus an euler second pass using its own BasicScheduler(beta, 3, 0.55) curve (not the split tail), 3D latent upscale x2 (matches reference #676/#663).",
+            title: "Preset 3 - HD euler 3-step second pass: 6 first-pass steps plus an euler second pass on its own BasicScheduler(beta) curve (not the split tail), 3D latent upscale x2. v2.143: the refine start sigma is no longer clamped by the 0.55 content lock (it was stuck at 0.5427 while presets 1/2 start at 0.7207), so preset 3's 3 steps finally get the same redraw freedom as presets 1/2. Step count unchanged.",
             params: [
                 ["steps", 6], ["sampler_name", "euler"], ["scheduler", "beta"], ["denoise", 1],
-                ["refine_enable", true], ["refine_steps", 3], ["refine_denoise", 0.55],
+                ["refine_enable", true], ["refine_steps", 3], ["refine_denoise", 0.70],
                 ["refine_upscale_factor", 2], ["refine_align_to", 32],
                 ["refine_upscaler_model", _PU3D], ["refine_sampler", "euler"],
                 ["tiled_refine", false], ["tile_count", 16], ["tile_overlap", 0],

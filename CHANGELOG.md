@@ -4,6 +4,23 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.143 (2026-12-07) 修复 — 预设③ 二采起点 σ 被内容锁夹死（画质不如①②的真因） / Preset 3 refine start-sigma clamp
+
+**问题**：预设③（BSAI 高清二采 3 步）出片的手部与灯管糊成一团、右臂穿模、胸口多出残肢，而预设①/② 只用 2 步二采反而干净。
+
+**根因（不是步数）**
+- ①② 走 6+2 切分档，`_FF_SPLIT_SIGMA_MODE=True` 豁免内容锁，二采起点直接是切点 σ=**0.7207**；
+- ③ 的 `_FF_SPLIT_SIGMA_MODE=False`，请求的 denoise 0.55 被内容锁上限 `BSAI_H3_REFINE_DENOISE_MAX=0.55` 卡住，实测起点只有 σ0=**0.5427**；
+- 也就是 ③ 每步能改动的量天生比 ①② 少一截：一采 544p 已经糊成团的末端被留成 46% 的强先验，3 步只是把糊的地方画得更实。加到 4 步、0.62 同样无效（起点仍被夹）。
+
+**改动**
+- 新增模块级 `_FF_REFINE_LOCK_EXEMPT`（`extend()` 入口每轮复位），只对**档内显式声明起点 σ** 的档放开 0.45~0.55 夹取；`_FF_SPLIT_SIGMA_MODE` 的旧豁免行为不变。
+- 预设③ 分支置 `_FF_REFINE_LOCK_EXEMPT=True`，二采起点 denoise 0.55→**0.70**（σ0≈0.69，与①② 同档重绘自由度）；**步数仍 3 步**、采样器仍 euler、仍是本档自己的独立 beta(3) 曲线 —— 与①② 的「切分尾段续算」保持两种不同机制，不与④（SelfLift）重合。
+- env 覆盖：`BSAI_H3_HD3_STEPS` / `BSAI_H3_HD3_DENOISE`；结构相似度闸门（0.85）仍生效，起点抬高后若判定换了画面会自动回退纯超分并告警。
+- BUILD 追加 `+v2143-hd3-refine-sigma-unclamp`。
+
+**验证**：待渲染验收（需重启 8181 加载）。
+
 ### v2.141 (2026-12-06) 修复 — 字幕字体下拉全量同步 C:\Windows\Fonts / Font list synced with system fonts
 
 **问题**：CLIP 卡片 Subtitle 的 Font 下拉只有 4 个写死的选项（Microsoft YaHei / SimHei / SimSun / Arial），装了别的字体也用不上。

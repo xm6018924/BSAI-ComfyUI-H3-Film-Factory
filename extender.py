@@ -119,7 +119,7 @@ from .patch_h3_audio_row_order import (
 # v2.140: 字幕烧录（clips_json 的 subtitle 字段 → ffmpeg drawtext 上屏）
 from . import bsai_h3_subtitle_burn as subtitle_burn
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -4736,6 +4736,15 @@ _BSAI6P2_SPLIT_STEP = 6
 # 结构相似度闸门都不适用(闸门基准是一采在切点 σ 处的半噪 latent, 拿它比终图
 # 会把正确的二采结果误判成"换了画面")。
 _FF_SPLIT_SIGMA_MODE = False
+# v2.143: 「档内写死的二采起点」豁免开关 —— 模块级全局, 与 _FF_SPLIT_SIGMA_MODE 同模式,
+# extend() 入口每轮复位 False。
+# 根因: 内容锁把二采 denoise 上限压在 0.55(σ0≈0.5427), 而 6+2 切分档靠
+# _FF_SPLIT_SIGMA_MODE 豁免、起点直接是切点 σ 0.7207。于是「独立 beta 曲线」那几档
+# (预设③ euler 3 步 / 二采下拉 euler3) 的重绘幅度天生比 ①② 小一截: 一采 544p 已经
+# 糊成团的末端(手指与灯管粘连)被当成 46% 的强先验锁死, 步数再多也只是把糊的地方
+# 画得更实 —— 这解释了「①② 2 步就干净、③ 3 步反而更糊」。
+# 本开关只对档内显式声明起点 σ 的档放开夹取, 不动其它档的 0.45~0.55 内容锁。
+_FF_REFINE_LOCK_EXEMPT = False
 # v14.420: 渐进低分辨率腿旁路开关 —— 模块级全局, 与 _FF_SPLIT_SIGMA_MODE 同模式。
 # extend() 入口每轮复位 False, 主档/二采下拉 v2.0 SelfLift 分支置 True; _sample_h3
 # 内只读全局(不在函数体里赋值占位, 否则会遮蔽全局导致 extend 置位传不进来)。
@@ -7912,13 +7921,14 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     print(f"[H3 Extender] v14.384 二采不重绘: 请求 denoise={_r_denoise:.2f} "
                           f"steps={int(refine_steps)} -> denoise=0.00(只超分放大, 不做任何重采样)")
                 _r_denoise = 0.0
-            elif _r_denoise > _FF_REFINE_LOCK_DENOISE and not _FF_SPLIT_SIGMA_MODE:
+            elif _r_denoise > _FF_REFINE_LOCK_DENOISE and not (_FF_SPLIT_SIGMA_MODE
+                                                                or _FF_REFINE_LOCK_EXEMPT):
                 print(f"[H3 Extender] v14.389 二采内容锁: 请求 denoise={_r_denoise:.2f} "
                       f"-> {_FF_REFINE_LOCK_DENOISE:.2f}(保留一采构图, 只补细节; "
                       f"v14.393 该值=真实起点 σ, 不再按旧 img2img 近似放大到 0.92)")
                 _r_denoise = _FF_REFINE_LOCK_DENOISE
             elif (_r_denoise > 1e-6 and _r_denoise < _FF_REFINE_FLOOR_DENOISE
-                  and not _FF_SPLIT_SIGMA_MODE):
+                  and not (_FF_SPLIT_SIGMA_MODE or _FF_REFINE_LOCK_EXEMPT)):
                 # v14.393: 抬到"真重绘"下限 —— 旧算法下这些 0.20/0.35/0.40 的档实际从
                 # σ≈0.92 全量重生(看起来是重绘但其实是换画面), 按精确 σ 又只轻扫一下。
                 print(f"[H3 Extender] v14.393 二采重绘下限: 请求 denoise={_r_denoise:.2f} "
@@ -8679,6 +8689,17 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                             # 关掉它就是回到 272k tokens/前向的串行死等。
                             if _redraw390 and _per_tile226 > _tok_tgt270:
                                 _need_auto270 = True
+                                # 段内 tokens 目标：病态线以下取「尽量少段」——
+                                # 分块太少没提速，太多则段间接缝变密。262k 仍在
+                                # kernel 健康区(293k 实测 0.70s)，873k 只切 4 段，
+                                # 比 64k 档的 6 段少 2 次接缝。
+                                try:
+                                    _chunk_tok2142 = float(os.environ.get(
+                                        "BSAI_H3_REFINE_CHUNK_TOKENS", "262144"))
+                                except Exception:
+                                    _chunk_tok2142 = 262144.0
+                                if _chunk_tok2142 > 0:
+                                    _tok_tgt270 = max(float(_tok_tgt270), _chunk_tok2142)
                                 print(f"[H3 Extender] v14.390 忽略 BSAI_H3_TEMPORAL_TRIGGER=off: "
                                       f"二采真重绘每前向 {int(_per_tile226):,} tokens > "
                                       f"{int(_tok_tgt270):,}, 必须时间分块", flush=True)
@@ -15119,6 +15140,9 @@ class BSAIH3FilmFactory:
         # 上一轮跑了该档之后, 别的档位不许继承"二采起点不受 0.55 夹取"的手感。
         global _FF_SPLIT_SIGMA_MODE
         _FF_SPLIT_SIGMA_MODE = False
+        # v2.143: 档内起点 σ 豁免同样每轮复位 —— 不许被别的档位继承。
+        global _FF_REFINE_LOCK_EXEMPT
+        _FF_REFINE_LOCK_EXEMPT = False
         # v14.420: 渐进旁路标志每轮复位, 上一轮 v2.0 SelfLift 档不许被别的档位继承。
         global _prog_enabled, _prog_transition
         _prog_enabled = False
@@ -16701,8 +16725,26 @@ class BSAIH3FilmFactory:
                 # 一采 6 步 euler(beta 完整曲线), 二采走 BasicScheduler(beta, 3, 0.55)
                 # 的独立 3 步曲线(不是 6+2 切分尾段), 故 _FF_SPLIT_SIGMA_MODE=False。
                 # 与二采下拉 _SP_EULER3 同口径。
-                steps, refine_steps = 6, 3
-                tile_count, refine_denoise = 16, 0.55
+                # v2.143 (2026-12-07) 根因定位: 本档画质不如①②不是"步数不够"。
+                # ①② 走 6+2 切分(_FF_SPLIT_SIGMA_MODE=True 豁免内容锁), 二采起点
+                # 直接是切点 σ=0.7207, 2 步就有 72% 的重绘自由度; 本档
+                # _FF_SPLIT_SIGMA_MODE=False, denoise 0.55 被内容锁上限 0.55 卡住,
+                # 实测起点只有 σ0=0.5427 —— 比①② 少一截重绘自由度, 一采 544p 已糊成
+                # 一团的末端(手指/灯管粘连)被当成 46% 强先验锁死, 3 步只是把它画得更实。
+                # 修法: 本档显式声明起点 σ, 走 _FF_REFINE_LOCK_EXEMPT 免受内容锁夹取,
+                # 起点抬到与①② 同一档(σ0≈0.72, denoise 0.70)。步数仍 3 步不动,
+                # 曲线仍是本档自己的独立 beta(3) 曲线 + euler —— 与①② 的"切分尾段续算"
+                # 仍是两种不同机制。env 可覆盖: BSAI_H3_HD3_STEPS / BSAI_H3_HD3_DENOISE
+                try:
+                    _hd3_steps2143 = int(os.environ.get("BSAI_H3_HD3_STEPS", "3"))
+                except Exception:
+                    _hd3_steps2143 = 3
+                try:
+                    _hd3_dn2143 = float(os.environ.get("BSAI_H3_HD3_DENOISE", "0.70"))
+                except Exception:
+                    _hd3_dn2143 = 0.70
+                steps, refine_steps = 6, max(1, _hd3_steps2143)
+                tile_count, refine_denoise = 16, _hd3_dn2143
                 refine_enable = True
                 refine_upscale_factor = 2.0
                 refine_align_to = 32
@@ -16721,10 +16763,12 @@ class BSAIH3FilmFactory:
                 _dff_first_mp, _dff_target_mp = 0.5, 2.0
                 _director_fast_active = True
                 _FF_SPLIT_SIGMA_MODE = False
+                # v2.143: 起点 σ 由本档自己声明, 不再被 0.55 内容锁夹回 0.5427。
+                globals()["_FF_REFINE_LOCK_EXEMPT"] = True
                 print("[H3 Extender] 🎞 v14.533 BSAI高清二采3步 (渲染管道): "
-                      f"6 步高噪(euler) + {refine_steps} 步二采(euler, beta 3 步, denoise {refine_denoise}); "
-                      f"3D latent 放大 x{float(refine_upscale_factor):.1f} align {int(refine_align_to)}; "
-                      "照源第3套 #676 #663 BasicScheduler(beta,3,0.55) / #736 euler 契约")
+                      f"6 步高噪(euler) + {refine_steps} 步二采(euler, beta 独立曲线, denoise {refine_denoise}); "
+                      f"起点 σ 免内容锁夹取(v2.143, 对齐①②的 0.72 档重绘自由度); "
+                      f"3D latent 放大 x{float(refine_upscale_factor):.1f} align {int(refine_align_to)}")
             elif _rp_mode == "BSAI SelfLift3+1二采 (euler渐进)":
                 # v14.533: 参考流第 4 套 #679 —— Selflift-Avatar 二采 3+1=4 步。
                 # #672 H3SigmaRefiner(1, 0.7, 0, "cosine") 给出整条 4 步曲线,
