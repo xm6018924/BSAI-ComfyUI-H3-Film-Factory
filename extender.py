@@ -119,7 +119,7 @@ from .patch_h3_audio_row_order import (
 # v2.140: 字幕烧录（clips_json 的 subtitle 字段 → ffmpeg drawtext 上屏）
 from . import bsai_h3_subtitle_burn as subtitle_burn
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -4883,10 +4883,29 @@ def _bsai_selflift20_split(model, tag: str = ""):
     _pre = [round(float(v), 4) for v in _sig.tolist()]
     if _extra > 0:
         _sig = _bsai_h3_sigma_refiner(_sig, _extra, 0.7, 0.0, "cosine")
+    # v2.144 (2026-12-07): 总步数强制对齐 _BSAI_SL20_TOTAL_STEPS。
+    # 旧实现里 total 只进日志不进曲线: beta(3,0.55) 取 4 点 -> refiner(extra=1) 实际
+    # 加密成 5 步, 于是「声明 4 步(2+2)」实跑成 5 步(2 低清 + 3 高清)。前端下拉写的是
+    # 「SelfLift 3+1」, 用户按 total 算账永远对不上, 而且高清腿多跑的那一步是全帧最贵的一步。
+    _want_steps = int(globals().get("_BSAI_SL20_TOTAL_STEPS", 4) or 4)
+    _want_steps = max(1, _want_steps)
+    _cur_steps = int(_sig.shape[0]) - 1
+    if _want_steps != _cur_steps and _sig.shape[0] >= 2:
+        _n = _want_steps + 1
+        _pos = torch.linspace(0, int(_sig.shape[0]) - 1, _n)
+        _lo_i = _pos.floor().long()
+        _hi_i = torch.clamp(_lo_i + 1, max=int(_sig.shape[0]) - 1)
+        _w = _pos - _lo_i.float()
+        _sig = (_sig[_lo_i] * (1.0 - _w) + _sig[_hi_i] * _w).clone()
+        _sig[-1] = 0.0
+        print(f"[H3 Extender] v2.144 SelfLift20 步数对齐: refiner 给出 {_cur_steps} 步 -> "
+              f"按 total={_want_steps} 重采样 {_want_steps} 步 "
+              f"σ={[round(float(v), 4) for v in _sig.tolist()]}", flush=True)
     _split = max(1, min(int(_sig.shape[0]) - 2, int(_BSAI_SL20_TRANSITION_STEP)))
     print(f"[H3 Extender] v14.404 SelfLift20{(' ' + tag) if tag else ''}: "
-          f"beta(3,0.55) σ={_pre} -> H3SigmaRefiner(1,0.7,cosine) σ="
-          f"{[round(float(v), 4) for v in _sig.tolist()]} | transition_step={_split} -> "
+          f"beta({_steps},{_dn:.2f}) σ={_pre} -> H3SigmaRefiner(extra={_extra},0.7,cosine) σ="
+          f"{[round(float(v), 4) for v in _sig.tolist()]} | total={int(_sig.shape[0]) - 1} "
+          f"transition_step={_split} -> "
           f"低清腿 {_split} 步 / 高清腿 {int(_sig.shape[0]) - 1 - _split} 步", flush=True)
     return _sig, _split
 
@@ -10039,19 +10058,40 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     # spatial 前提)时打开高清腿空间分块; 带段头锁 keep 区的场景引擎 spatial 不支持,
                     # 保持 highres_tiling=False 全帧续算, 避免 mask 裁剪错位。
                     _prog_has_mask = isinstance(_prog_r_latent, dict) and "noise_mask" in _prog_r_latent
-                    # v14.552: 高清腿分块开关可环境变量覆盖。参考流 #679 是 highres_tiling=false
-                    # 全帧续算; 工厂 v14.424 为省显存默认 auto spatial 分块(68 行时 6 块),
-                    # 块内时间上下文变短、块间有接缝, 与参考流不是同一算法。
-                    # BSAI_H3_PROG_TILING=0 -> 全帧(与参考流一致, 但每步明显更慢)
+                    # v2.144 (2026-12-07) 死等根治: 带段头锁 noise_mask 时旧逻辑直接把
+                    # highres_tiling 关成 False = 高清腿裸全帧。2MP(120x68x107)=873,120
+                    # tokens 一次前向, 落回 v14.148 实测的病态区(topk >600s/步, dense >60s),
+                    # 叠加 DynamicVRAM 逐层搬 19.5GB 权重 -> 现场表现为「一动不动」。
+                    # 引擎本来就有 mask 安全的全序列模式(_GLOBAL_TILING_MODES:
+                    # global / global_stream / global_ram —— 打包序列不裁切, 只切计算与
+                    # 权重缓存, 所以 keep 区 mask 依然有效, 不会像 spatial 那样错位)。
+                    # 修法: 有 mask 或用户关掉 spatial 时, 改走 global 全序列包装, 而不是裸全帧。
+                    # env BSAI_H3_PROG_HIGHRES_MODE = auto(默认) / spatial / global / full
                     _prog_tiling_env = str(os.environ.get("BSAI_H3_PROG_TILING", "1")).strip().lower()
-                    _prog_highres_tiling = (not _prog_has_mask) and _prog_tiling_env not in ("0", "off", "false", "no")
-                    if _prog_highres_tiling:
+                    _prog_mode_env = str(os.environ.get("BSAI_H3_PROG_HIGHRES_MODE", "auto")).strip().lower()
+                    _prog_spatial_ok = (not _prog_has_mask) and _prog_tiling_env not in ("0", "off", "false", "no")
+                    if _prog_mode_env in ("spatial",):
+                        _prog_highres_tiling, _prog_highres_mode = True, "spatial"
+                    elif _prog_mode_env in ("global", "global_stream", "global_ram"):
+                        _prog_highres_tiling, _prog_highres_mode = True, _prog_mode_env
+                    elif _prog_mode_env in ("full", "off", "0", "none"):
+                        _prog_highres_tiling, _prog_highres_mode = False, "spatial"
+                    elif _prog_spatial_ok:
+                        _prog_highres_tiling, _prog_highres_mode = True, "spatial"
+                    else:
+                        _prog_highres_tiling, _prog_highres_mode = True, "global"
+                    if _prog_highres_tiling and _prog_highres_mode == "spatial":
                         print("[H3 Extender] v14.424 渐进二采高清腿 spatial 分块已启用: "
                               "mode=auto(块数按显存预算 1-8 自适应), overlap=引擎默认 patch halo, "
                               "refs 全量保留; 低清腿不分块", flush=True)
+                    elif _prog_highres_tiling:
+                        print(f"[H3 Extender] v2.144 渐进二采高清腿改用 {_prog_highres_mode} 全序列包装: "
+                              f"打包序列不裁切(keep 区 mask 保持有效), 只切权重/注意力计算 "
+                              f"(token_chunk=4096, weight_cache=4GB); "
+                              f"原「裸全帧 873k tokens」在 24GB 卡上是死等", flush=True)
                     else:
-                        print("[H3 Extender] v14.424 渐进二采检测到段头锁 noise_mask, 高清腿保持全帧 "
-                              "(spatial 分块不支持 keep 区裁剪)", flush=True)
+                        print("[H3 Extender] v14.424 渐进二采高清腿强制全帧 "
+                              "(BSAI_H3_PROG_HIGHRES_MODE=full, 873k tokens 会极慢)", flush=True)
 
                     print(f"[H3 Extender] v14.404 渐进二采启动: lowres_scale=0.5 "
                           f"transition_step={_prog_transition} cfg=1.0 "
@@ -10089,7 +10129,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                             tiling_mode="auto",
                             tiling_tiles=2,
                             tiling_axis="auto",
-                            highres_tiling_mode="spatial",
+                            highres_tiling_mode=_prog_highres_mode,
                             highres_token_chunk=4096,
                             highres_weight_cache_gb=4.0,
                             spatial_anchor_mode="off",

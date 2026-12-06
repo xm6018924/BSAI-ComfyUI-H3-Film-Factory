@@ -4,6 +4,23 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.144 (2026-12-07) 修复 — 预设④ 步数与曲线不符 + 高清腿裸全帧死等 / Preset 4 step-count mismatch + high-res leg deadlock
+
+**现象**：预设④ 一采 8 步、二采「先 2 步再 3 步」，最后卡在 3 步一动不动。
+
+**三层原因（逐条对上日志）**
+1. **一采 8 步**：不是代码默认，是用户级环境变量 `BSAI_H3_SELF31_FIRST_STEPS=8`（`v14.552` 把一采步数与二采切点解耦，允许独立指定）。参考流第 4 套本身就是「一采 8 步 @0.5MP + SelfLift 二采」，实测 83s/步 × 8 ≈ 11 分钟。
+2. **二采 2 步 + 3 步**：`BSAI_H3_SELF31_TRANS=2` 让切点=2；但总步数只进了日志没进曲线 —— `beta(3,0.55)` 取 4 点后经 `H3SigmaRefiner(extra=1)` 加密成 **5 步**（`_BSAI_SL20_TOTAL_STEPS=4` 完全没被使用），于是实跑 2 低清 + 3 高清 = 5 NFE，与前端「SelfLift 3+1」和日志「总 4 NFE」都对不上。
+3. **卡死**：带对口型段头锁 `noise_mask` 时旧逻辑把 `highres_tiling` 直接关成 `False`（注释写「spatial 分块不支持 keep 区裁剪」），高清腿于是裸全帧 **873,120 tokens**，正好落回 v14.148 实测病态区（topk >600s/步），再叠加 DynamicVRAM 逐层搬 19.5GB 权重 → 现场表现为完全不动。低清腿 2 步各 100s 能做，是因为它跑的是 0.5× 低清模型。
+
+**改动**
+- `_bsai_selflift20_split()`：refiner 之后按 `_BSAI_SL20_TOTAL_STEPS`（由 `BSAI_H3_SELF31_TOTAL` 或默认 4 决定）对 σ 曲线重采样，**总步数严格对齐**；`transition_step` 仍按 `BSAI_H3_SELF31_TRANS` 切。默认 4 步 → 2 低清 + 2 高清。
+- 渐进二采高清腿：有 `noise_mask` 或 `BSAI_H3_PROG_TILING=0` 时不再裸全帧，改走引擎自带的 **全序列包装**（`global` / `global_stream` / `global_ram`，打包序列不裁切、keep 区 mask 保持有效，只切权重与注意力计算，`token_chunk=4096`、`weight_cache=4GB`）。新增 env `BSAI_H3_PROG_HIGHRES_MODE`：`auto`(默认) / `spatial` / `global` / `full`。
+- `full` 才保留旧的全帧行为（873k tokens，极慢），仅作对照。
+- BUILD 追加 `+v2144-selflift-total-align+prog-highres-global`。
+
+**验证**：待渲染验收（需重启加载）。预期日志：`total=4 ... 低清腿 2 步 / 高清腿 2 步`、`高清腿改用 global 全序列包装`。
+
 ### v2.143 (2026-12-07) 修复 — 预设③ 二采起点 σ 被内容锁夹死（画质不如①②的真因） / Preset 3 refine start-sigma clamp
 
 **问题**：预设③（BSAI 高清二采 3 步）出片的手部与灯管糊成一团、右臂穿模、胸口多出残肢，而预设①/② 只用 2 步二采反而干净。
