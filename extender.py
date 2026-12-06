@@ -119,7 +119,7 @@ from .patch_h3_audio_row_order import (
 # v2.140: 字幕烧录（clips_json 的 subtitle 字段 → ffmpeg drawtext 上屏）
 from . import bsai_h3_subtitle_burn as subtitle_burn
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -8734,11 +8734,44 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                         if (bool(locals().get("_refine_wholeframe", False)) or
                                 str(os.environ.get("BSAI_H3_REFINE_WHOLEFRAME", "")).lower()
                                 in ("1", "true", "yes")):
-                            if _need_auto270:
-                                print("[H3 Extender] v14.438 BSAI_H3_REFINE_WHOLEFRAME=1 整段直采: "
-                                      "跳过 v14.270 自动时间分块, 二采整帧一次前向(无段间独立seed/接缝)",
+                            # v2.145 (2026-12-07): 「整段直采」速度守卫。
+                            # 实测两次(预设③ 与预设④): 二采放大后 873,120 tokens 整帧一次
+                            # 前向时, 权重 19.5GB > 可用 19.6GB − reserve, 只能 DynamicVRAM
+                            # 逐层流式搬; 此时 GPU 100% util / 只有 ~100W / 显存顶到 23.8GB,
+                            # 卡在 0/N "Model Initializing" 几十分钟不动 = SM 空转等换页。
+                            # v14.148 同机基准: 218k→0.97s、293k→0.70s、440k→>45s、
+                            # 873k dense→>60s、873k topk→>600s/步。整段直采只在
+                            # 「单次前向落进健康区」时才是真提速, 超线就是死等。
+                            # 守卫逻辑: 单次前向 tokens > 400k 时无视整段直采, 交回
+                            # v14.270 自动时间分块(global 路径目标 240k/段, 873k 切 4 段)。
+                            # 回退口: BSAI_H3_REFINE_SPEED_GUARD=0 关闭守卫;
+                            #         BSAI_H3_REFINE_WHOLEFRAME_FORCE=1 强制整段直采。
+                            _wf_tok2145 = int(locals().get("_tok226", 0) or 0)
+                            _wf_guard2145 = str(os.environ.get(
+                                "BSAI_H3_REFINE_SPEED_GUARD", "1")).strip().lower() not in (
+                                    "0", "false", "off", "no")
+                            _wf_force2145 = str(os.environ.get(
+                                "BSAI_H3_REFINE_WHOLEFRAME_FORCE", "0")).strip().lower() in (
+                                    "1", "true", "on", "yes")
+                            _wf_limit2145 = 400000
+                            try:
+                                _wf_limit2145 = int(os.environ.get(
+                                    "BSAI_H3_REFINE_PATHO_TOKENS", "400000"))
+                            except Exception:
+                                _wf_limit2145 = 400000
+                            if _wf_guard2145 and not _wf_force2145 and _wf_tok2145 > _wf_limit2145:
+                                print(f"[H3 Extender] v2.145 整段直采速度守卫: 单次前向 "
+                                      f"{_wf_tok2145:,} tokens > {_wf_limit2145:,}(病态线), "
+                                      f"权重装不下只能逐层流式 -> 整帧会卡死, 已交回 v14.270 "
+                                      f"自动时间分块(每段≤{int(_tok_tgt270):,} tokens)",
                                       flush=True)
-                            _need_auto270 = False
+                                _need_auto270 = True
+                            else:
+                                if _need_auto270:
+                                    print("[H3 Extender] v14.438 BSAI_H3_REFINE_WHOLEFRAME=1 整段直采: "
+                                          "跳过 v14.270 自动时间分块, 二采整帧一次前向(无段间独立seed/接缝)",
+                                          flush=True)
+                                _need_auto270 = False
                         if _need_auto270:
                             if _per_tile226 > 0:
                                 _seg_n226 = max(2, int(math.ceil(_per_tile226 / max(1.0, _tok_tgt270))))

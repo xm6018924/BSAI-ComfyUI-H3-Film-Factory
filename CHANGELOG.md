@@ -4,6 +4,19 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.145 (2026-12-07) 修复 — 二采「整段直采」在 873k tokens 上死等（预设③/④ 共同卡点） / Whole-frame refine deadlock guard
+
+**现象**：二采日志打完 `tokens=873,120 … 稀疏 Sol-Attn 直接跑全帧` 后，进度条停在 `0/N Model Initializing` 几十分钟不动；GPU 100% util 但只有约 100W、显存顶到 23.8GB。预设③（3 步）和预设④（高清腿）各卡一次。
+
+**根因**：`BSAI_H3_REFINE_WHOLEFRAME=1`（bat 与档内都置位）让 v14.438 跳过 v14.270 的时间分块，二采整帧一次前向。2MP 的 107×68×120 = **873,120 tokens**；权重 19.5GB > 可用 19.6GB − reserve，只能 DynamicVRAM 逐层同步流式搬运（`NUM_STREAMS=0`，`cudaHostRegister` 连续失败后本进程停 pin，权重走可分页内存），于是每步都在等换页。v14.148 同机基准：218k→0.97s、293k→0.70s、440k→>45s、873k dense→>60s、873k topk→>600s/步。
+
+**改动**
+- 在 v14.438 整段直采分支前插入 **v2.145 速度守卫**：单次前向 tokens > `BSAI_H3_REFINE_PATHO_TOKENS`（默认 400000）时，无视整段直采、交回 v14.270 自动时间分块（global 路径 240k/段，873k 切 4 段 ≈ 220k/段，落在 Sol-Attn 健康区）。
+- 回退口：`BSAI_H3_REFINE_SPEED_GUARD=0` 关闭守卫；`BSAI_H3_REFINE_WHOLEFRAME_FORCE=1` 强制整段直采（大显存卡用）。
+- BUILD 追加 `+v2145-wholeframe-speed-guard`。
+
+**代价（明确记录）**：时间分块每段独立 seed，段间接缝有闪烁/碎纹风险；这是「能出片」与「死等」之间的取舍，等分段目标已压到 240k（不是 64k 的 6 段），接缝数最少化。
+
 ### v2.144 (2026-12-07) 修复 — 预设④ 步数与曲线不符 + 高清腿裸全帧死等 / Preset 4 step-count mismatch + high-res leg deadlock
 
 **现象**：预设④ 一采 8 步、二采「先 2 步再 3 步」，最后卡在 3 步一动不动。
