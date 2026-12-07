@@ -4,6 +4,17 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.147 (2026-12-07) 观测 + 开关 — 一镜到底 A 阶段：段间 carry 长度可覆盖 + 段首接缝诊断 / One-take phase A: carry override + seam diagnostic
+
+**背景**：ComfyUI 上游 PR#17993 给 `MiniMax H3 Context Windows` 加了 `sequential_steps` / `carry_frames`，解决"多窗口同时采样→重叠区重影"。我们是链式逐段（每段一个 prompt，段头锁 22 帧），天然是顺序的，但没有 joint finish 收尾，因此**不能照搬 carry=5**，只能实测。
+
+**改动（无画面副作用，纯观测 + 开关）**
+- `BSAI_H3_ONESHOT_CONTEXT` 覆盖节点 `context_length`（22/5/39/56），不用改工作流就能 A/B 段间 carry 长度，日志打印 `v2.147 段间 carry 覆盖: 22 -> 5`。
+- 新增 `v2.147 接缝诊断`：采样后打印"段头锁 N 行 / 总 M 行，锁定行均值 → 首重绘行均值，跳变与相对百分比"。同一段不同 carry 各跑一次，比这组数判断是变顺还是掉连续性。`BSAI_H3_SEAM_DIAG=0` 可关。
+- BUILD 追加 `+v2147-one-take-seam-diag+carry-override`。
+
+**回退点**：`milestone-one-take-pre-upgrade`（c8a043a）。
+
 ### v2.145 (2026-12-07) 修复 — 二采「整段直采」在 873k tokens 上死等（预设③/④ 共同卡点） / Whole-frame refine deadlock guard
 
 **现象**：二采日志打完 `tokens=873,120 … 稀疏 Sol-Attn 直接跑全帧` 后，进度条停在 `0/N Model Initializing` 几十分钟不动；GPU 100% util 但只有约 100W、显存顶到 23.8GB。预设③（3 步）和预设④（高清腿）各卡一次。

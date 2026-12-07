@@ -119,7 +119,7 @@ from .patch_h3_audio_row_order import (
 # v2.140: 字幕烧录（clips_json 的 subtitle 字段 → ffmpeg drawtext 上屏）
 from . import bsai_h3_subtitle_burn as subtitle_burn
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -7783,6 +7783,29 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 pass
     samples = samples.to(comfy.model_management.intermediate_device())
 
+    # ── v2.147 段首接缝诊断(一镜到底 A 阶段, 纯观测不改画面) ────────────────
+    # 段头锁区(mask=0, 上一段尾的延续画面)与第一个重绘行之间的 latent 均值差,
+    # 就是"锁定区结束、模型接管"这一刀的跳变量。同一段用不同 carry 长度各跑一次,
+    # 比这组数就能判断 carry 缩短到底是变顺还是掉连续性。env BSAI_H3_SEAM_DIAG=0 可关。
+    if str(os.environ.get("BSAI_H3_SEAM_DIAG", "1")).strip().lower() not in ("0", "off", "false", "no"):
+        try:
+            _sd_m, _ = _ff_extract_members(samples)
+            _sd_v = _sd_m[0] if _sd_m else None
+            if _sd_v is not None and _sd_v.dim() == 5 and int(_sd_v.shape[2]) >= 2:
+                _sd_tot = int(_sd_v.shape[2])
+                _sd_hr = int(locals().get("_os_head_rows", 0) or 0)
+                _sd_hr = max(0, min(_sd_hr, _sd_tot - 1))
+                _sd_rm = _sd_v.mean(dim=(0, 1, 3, 4), dtype=torch.float32)
+                _sd_i = max(_sd_hr, 1)
+                _sd_prev, _sd_next = float(_sd_rm[_sd_i - 1]), float(_sd_rm[_sd_i])
+                _sd_d = abs(_sd_next - _sd_prev)
+                _sd_rel = _sd_d / (abs(_sd_prev) + 1e-6)
+                print(f"[H3 Extender] v2.147 接缝诊断: 段头锁 {_sd_hr} 行 / 总 {_sd_tot} 行, "
+                      f"锁定行均值 {_sd_prev:.4f} -> 首重绘行 {_sd_next:.4f}, "
+                      f"跳变 {_sd_d:.4f} (相对 {_sd_rel * 100:.1f}%)", flush=True)
+        except Exception as _sde:
+            print(f"[H3 Extender] v2.147 接缝诊断跳过: {_sde}", flush=True)
+
     # ── v14.317: 段内硬切拦截(结果层) ─────────────────────────────────────
     # 动机(用户 2026-11-05 实测): clip2 f48 从"蓝调入夜胸像"一帧跳到"橙粉落日
     # 海边中景" —— 像素域帧间差 12.26x 中位、低频差 24.29x 中位, 像素层与场景层
@@ -15263,6 +15286,21 @@ class BSAIH3FilmFactory:
         selflift_tst_tau = float(kwargs.get("selflift_tst_tau", 0.2))
         denoise = kwargs.get("denoise")
         context_length = kwargs.get("context_length")
+        # v2.147 (2026-12-07, 一镜到底 A 阶段): 段间 carry 长度 A/B 开关。
+        # 上游 ComfyUI PR#17993 的结论是「窗口间只 carry 末 5 帧、其余重叠区顺序重绘」
+        # 比整段硬锁更稳; 但它是「多窗口 + 联合收尾(joint finish)」的采样结构,
+        # 我们是链式逐段(没有 joint), 不能照搬帧数, 只能实测。
+        # 这里给一个不改工作流的覆盖口: env BSAI_H3_ONESHOT_CONTEXT = 22 / 5 / 39 / 56,
+        # 跑同一段对比接缝诊断(v2.147 新增)与肉眼段首表现, 再决定默认值。
+        _cl_ovr = str(os.environ.get("BSAI_H3_ONESHOT_CONTEXT", "")).strip()
+        if _cl_ovr:
+            try:
+                _cl_old = str(context_length)
+                context_length = _cl_ovr
+                print(f"[H3 Extender] v2.147 段间 carry 覆盖: context_length {_cl_old} -> {_cl_ovr} "
+                      f"(env BSAI_H3_ONESHOT_CONTEXT, 对标上游 carry_frames)", flush=True)
+            except Exception:
+                pass
         audio_context_length = kwargs.get("audio_context_length")
         clips_json = kwargs.get("clips_json")
         resolution_mode = kwargs.get("resolution_mode", "auto_from_ref")
