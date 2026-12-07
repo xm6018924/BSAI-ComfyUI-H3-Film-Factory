@@ -31,6 +31,11 @@ STATE_FILE = os.path.join(HERE, "state.json")
 PROMPT_FILE = os.path.join(HERE, "prompt.json")
 CMD_FILE = os.path.join(HERE, "cmd.txt")
 LOG_FILE = os.path.join(HERE, "watch.log")
+# v2.146: 状态牌「手动退出后不再自动弹出」标记。
+# hud.ps1 点【退出】/关窗口时写这个文件；本进程在「检测到新一轮工作流开始」时
+# 删掉它并重新拉起状态牌。这样中途手动退出就一直安静，下次跑工作流才再弹一次。
+HUD_OFF_FILE = os.path.join(HERE, "hud.off")
+HUD_PS1 = os.path.join(HERE, "hud.ps1")
 COMFY_LOG = os.environ.get(
     "BSAI_COMFY_LOG", r"C:\BSAI\ComfyUI-BSAI_pro_v43\ComfyUI\user\comfyui_8181.log"
 )
@@ -625,7 +630,35 @@ def maybe_launch_comfy(st):
         log("自动启动失败: %s" % traceback.format_exc(limit=2))
 
 
+def hud_off_requested():
+    """用户在状态牌上手动退出过（存在 hud.off 标记）。"""
+    return os.path.exists(HUD_OFF_FILE)
+
+
+def launch_hud(reason=""):
+    """删掉「手动退出」标记并重新拉起状态牌（只在进入新一轮工作时调用）。"""
+    try:
+        if os.path.exists(HUD_OFF_FILE):
+            os.remove(HUD_OFF_FILE)
+    except Exception:
+        log("清理 hud.off 失败（不阻塞渲染）")
+    if not os.path.exists(HUD_PS1):
+        log("找不到 hud.ps1，跳过自动弹出状态牌")
+        return
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-WindowStyle", "Hidden", "-File", HUD_PS1],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        log("新一轮工作流开始 → 自动弹出状态牌（%s）" % (reason or "run"))
+    except Exception:
+        log("自动弹出状态牌失败: %s" % traceback.format_exc(limit=2))
+
+
 def tick(st):
+    # v2.146: 记下进入本 tick 前的状态，用来判断是不是「新一轮工作流开始」。
+    _prev_status = str(st.get("status") or "")
     q = get("/queue")
     empty = True
     if q is not None:
@@ -692,6 +725,11 @@ def tick(st):
             st["seg_start"] = st.get("seg_start") or time.time()
             st["msg"] = "第 %d 段运行中" % st["seed"]
         st["last_log"] = tail_line()
+        # v2.146: 只在「从空闲/完成/离线 进入 running」时补弹状态牌；
+        # 段与段之间的续排（无中断的 pid 切换）不会反复弹，手动退出后全程安静。
+        if (_prev_status not in ("running", "queued", "waiting", "retrying")
+                and hud_off_requested()):
+            launch_hud("第 %d 段开始" % int(st.get("seed") or 0))
         return
 
     if pending:

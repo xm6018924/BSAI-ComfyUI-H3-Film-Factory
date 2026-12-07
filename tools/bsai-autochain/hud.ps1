@@ -17,6 +17,7 @@ public class HudWin {
 $StateFile = Join-Path $Dir 'state.json'
 $CmdFile   = Join-Path $Dir 'cmd.txt'
 $LogFile   = Join-Path $Dir 'hud.log'
+$OffFile   = Join-Path $Dir 'hud.off'      # v2.146 手动退出标记
 $OutDir    = 'C:\BSAI\ComfyUI-BSAI_pro_v43\ComfyUI\output\BSAI-MV'
 
 function WLog([string]$m) {
@@ -29,6 +30,13 @@ function Get-State {
     if (-not $raw) { return $null }
     return $raw | ConvertFrom-Json
   } catch { return $null }
+}
+
+function Set-Off([string]$why) {
+  try {
+    [System.IO.File]::WriteAllText($OffFile, ((Get-Date).ToString('o') + ' ' + $why), (New-Object System.Text.UTF8Encoding($false)))
+    WLog "写入 hud.off($why)：手动退出后不再自动弹出，下次跑工作流才恢复"
+  } catch { WLog "写 hud.off 失败: $why" }
 }
 
 function Send-Cmd([string]$c) {
@@ -44,6 +52,13 @@ function Send-Cmd([string]$c) {
 $others = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -like '*hud.ps1*' -and $_.ProcessId -ne $PID }
 if ($others) { WLog '已有状态牌在运行，本次退出'; return }
+
+# v2.146: 上次是手动退出的 -> 本次启动不弹出。
+# 由 watch.py 在「检测到新一轮工作流开始」时删掉标记并重新拉起，其它时候保持安静。
+if (Test-Path -LiteralPath $OffFile) {
+  WLog '检测到 hud.off(上次手动退出)，本次不自动弹出'
+  return
+}
 
 # ---------- 托盘气泡 ----------
 $notify = New-Object System.Windows.Forms.NotifyIcon
@@ -157,7 +172,7 @@ $btnOut.Add_Click({
   try { Start-Process explorer.exe $dir } catch {}
 })
 $btnHide.Add_Click({   $form.Hide() })
-$btnQuit.Add_Click({   $notify.Visible = $false; [System.Windows.Forms.Application]::Exit() })
+$btnQuit.Add_Click({   Set-Off 'btn-quit'; $notify.Visible = $false; [System.Windows.Forms.Application]::Exit() })
 
 $form.Controls.AddRange(@($lblSeg, $lblTime, $lblMsg, $lblLog, $btnResume, $btnPause, $btnOut, $btnHide, $btnQuit, $btnAuto))
 
@@ -258,7 +273,7 @@ $timer.Add_Tick({
 $timer.Start()
 
 $notify.Add_MouseDoubleClick({ $form.Show(); [void][HudWin]::ShowWindow($form.Handle, 5) })
-$form.Add_FormClosing({ param($s, $e) if ($e.CloseReason -eq 'UserClosing') { $notify.Visible = $false; $timer.Stop() } })
+$form.Add_FormClosing({ param($s, $e) if ($e.CloseReason -eq 'UserClosing') { Set-Off 'window-close'; $notify.Visible = $false; $timer.Stop() } })
 
 WLog '状态牌启动'
 [void][HudWin]::ShowWindow($form.Handle, 5)

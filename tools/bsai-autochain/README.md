@@ -1,4 +1,4 @@
-# BSAI 自动续排看护器 / BSAI Auto-Chain Watchdog
+﻿# BSAI 自动续排看护器 / BSAI Auto-Chain Watchdog
 
 **独立外挂进程**：不改 ComfyUI 本体、不注册节点、不需要重启 ComfyUI。
 配合 `A_MiniMaxH3AutoChainAll`（全段自动续排）节点使用，负责「段与段之间别断」和「断了能接上」。
@@ -192,6 +192,9 @@ same channel (writing `pause` / `resume` / `auto_on` / `auto_off` into `cmd.txt`
 - **作用**：只关掉**状态牌**，不关看护进程。
 - **点击后**：隐藏托盘图标、停止刷新计时器、窗口关闭；`watch.py` 仍在后台监控队列，续排/重试/自动续渲照常工作，只是你看不到状态。
 - **重新打开**：双击 `start-watch.vbs`，或直接运行 `hud.ps1`；已有实例在跑时，新实例会自己退出（单实例守卫）。
+- **v2.146 起：手动退出后就闭嘴**。点【退出】（或直接关窗口）会写一个标记文件 `hud.off`；此后无论重启 Excel 以外的任何东西——包括重新双击 `start-watch.vbs`、开机自启——状态牌都**不再自动弹出**（启动时看到 `hud.off` 直接静默退出，`hud.log` 里留一行记录）。
+- **恢复条件**：下一次**运行工作流**（队列里出现新的续排任务，`watch.py` 检测到状态从 空闲/完成/离线 → 运行中）时，`watch.py` 会删掉 `hud.off` 并把状态牌重新拉起一次；段与段之间的自动续排**不会**反复弹。
+- **想手动叫回来**：删掉 `C:\BSAI\bsai-autochain\hud.off`，再双击 `start-watch.vbs`。
 - **注意**：**不会**停止渲染，也**不会**停掉看护逻辑。要真正停手请用【暂停】或直接结束 `watch.py` 进程。
 
 **English**
@@ -199,6 +202,9 @@ same channel (writing `pause` / `resume` / `auto_on` / `auto_off` into `cmd.txt`
 - **What it does**: quits only the **HUD**, not the watchdog.
 - **On click**: tray icon removed, refresh timer stopped, window closed; `watch.py` keeps monitoring in the background, so chaining/retries/auto-resume still work — you just lose the display.
 - **Reopen**: run `start-watch.vbs`, or `hud.ps1` directly; a single-instance guard makes a duplicate exit immediately.
+- **Since v2.146 — quitting is remembered**: clicking **Quit** (or closing the window) drops a marker file `hud.off`. From then on the HUD will not auto-appear again — not on `start-watch.vbs`, not on login autostart; a start attempt sees `hud.off` and exits silently (one line in `hud.log`).
+- **It comes back once** when the next **workflow run** starts: `watch.py` notices the transition idle/done/offline → running, deletes `hud.off` and relaunches the HUD a single time. Chained continuation between segments does **not** re-pop it.
+- **Bring it back manually**: delete `C:\BSAI\bsai-autochain\hud.off`, then run `start-watch.vbs`.
 - **Note**: it does **not** stop rendering or the watchdog. Use **Pause** (or kill `watch.py`) to actually stop.
 
 ---
