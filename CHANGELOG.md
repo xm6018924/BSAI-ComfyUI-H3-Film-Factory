@@ -4,6 +4,30 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.149 (2026-12-08) Tela 档二采倍率 1.48→2.0，直出 1920×1088 / Tela tier refine factor 1.48→2.0, direct 1920×1088
+
+- 背景：Tela 档此前 `refine_upscale_factor` / `draft_scale` 为 1.48，成片实测 1408×800（=960×544×1.48），未达 ×2 目标。
+- 改动：`extender.py` Tela 分支 `draft_scale`、`refine_upscale_factor` 与 `tela_engine.py` 默认值/兜底倍率一并 1.48→**2.0**；一采草稿保持 960×544，latent 放大 ×2.0 成片 **1920×1088**（均 32 倍数，不被对齐网格改动）。
+- 口径：一采 0.5MP 草稿 960×544 不变；二采在全 1920×1088 原生 refine。>1.5× 显存占用显著上升，24GB 卡需实渲观测峰值/OOM。
+- 静态校验：`py_compile` 通过；尺寸链路复算闭环。实渲成片分辨率、二采显存待单段验收。
+
+### v2.148 (2026-12-07) 新增 — 「BSAI Tela 三步双采」渲染档：采样整段交给 Tela 原生引擎 / New tier: dual-pass sampling on the Tela engine
+
+**背景**：第 080 期 Tela 工作流（`BSAI-Tela-H3-参考生视频--二采放大-v051.json`）已实跑出片（243 帧 / 1280×704 / 10.125s）。本次把同一套 1采+2采 搬进电影工厂，作为独立档 `BSAI Tela 3-step Dual-Pass (Tela engine)`（中文标签 `BSAI Tela三步双采`），下拉末位 + 快捷循环末位。
+
+**实现（新文件 `tela_engine.py`，惰性加载，不动 `_sample_h3` 内部逻辑）**
+- 每个 CLIP 走 `tela.exe`（ComfyUI-Mie-Tela 0.5.1）：1采 = Ref2VA int4 + nvfp4 TE + `lcm` 固定结 `1/.972973/.923077/.8/.571429/.333333/0`（Pika 6 步）+ Pika Ref2VA LoRA 1.0，草稿画布 960×544，latent ×2.0 直出成片 1920×1088（32 对齐）。
+- 放大：工厂既有 `_ff_upscale_video_latent`（3D 卷积 `minimax_h3_latent_upscaler_3d_conv_v1_bf16`，align 32）。
+- 2采：Tela refine `euler` 3 步 denoise 0.20 + TaoMate 3step LoRA 0.75；音频行来自 Tela 自身音频（VAE 回编码），对口型档优先用 lip 段锁定。
+- 返回值与 `_sample_h3` 同构（`{"samples": NestedTensor((video, audio))}`），磁盘缓存/预览解码/合并/超分全部复用既有链路。
+- 权重全部按关键字解析（`tela+ref2va+int4`、`minimax_h3+nvfp4`、`pika_h3_flex_ref2va_v1`、`taomate`… 分别落到 C: 与 G: 模型根），可用 `BSAI_TELA_*` 环境变量覆盖。
+
+**已知边界**
+- Tela 无 keyframe / noise_mask 接口，该档不支持一镜到底 motion context 链路（逐 CLIP 独立渲染）；提示词里的秒数/连续性描述照旧生效。
+- 每 CLIP 会起一次 tela.exe（权重重新加载），1采与 2采各一次，慢于常驻进程但稳。
+
+**回退点**：删掉 `tela_engine.py` + 回滚 `extender.py` 的 v2.148 段（档位分支、`_tela_render_clip`、INPUT_TYPES/映射各一行）与 `web/extender.js` 四处列表。
+
 ### v2.147 (2026-12-07) 观测 + 开关 — 一镜到底 A 阶段：段间 carry 长度可覆盖 + 段首接缝诊断 / One-take phase A: carry override + seam diagnostic
 
 **背景**：ComfyUI 上游 PR#17993 给 `MiniMax H3 Context Windows` 加了 `sequential_steps` / `carry_frames`，解决"多窗口同时采样→重叠区重影"。我们是链式逐段（每段一个 prompt，段头锁 22 帧），天然是顺序的，但没有 joint finish 收尾，因此**不能照搬 carry=5**，只能实测。
@@ -4481,3 +4505,4 @@ One workflow bundles both **FastH3 (Sol-H3)** and **VDN-H3** model chains, switc
 
 ## Older / 更早版本
 See README.md sections for v1.31+ feature history. ｜ v1.31 及更早功能历史见 README.md。
+

@@ -3335,7 +3335,7 @@
     -1,
     -1,
     "Q2_0 (fastest)",
-    "ninfer-4090/qwen3_8_27b_iq3xxs_a8.ninfer",
+    "(Auto — first model found)",
     "(Auto — first model found)",
     "(Auto — first model found)",
     "IST-DAS-2.00bpw"
@@ -3349,7 +3349,7 @@
     "context_length": -1,
     "gpu_layers": -1,
     "strata_quant": "Q2_0 (fastest)",
-    "ninfer_model": "ninfer-4090/qwen3_8_27b_iq3xxs_a8.ninfer",
+    "ninfer_model": "(Auto — first model found)",
     "nemotron_model": "(Auto — first model found)",
     "flint_model": "(Auto — first model found)",
     "deepseek_model": "IST-DAS-2.00bpw"
