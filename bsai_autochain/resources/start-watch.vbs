@@ -13,13 +13,12 @@ Option Explicit
 '   parent(3)   = ComfyUI
 '   parent(4)   = package root      -> python\python.exe lives here
 
-Dim sh, fso, here, resParent, pkgRoot, watchScript, hudPs1, py
+Dim sh, fso, here, resParent, watchScript, py
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 here = fso.GetParentFolderName(WScript.ScriptFullName)
 resParent = fso.GetParentFolderName(here)
 watchScript = fso.BuildPath(resParent, "watchdog.py")
-hudPs1 = fso.BuildPath(here, "hud.ps1")
 
 py = ResolvePython(resParent)
 If py = "" Then
@@ -29,12 +28,11 @@ If py = "" Then
   WScript.Quit 1
 End If
 
-' hidden console: watchdog.py
+' 只静默拉起看护后台 watchdog.py；本脚本绝不拉起状态牌 HUD、不弹任何窗口。
+' 状态牌改为由 watchdog 在「检测到续排工作流真正进入运行」时才弹出；
+' 开机 / 空闲 / ComfyUI 未启动 / 手动退出后，一律保持安静，不再出现
+' “看护器未运行 / 没有读到 state.json” 的空窗口，也不触发 MSXML 网络报错。
 sh.Run """" & py & """ """ & watchScript & """", 0, False
-WScript.Sleep 3000
-' hidden PowerShell: status HUD (pass data dir resolved by the watchdog convention)
-sh.Run """C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & hudPs1 & """", 0, False
-
 
 Function ResolvePython(ByVal bsaiDir)
   Dim env

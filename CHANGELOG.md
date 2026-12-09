@@ -4,6 +4,14 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.154 (2026-12-09) 看护状态牌不再开机/空闲自动弹出；移除开机脚本的 MSXML 网络探测 / watchdog HUD no longer auto-pops at boot or idle; remove MSXML probe from launcher VBS
+
+- 现象：开机启动 `start-watch.vbs` 无条件拉起状态牌 HUD，无工作流时弹出“看护器未运行 / 没有读到 state.json”空窗；上一版在 VBS 内用 `MSXML2.XMLHTTP` 探测队列，在本机抛 `800C0005（系统无法找到指定的资源）`，又弹出 Windows Script Host 报错窗。
+- 改法：
+  - `start-watch.vbs`：删除全部 MSXML/HTTP 探测与开机拉 HUD 的动作；只静默拉起看护后台 `watchdog.py`，本身不弹任何窗口。
+  - `watchdog.py`：状态牌唯一拉起点收在续排工作流真正进入 `running` 的分支；开机/空闲/离线/别的工作流/段间续排都不弹，段内持续运行不重复弹；手动退出写的 `hud.off` 标记保留到下一次续排工作流真正开跑才清除。
+- 校验：`watchdog.py` `py_compile` 通过、`start-watch.vbs` 解析 exit=0、自检 8/8；全盘确认引用 `hud.ps1` 的仅剩看护内部补弹一处。
+
 ### v2.153 (2026-12-08) Tela 档回 2.0× 原生直出 1920×1088，关闭后置逐段超分 / revert to native 2.0× direct 1920×1088, disable per-clip ESRGAN
 
 - 决策：应要求直测「二采原生放大到 1920×1088」，推翻 v2.151 plan A（1.48× 原生 refine + Real-ESRGAN 1.35× 后置）。

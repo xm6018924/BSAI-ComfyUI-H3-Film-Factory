@@ -848,10 +848,10 @@ def tick(st):
             st["seg_start"] = st.get("seg_start") or time.time()
             st["msg"] = "第 %d 段运行中" % st["seed"]
         st["last_log"] = tail_line()
-        # v2.146: 只在「从空闲/完成/离线 进入 running」时补弹状态牌；
-        # 段与段之间的续排（无中断的 pid 切换）不会反复弹，手动退出后全程安静。
-        if (_prev_status not in ("running", "queued", "waiting", "retrying")
-                and hud_off_requested()):
+        # 状态牌只由看护进程在「续排工作流真正进入 running」这一处按需拉起；
+        # 开机 / 空闲 / 离线 / 别的工作流 / 段间续排都不弹。段内持续运行不重复弹。
+        # 手动退出写的 hud.off 标记保留到下一次续排工作流真正开跑，由 launch_hud 清除。
+        if _prev_status not in ("running", "queued", "waiting", "retrying"):
             launch_hud("第 %d 段开始" % int(st.get("seed") or 0))
         return
 
