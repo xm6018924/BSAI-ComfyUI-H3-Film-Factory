@@ -23,3 +23,12 @@ debug_bg.png
 debug_height.png
 _crash_faulthandler.log
 *.log
+
+# 内置续排看护运行时数据（断点状态/指令/标记，不随插件提交）
+bsai_autochain/runtime_data/
+bsai_autochain/**/state.json
+bsai_autochain/**/prompt.json
+bsai_autochain/**/cmd.txt
+bsai_autochain/**/launcher.txt
+bsai_autochain/**/hud.off
+bsai_autochain/**/watchdog_host.out

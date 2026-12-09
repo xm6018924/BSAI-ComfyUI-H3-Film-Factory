@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""BSAI 自动续排看护器（外挂进程，不改 ComfyUI 本体、不需重启）
+"""BSAI 电影工厂内置 · 自动续排看护器（子进程托管）
+
+本模块随 BSAI-ComfyUI-H3-Film-Factory 插件一起发布，代码位于插件包内
+``bsai_autochain/``，相对路径解析，不再依赖任何外挂目录。
 
 职责：
 1. 监视 ComfyUI(默认 8181) 的队列与历史；
@@ -9,7 +12,11 @@
 5. ComfyUI 崩溃 / 重启 / 任务被吞 → 认不出结果时，从断点那一整段重新排；
 6. 运行状态写 state.json，给悬浮状态牌(HUD)显示；同时记录 watch.log。
 
-控制：HUD 往 cmd.txt 写 pause / resume，本进程消费后删除。
+控制：HUD / 内置节点往 cmd.txt 写 pause / resume，本进程消费后删除。
+
+路径约定（全部相对插件 / ComfyUI 根，不写死版本号或盘符）：
+- 代码资源（hud.ps1 / toast.ps1）→ CODE_DIR/resources
+- 运行时数据（state/prompt/cmd/日志/标记）→ DATA_DIR（ComfyUI/user/bsai_autochain）
 """
 import copy
 import json
@@ -20,25 +27,121 @@ import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import requests
 
 BASE = os.environ.get("BSAI_COMFY_URL", "http://127.0.0.1:8181").rstrip("/")
-HERE = os.path.dirname(os.path.abspath(__file__))
-STATE_FILE = os.path.join(HERE, "state.json")
-PROMPT_FILE = os.path.join(HERE, "prompt.json")
-CMD_FILE = os.path.join(HERE, "cmd.txt")
-LOG_FILE = os.path.join(HERE, "watch.log")
+
+# ---- 路径解析：代码目录随插件走，运行时数据落 ComfyUI/user 下，升级不被覆盖 ----
+CODE_DIR = os.path.dirname(os.path.abspath(__file__))
+_RESOURCE_DIR = os.path.join(CODE_DIR, "resources")
+
+
+def _resolve_comfyui_root():
+    """反推 ComfyUI 根目录（含 main.py）。
+
+    CODE_DIR 是 ``<包根>/ComfyUI/custom_nodes/<插件>/bsai_autochain`` 目录，
+    目录视角 parents: 0=插件 1=custom_nodes 2=ComfyUI 3=整合包根。
+    """
+    try:
+        p = Path(CODE_DIR).resolve().parents[2]
+        if (p / "main.py").is_file():
+            return p
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_package_root():
+    """整合包根（含 python/python.exe 与 ComfyUI/）。"""
+    cr = _resolve_comfyui_root()
+    if cr is not None:
+        return cr.parent
+    try:
+        return Path(CODE_DIR).resolve().parents[3]
+    except Exception:
+        return None
+
+
+_COMFYUI_ROOT = _resolve_comfyui_root()
+_PACKAGE_ROOT = _resolve_package_root()
+
+_DATA_DIR_ENV = os.environ.get("BSAI_AUTOCHAIN_DATA_DIR", "").strip()
+if _DATA_DIR_ENV:
+    DATA_DIR = _DATA_DIR_ENV
+elif _COMFYUI_ROOT is not None:
+    DATA_DIR = os.path.join(str(_COMFYUI_ROOT), "user", "bsai_autochain")
+else:
+    DATA_DIR = os.path.join(CODE_DIR, "runtime_data")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+PROMPT_FILE = os.path.join(DATA_DIR, "prompt.json")
+CMD_FILE = os.path.join(DATA_DIR, "cmd.txt")
+LOG_FILE = os.path.join(DATA_DIR, "watch.log")
 # v2.146: 状态牌「手动退出后不再自动弹出」标记。
 # hud.ps1 点【退出】/关窗口时写这个文件；本进程在「检测到新一轮工作流开始」时
 # 删掉它并重新拉起状态牌。这样中途手动退出就一直安静，下次跑工作流才再弹一次。
-HUD_OFF_FILE = os.path.join(HERE, "hud.off")
-HUD_PS1 = os.path.join(HERE, "hud.ps1")
-COMFY_LOG = os.environ.get(
-    "BSAI_COMFY_LOG", r"C:\BSAI\ComfyUI-BSAI_pro_v43\ComfyUI\user\comfyui_8181.log"
-)
+HUD_OFF_FILE = os.path.join(DATA_DIR, "hud.off")
+HUD_PS1 = os.path.join(_RESOURCE_DIR, "hud.ps1")
+TOAST_PS1 = os.path.join(_RESOURCE_DIR, "toast.ps1")
+# ComfyUI 日志路径：不写死整合包版本/盘符。环境变量优先，否则按已定位的整合包
+# 根目录拼 user 日志，再扫盘取最近跑过 8181 的包；都没有就给一个不存在路径，
+# tail_line / total_from_log 自带 try 容错，不会因此崩。
+COMFY_LOG_ENV = os.environ.get("BSAI_COMFY_LOG", "").strip()
+_COMFY_LOG_CACHED = ""
+
+
+def _package_log(root):
+    for rel in ("ComfyUI/user/comfyui_8181.log", "ComfyUI/user/comfyui.log"):
+        p = os.path.join(root, rel)
+        if os.path.isfile(p):
+            return p
+    return os.path.join(root, "ComfyUI", "user", "comfyui_8181.log")
+
+
+def comfy_log_path():
+    global _COMFY_LOG_CACHED
+    if _COMFY_LOG_CACHED and os.path.isfile(_COMFY_LOG_CACHED):
+        return _COMFY_LOG_CACHED
+    if COMFY_LOG_ENV and os.path.isfile(COMFY_LOG_ENV):
+        _COMFY_LOG_CACHED = COMFY_LOG_ENV
+        return _COMFY_LOG_CACHED
+    if _PACKAGE_ROOT is not None:
+        p = _package_log(str(_PACKAGE_ROOT))
+        if os.path.isfile(p):
+            _COMFY_LOG_CACHED = p
+            return _COMFY_LOG_CACHED
+    try:
+        bat, _ = find_launcher()
+    except Exception:
+        bat = ""
+    if bat:
+        p = _package_log(os.path.dirname(bat))
+        if os.path.isfile(p):
+            _COMFY_LOG_CACHED = p
+            return _COMFY_LOG_CACHED
+    best, best_mtime = "", 0.0
+    try:
+        for root in _scan_for_packages():
+            p = os.path.join(root, "ComfyUI", "user", "comfyui_8181.log")
+            if os.path.isfile(p):
+                try:
+                    mt = os.path.getmtime(p)
+                except Exception:
+                    mt = 0.0
+                if mt >= best_mtime:
+                    best, best_mtime = p, mt
+    except Exception:
+        pass
+    if best:
+        _COMFY_LOG_CACHED = best
+        return best
+    _COMFY_LOG_CACHED = COMFY_LOG_ENV or os.path.join(DATA_DIR, "no-comfyui.log")
+    return _COMFY_LOG_CACHED
 
 POLL = 3.0
 MAX_RETRY = 2
@@ -49,7 +152,7 @@ VANISH_GRACE = 25.0     # 队列空了但历史里查不到这条 prompt 的宽�
 # 开机后 ComfyUI 没启动 → 自己找到整合包的 8181 启动脚本拉起来再续排
 # 不写死盘符：优先环境变量 → 上次记录 → 反查正在跑的 8181 进程 → 扫盘找整合包
 AUTO_LAUNCH = os.environ.get("BSAI_AUTO_LAUNCH_COMFY", "1").strip().lower() not in ("0", "false", "no", "off")
-LAUNCHER_RECORD = os.path.join(HERE, "launcher.txt")
+LAUNCHER_RECORD = os.path.join(DATA_DIR, "launcher.txt")
 OFFLINE_GRACE = 15.0    # 连续离线多久才开始拉起（避免重启瞬间误判）
 LAUNCH_COOLDOWN = 180.0 # 两次启动之间的最小间隔
 LAUNCH_MAX = 3          # 连续启动失败上限，超过就停机喊人
@@ -64,7 +167,12 @@ WEB_PORT = int(os.environ.get("BSAI_WATCH_PORT", "8787"))
 def out_dir_uri():
     """输出目录链接跟着整合包走，不写死盘符。"""
     bat, _ = find_launcher()
-    base = os.path.dirname(bat) if bat else os.getcwd()
+    if bat:
+        base = os.path.dirname(bat)
+    elif _PACKAGE_ROOT is not None:
+        base = str(_PACKAGE_ROOT)
+    else:
+        base = os.getcwd()
     return "file:///" + os.path.join(base, "ComfyUI", "output", "BSAI-MV").replace("\\", "/")
 
 PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
@@ -134,7 +242,7 @@ async function tick(){
     : ('看护进程正常运行 · 最后更新 '+(s.age||0)+' 秒前 · 页面每 1.5 秒自动刷新');
   document.title=(s.status==='paused'?'⚠ 续排暂停 ':'')+'第'+seg+'/'+(total||'?')+'段 '+mmss(e);
  }catch(err){
-  document.getElementById('hint').textContent='连不上看护进程（watch.py 没在运行？）';
+  document.getElementById('hint').textContent='连不上看护进程（内置看护未运行？）';
   document.title='⚠ 看护进程离线';
  }
 }
@@ -245,8 +353,9 @@ def post(path, payload, timeout=30):
 def tail_line():
     """读 ComfyUI 日志最后一行（去掉时间戳），给 HUD 当“当前动作”。"""
     try:
-        size = os.path.getsize(COMFY_LOG)
-        with open(COMFY_LOG, "rb") as f:
+        log_path = comfy_log_path()
+        size = os.path.getsize(log_path)
+        with open(log_path, "rb") as f:
             f.seek(max(0, size - 4000))
             chunk = f.read().decode("utf-8", "replace")
         lines = [x.strip() for x in chunk.splitlines() if x.strip()]
@@ -284,8 +393,9 @@ def chain_ctx(prompt):
 
 def total_from_log(default=0):
     try:
-        size = os.path.getsize(COMFY_LOG)
-        with open(COMFY_LOG, "rb") as f:
+        log_path = comfy_log_path()
+        size = os.path.getsize(log_path)
+        with open(log_path, "rb") as f:
             f.seek(max(0, size - 200000))
             chunk = f.read().decode("utf-8", "replace")
         hits = re.findall(r"\[A-AutoChain\]\s*segment\s+(\d+)/(\d+)", chunk)
@@ -305,7 +415,7 @@ def enqueue(seed):
         raise RuntimeError("缓存的 prompt 里找不到续排节点")
     prompt = copy.deepcopy(prompt)
     prompt[ctx["seed_node"]]["inputs"]["seed"] = int(seed)
-    code, data = post("/prompt", {"prompt": prompt, "client_id": "bsai-autochain"})
+    code, data = post("/prompt", {"prompt": prompt, "client_id": "bsai_autochain"})
     if code != 200 or "prompt_id" not in data:
         raise RuntimeError("排队失败 %s: %s" % (code, json.dumps(data, ensure_ascii=False)[:300]))
     return data["prompt_id"]
@@ -558,6 +668,13 @@ def find_launcher(force=False):
         _LAUNCHER_SRC = "运行中的进程"
         remember_launcher(bat)
         return bat, _LAUNCHER_SRC
+    # 本地反推到的整合包根优先（插件随包安装时就在本包内）
+    if _PACKAGE_ROOT is not None:
+        bat = _bat_pick(str(_PACKAGE_ROOT))
+        if bat:
+            _LAUNCHER_SRC = "插件所在整合包"
+            remember_launcher(bat)
+            return bat, _LAUNCHER_SRC
     # 扫盘兜底：命中多个整合包时，优先最近真的跑过 8181 的那个
     cands = []
     for root in _scan_for_packages():
@@ -646,9 +763,11 @@ def launch_hud(reason=""):
         log("找不到 hud.ps1，跳过自动弹出状态牌")
         return
     try:
+        ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                          "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         subprocess.Popen(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-             "-WindowStyle", "Hidden", "-File", HUD_PS1],
+            [ps, "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-WindowStyle", "Hidden", "-File", HUD_PS1, "-DataDir", DATA_DIR],
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         log("新一轮工作流开始 → 自动弹出状态牌（%s）" % (reason or "run"))
@@ -678,9 +797,13 @@ def tick(st):
             except Exception:
                 pass
     else:
-        st["status"] = "offline"
-        if not st.get("launching"):
-            st["msg"] = "连不上 ComfyUI %s" % BASE
+        # 离线也先消费指令，避免 cmd.txt 堆积到下次上线才处理；
+        # 处于暂停时不把状态覆盖回 offline。
+        handle_cmd(st, True)
+        if not st.get("paused"):
+            st["status"] = "offline"
+            if not st.get("launching"):
+                st["msg"] = "连不上 ComfyUI %s" % BASE
         maybe_launch_comfy(st)
         return
 
@@ -894,6 +1017,15 @@ def main():
     st = read_json(STATE_FILE) or new_state()
     for k, v in new_state().items():
         st.setdefault(k, v)
+    # 同步刷新启动器路径：整合包换盘/换版本后，清掉 state 里陈旧的旧路径，
+    # HUD / 网页面板的输出目录推导才能拿到当前有效整合包。
+    try:
+        bat, src = find_launcher()
+        if bat:
+            st["launcher"] = bat
+            st["launcher_src"] = src
+    except Exception:
+        pass
     st["status"] = "init"
     save(st)
     threading.Thread(target=_prime_launcher, daemon=True).start()

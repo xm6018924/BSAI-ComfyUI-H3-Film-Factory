@@ -232,6 +232,7 @@
 | **BSAI_H3_3DLatentUpscale** | 3D latent 神经网络语义放大（比插值更清晰）。/ Neural 3D latent upscale. |
 | **BSAI_H3_TransparentKey** | 透明视频抠像台：绿幕/蓝幕/纯黑/纯白背景一键抠成 Alpha（Matte 预设 + 边缘柔化/choke + 去溢色），输出 straight-alpha RGBA + Matte + 棋盘格预览。/ Transparent keying studio (chroma/luma key + edge refine + de-spill). |
 | **BSAI_H3_SaveTransparentVideo** | 透明视频导出：ProRes 4444（真 12bit Alpha）/ WebM VP9 / RGBA PNG 序列，可选音频合流，输出到 `output/H3_transparent_video/<子文件夹>/alpha/` + `preview/`。/ Transparent video writer with real alpha (ProRes 4444 / WebM VP9 / PNG). |
+| **BSAI_AutoChainWatchdog** | 内置自动续排看护：常驻守护子进程，段间补排、失败同段重试、崩溃/重启断点续渲；可暂停、继续或切换自动续渲。/ Built-in auto-chain watchdog: resident child process for segment chaining, same-segment retry, crash/reboot breakpoint recovery; pause, resume or toggle auto-resume. |
 
 ---
 

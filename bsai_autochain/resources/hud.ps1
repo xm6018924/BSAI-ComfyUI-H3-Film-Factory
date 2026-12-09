@@ -1,6 +1,14 @@
-﻿# BSAI 自动续排 · 画布右上角悬浮状态牌
-# 读取 watch.py 的 state.json，实时显示段号 / 本段计时 / 是否正常续排。
-param([string]$Dir = 'C:\BSAI\bsai-autochain')
+﻿# BSAI 电影工厂内置 · 自动续排悬浮状态牌
+# 读取看护进程的 state.json，实时显示段号 / 本段计时 / 是否正常续排。
+# 数据目录由看护进程通过 -DataDir 传入；缺省按环境变量，再按插件相对路径反推。
+param([string]$DataDir = '')
+if (-not $DataDir) { $DataDir = $env:BSAI_AUTOCHAIN_DATA_DIR }
+if (-not $DataDir) {
+  # resources -> bsai_autochain -> 插件 -> custom_nodes -> ComfyUI 根
+  $comfyRoot = Join-Path $PSScriptRoot '..\..\..'
+  $DataDir = Join-Path $comfyRoot 'user\bsai_autochain'
+}
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -14,11 +22,52 @@ public class HudWin {
 }
 '@
 
-$StateFile = Join-Path $Dir 'state.json'
-$CmdFile   = Join-Path $Dir 'cmd.txt'
-$LogFile   = Join-Path $Dir 'hud.log'
-$OffFile   = Join-Path $Dir 'hud.off'      # v2.146 手动退出标记
-$OutDir    = 'C:\BSAI\ComfyUI-BSAI_pro_v43\ComfyUI\output\BSAI-MV'
+function Resolve-OutDir {
+  # 输出目录跟着整合包走，不写死版本/盘符：
+  # 1) state.json 里看护进程定位到的启动器 -> 其父目录拼 output\BSAI-MV
+  try {
+    if (Test-Path -LiteralPath $StateFile) {
+      $raw = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 -ErrorAction Stop
+      $st = $raw | ConvertFrom-Json
+      if ($st -and $st.launcher) {
+        $p = Join-Path (Split-Path -Parent ([string]$st.launcher)) 'ComfyUI\output\BSAI-MV'
+        if (Test-Path -LiteralPath $p) { return $p }
+      }
+    }
+  } catch {}
+  # 1b) 插件所在整合包相对路径：resources 上 4 级 = ComfyUI 根
+  try {
+    $comfy = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..') -ErrorAction Stop).Path
+    $p = Join-Path $comfy 'output\BSAI-MV'
+    if (Test-Path -LiteralPath $p) { return $p }
+  } catch {}
+  # 2) 扫 C:\BSAI 及其它固定盘两层，取含 ComfyUI\main.py 且版本号最大的包
+  $roots = @('C:\BSAI')
+  foreach ($d in 'D:\','E:\','F:\','G:\','H:\') { if (Test-Path -LiteralPath $d) { $roots += $d } }
+  foreach ($root in $roots) {
+    $dirs = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)
+    foreach ($sub in @($dirs)) { $dirs += @(Get-ChildItem -LiteralPath $sub.FullName -Directory -ErrorAction SilentlyContinue) }
+    $best = $null; $bestVer = -1
+    foreach ($dir in $dirs) {
+      if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'ComfyUI\main.py'))) { continue }
+      $ver = 0
+      if ($dir.Name -match 'pro_v(\d+)') { $ver = [int]$Matches[1] }
+      if ($ver -gt $bestVer) { $bestVer = $ver; $best = $dir.FullName }
+    }
+    if ($best) {
+      $p = Join-Path $best 'ComfyUI\output\BSAI-MV'
+      if (Test-Path -LiteralPath $p) { return $p }
+    }
+  }
+  return ''
+}
+
+$StateFile = Join-Path $DataDir 'state.json'
+$CmdFile   = Join-Path $DataDir 'cmd.txt'
+$LogFile   = Join-Path $DataDir 'hud.log'
+$OffFile   = Join-Path $DataDir 'hud.off'      # 手动退出标记
+# 输出目录兜底路径：不写死整合包版本/盘符，运行时扫描解析（见 Resolve-OutDir）
+$OutDir    = Resolve-OutDir
 
 function WLog([string]$m) {
   try { "$(Get-Date -Format 'HH:mm:ss') $m" | Add-Content -LiteralPath $LogFile -Encoding UTF8 } catch {}
@@ -162,14 +211,14 @@ $btnAuto.Add_Click({
 })
 $btnPause.Add_Click({  Send-Cmd 'pause';  Balloon '已暂停' '不会再自动补排或重试' })
 $btnOut.Add_Click({
-  # 输出目录跟着整合包走：优先用看护进程定位到的启动器所在目录
-  $dir = $OutDir
+  # 输出目录跟着整合包走：优先看护进程定位到的启动器目录，失效再扫描兜底
+  $dir = ''
   try {
     $st = Get-State
     if ($st -and $st.launcher) { $dir = Join-Path (Split-Path -Parent ([string]$st.launcher)) 'ComfyUI\output\BSAI-MV' }
   } catch {}
-  if (-not (Test-Path -LiteralPath $dir) -and (Test-Path -LiteralPath $OutDir)) { $dir = $OutDir }
-  try { Start-Process explorer.exe $dir } catch {}
+  if (-not (Test-Path -LiteralPath $dir)) { $dir = Resolve-OutDir }
+  if ($dir -and (Test-Path -LiteralPath $dir)) { try { Start-Process explorer.exe $dir } catch {} }
 })
 $btnHide.Add_Click({   $form.Hide() })
 $btnQuit.Add_Click({   Set-Off 'btn-quit'; $notify.Visible = $false; [System.Windows.Forms.Application]::Exit() })
@@ -207,7 +256,7 @@ $timer.Add_Tick({
       $lblSeg.Text = '看护器无响应'
       $lblSeg.ForeColor = $red
       $lblTime.Text = ('state.json 已 ' + $age + ' 秒没更新')
-      $lblMsg.Text = '看护进程可能已退出，双击 start-watch.vbs 恢复'
+      $lblMsg.Text = '看护进程可能已退出，由电影工厂内置看护重新拉起'
       $lblMsg.ForeColor = $red
       $lblLog.Text = ''
       return

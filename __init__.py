@@ -224,6 +224,14 @@ try:
 except Exception as e:
     print(f"[H3 Film Factory] ported package import failed: {e}")
 
+# === 内置自动续排看护（子进程托管，代码随插件发布、相对路径）===
+try:
+    from . import autochain_host
+    NODE_CLASS_MAPPINGS.update(autochain_host.NODE_CLASS_MAPPINGS)
+    NODE_DISPLAY_NAME_MAPPINGS.update(autochain_host.NODE_DISPLAY_NAME_MAPPINGS)
+except Exception as e:
+    print(f"[H3 Film Factory] autochain_host import failed: {e}")
+
 # === Server-side API endpoints ===
 try:
     from . import server
