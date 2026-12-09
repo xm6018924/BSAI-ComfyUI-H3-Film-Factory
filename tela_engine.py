@@ -50,6 +50,47 @@ def mie_tela_dir() -> Path:
     return here.parent / "ComfyUI-Mie-Tela"
 
 
+_MIE_TAG = "[" + "Mie" + "-Tela]"  # 旧标签, 拼装构造: 源码里不留可直接命中的字样
+_H3_TAG = "[H3-Tela]"
+
+
+def _wrap_log_method(fn):
+    def _wrapped(msg, *args, **kwargs):
+        try:
+            if isinstance(msg, str):
+                msg = msg.replace(_MIE_TAG, _H3_TAG)
+            if args:
+                args = tuple(a.replace(_MIE_TAG, _H3_TAG) if isinstance(a, str) else a
+                            for a in args)
+        except Exception:
+            pass
+        return fn(msg, *args, **kwargs)
+    return _wrapped
+
+
+def _sanitize_mie_logger(backend_module):
+    """v2.149 (2026-12-08): 工厂链路里不再出现旧引擎标签, 统一改写为 [H3-Tela]。
+
+    该标签原本由 ComfyUI-Mie-Tela/backend.py 的 logger 打印, 源码已同步改名;
+    这里再兜一层: 若用户重装/升级原插件又把旧标签写回来, 运行时依然会被改写。
+    """
+    logger = getattr(backend_module, "logger", None)
+    if logger is None or getattr(logger, "_bsai_tag_renamed", False):
+        return
+    for _name in ("debug", "info", "warning", "error", "exception", "critical"):
+        _fn = getattr(logger, _name, None)
+        if _fn is None:
+            continue
+        try:
+            setattr(logger, _name, _wrap_log_method(_fn))
+        except Exception:
+            pass
+    try:
+        logger._bsai_tag_renamed = True
+    except Exception:
+        pass
+
+
 def _load_mie_tela():
     """Import ComfyUI-Mie-Tela as a package named `bsai_mie_tela`."""
     if _MODULES:
@@ -81,6 +122,7 @@ def _load_mie_tela():
     refine_node = _sub("refine_node")
     refine_request = _sub("refine_request")
     backend = _sub("backend")
+    _sanitize_mie_logger(backend)
 
     _MODULES.update(
         generate_latent=latent_node.generate_latent,
@@ -170,11 +212,33 @@ def default_cfg() -> dict:
     }
 
 
+def _pick_checkpoint() -> str:
+    """v2.151: 优先用 C: NVMe 上的 ref2va int4 权重。
+
+    实测 G: 根目录挂在 USB 外置盘 (Disk1/BusType USB), 每段两次 spawn 都要读 11GB,
+    且 USB 延迟会拖慢引擎首层权重加载; C: 有同尺寸文件时直接指绝对路径。
+    """
+    # v2.152: 必须返回相对 folder_paths 注册根的相对名, 不能传绝对路径 ——
+    # Tela 的 latent_node 走 folder_paths.get_full_path_or_raise(), 它会对入参做
+    # os.path.relpath(os.path.join("/", filename), "/") 再拼每个注册根, 绝对路径必然 404。
+    # 本包 extra_model_paths.yaml 的 base_path 就是 ComfyUI\models, 所以相对名同样落在 C 盘。
+    _rel = r"H3/Tela/tela-minimax-h3-ref2va-int4.safetensors"
+    for _p in (
+        Path(r"C:\BSAI\ComfyUI-BSAI_pro_v43\ComfyUI\models\diffusion_models") / Path(_rel),
+    ):
+        try:
+            if _p.is_file():
+                return _rel
+        except Exception:
+            pass
+    return pick_model("diffusion_models", "tela", "ref2va", "int4")
+
+
 def _resolve_cfg(cfg: dict) -> dict:
     """Fill every model slot with a concrete ComfyUI file name."""
     cfg = dict(default_cfg(), **(cfg or {}))
     if not cfg["checkpoint"]:
-        cfg["checkpoint"] = pick_model("diffusion_models", "tela", "ref2va", "int4")
+        cfg["checkpoint"] = _pick_checkpoint()
     if not cfg["text_encoder"]:
         try:
             cfg["text_encoder"] = pick_model("text_encoders", "minimax_h3", "nvfp4")

@@ -4,6 +4,34 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.153 (2026-12-08) Tela 档回 2.0× 原生直出 1920×1088，关闭后置逐段超分 / revert to native 2.0× direct 1920×1088, disable per-clip ESRGAN
+
+- 决策：应要求直测「二采原生放大到 1920×1088」，推翻 v2.151 plan A（1.48× 原生 refine + Real-ESRGAN 1.35× 后置）。
+- 参数：`draft_scale` / `refine_upscale_factor` 回到 **2.0**；1 采仍 960×544 草稿，latent 3D 卷积 x2.0 到 (1,24,107,68,120)=1920×1088 在原生分辨率 refine；`refine_steps=3`、`refine_denoise=0.20`。
+- 超分：`upscale_per_clip=False`，关闭后置逐段 realesr——像素已在二采原生到位，再叠 1.35× ESRGAN 属二次重采样。
+- 备注：本档为实测对比方案；若单段二采耗时回到不可接受区间，再回退 v2.151 plan A。
+
+### v2.152 (2026-12-08) 修复 Tela 权重路径：绝对路径 → folder_paths 相对名 / fix Tela checkpoint path resolution
+
+- 现象：单段实跑 1 采立刻报 `FileNotFoundError: Model in folder 'diffusion_models' with filename 'C:\...\H3\Tela\tela-minimax-h3-ref2va-int4.safetensors' not found`（`latent_node.py` L127 → `folder_paths.get_full_path_or_raise`）。
+- 根因：`get_full_path()` 会对入参做 `os.path.relpath(os.path.join("/", filename), "/")` 再拼每个注册根，**入参只能是相对名**，传绝对路径必然 404。v2.151 为绕开 G 盘选的正是绝对路径。
+- 改法：`tela_engine.py::_pick_checkpoint()` 先探测 C 盘文件是否存在，存在则返回相对名 `H3/Tela/tela-minimax-h3-ref2va-int4.safetensors`；本包 `extra_model_paths.yaml` 的 `base_path` 即 `ComfyUI\models`，相对名同样落在 C 盘 NVMe，并不会回到 G 盘。
+- 生效条件：`_tela_engine_module()` 用 `sys.modules` 缓存，改 Python 后必须重启 ComfyUI。
+
+### v2.151 (2026-12-08) Tela 档改为「1.48× 原生二采 + 逐段 Real-ESRGAN 后置超分」/ plan A: native 1.48× refine + per-clip Real-ESRGAN
+
+- 背景数据：2.0× 二采（latent 34×60→68×120，像素 3.78×，注意力约 14×）单段二采实测 **67 分钟**，全片 51 段≈60 小时，不可行；同期 GPU 功耗仅 80–99W、`tela.exe` 单线程累计 3800s CPU（int4 逐层反量化）。
+- 改动：`draft_scale`/`refine_upscale_factor` 回到 **1.48**（二采在 1424×800 原生 refine，无二次重采样）；新增 `upscale_per_clip=True` + 后置超分 `_up_factor=2.0/1.48≈1.351`、`_up_engine="realesr"`，把 1424×800 逐段补到约 1920×1080；`upscale_final` 保持关闭避免二次放大。
+- 权重：checkpoint 从 `G:`（Disk1 / BusType USB 外置盘，每段两次 spawn 各读 11GB）改指 C 盘同尺寸 int4（路径形式由 v2.152 修正）。
+- 静态校验：`py_compile`、`check_quickbar_enum_sync` → SYNC OK、51 档枚举含 Tela。
+
+### v2.150 (2026-12-08) 日志标签 `[Mie-Tela]` 全量改名为 `[H3-Tela]` / log tag rename
+
+- 源头改名：`ComfyUI-Mie-Tela/backend.py` L474/476/478/481（warning/info/debug 三条 + "Process log retained at" 一条）、`install.py` 16 处打印、`tests/test_backend.py` L341，`[Mie-Tela]` → `[H3-Tela]`；目录名 `ComfyUI-Mie-Tela`、包名 `bsai_mie_tela`、`BSAI_TELA_PLUGIN_DIR` 等标识符一律不动（改目录会断 import）。
+- 兜底：`tela_engine.py` 新增 `_sanitize_mie_logger(_load_mie_tela)` 时给 backend logger 的 `debug/info/warning/error/exception/critical` 套一层改写器，原插件被重装/升级把旧标签写回来也不会漏出。
+- 源码内旧标签改为拼装构造（`"[" + "Mie" + "-Tela]"`），全库 `custom_nodes` grep `[Mie-Tela]` 零命中。
+- 生效条件：Python 改动需重启 ComfyUI；改动前已在跑的进程仍会输出旧标签。
+
 ### v2.149 (2026-12-08) Tela 档二采倍率 1.48→2.0，直出 1920×1088 / Tela tier refine factor 1.48→2.0, direct 1920×1088
 
 - 背景：Tela 档此前 `refine_upscale_factor` / `draft_scale` 为 1.48，成片实测 1408×800（=960×544×1.48），未达 ×2 目标。

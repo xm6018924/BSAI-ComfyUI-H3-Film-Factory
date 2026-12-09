@@ -15700,6 +15700,15 @@ class BSAIH3FilmFactory:
         globals()["_BSAI_TELA_ACTIVE"] = False
         globals()["_BSAI_TELA_CFG"] = None
         if _rp_mode == "BSAI Tela三步双采":
+            # v2.151 (2026-12-08): 二采倍率 2.0 -> 1.48 + 后置 Real-ESRGAN 1.35x。
+            # 实测 2.0x 二采 (latent 68x120 = 1920x1088) 单段 70 分钟: DiT token 数
+            # 随像素线性涨、注意力平方涨 -> 相对 1.48x (latent 36x60, 5 分钟) 约 14x。
+            # 改为 1.48x 原生 refine (1424x800, 无二次重采样) + 逐段 realesr 补到 ~1920,
+            # 细节由 Tela refine 出、放大交给 ESRGAN, 单段回落到 ~10 分钟级且更锐。
+            # v2.153 (2026-12-08): 用户要求直测「2采原生放大到 1920x1088」——
+            # draft_scale / refine 倍率回到 2.0，1采仍是 960x544 草稿，latent 3D 卷积 x2.0
+            # 到 (1,24,107,68,120)=1920x1088 在原生分辨率 refine，关闭后置逐段 realesr
+            # (像素已到位, 再叠 1.35x ESRGAN 属于二次重采样)。
             _tela_cfg = {
                 "draft_scale": 2.0,
                 "refine_steps": 3,
@@ -15723,12 +15732,19 @@ class BSAIH3FilmFactory:
             if _tela_cfg.get("upscaler_model"):
                 refine_upscaler_model = _tela_cfg["upscaler_model"]
             _rp_no_temp_chunk = True
+            # v2.153: 像素已在二采原生到位 (1920x1088), 后置逐段超分关闭, 避免二次重采样
+            try:
+                upscale_per_clip = False
+                _up_factor = 2.0
+                _up_engine = "realesr" if _ff_realesr_available(upscale_model) else "auto"
+            except Exception as _e_ug:
+                print(f"[H3 Extender] v2.153 Tela 超分开关配置失败, 保持原样: {_e_ug}", flush=True)
             globals()["_BSAI_TELA_ACTIVE"] = True
             globals()["_BSAI_TELA_CFG"] = _tela_cfg
-            print("[H3 Extender] 🐑 v2.148 BSAI Tela 三步双采 (Tela 原生引擎): "
-                  "1采 = Tela Ref2VA int4 + nvfp4 TE + lcm/Pika 6步固定结 (shift 12/3, 草稿 1/2.0 画布); "
-                  "latent 3D 卷积放大到成片尺寸; 2采 = Tela refine euler 3步 denoise 0.20 + TaoMate 0.75。"
-                  "采样不经过 ComfyUI (tela.exe 子进程), 工厂仍管分镜/参考图/磁盘缓存/拼接。"
+            print("[H3 Extender] 🐑 v2.153 BSAI Tela 三步双采 (Tela 原生引擎): "
+                  "1采 = Tela Ref2VA int4 + nvfp4 TE + lcm/Pika 6步固定结 (shift 12/3, 草稿 960x544); "
+                  "latent 3D 卷积放大 x2.0 -> 2采 = Tela refine euler 3步 denoise 0.20 + TaoMate 0.75 (1920x1088 原生直出); "
+                  "后置逐段超分已关 (不再二次重采样)。采样不经过 ComfyUI (tela 子进程), 工厂仍管分镜/参考图/磁盘缓存/拼接。"
                   "注意: Tela 无 keyframe/mask 接口, 一镜到底 motion context 链路在该档不参与。", flush=True)
         if _rp_mode and not one_shot_enabled:
             _rp_handled = True
