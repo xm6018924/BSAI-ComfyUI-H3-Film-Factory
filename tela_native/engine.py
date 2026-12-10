@@ -1,0 +1,206 @@
+"""Tela native generation and refinement entry points (vendored).
+
+`generate_latent` is the 1st pass (Pika 6-step LCM from an empty latent) and
+`refine_latent` is the 2nd pass (Euler / TauMate refine from an upscaled latent).
+Both talk to the runtime through latent_worker.py exactly like the original
+plugin, they just no longer import anything from the Mie-Tela directory.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from time import sleep
+
+import numpy as np
+
+from . import media
+from .latent_worker import PIKA_KNOTS
+from .process import (
+    allocate_comfy_task_directory, make_comfy_progress_callback, prepare_vram_for_subprocess,
+    run_output_process, temporary_inputs,
+)
+from .refine_request import AUDIO_SHIFT, VIDEO_SHIFT, build_request, simple_refine_sigmas
+from .runtime import (
+    find_executable, find_h3_library, runtime_root, tela_subprocess_env, tokenizer_root,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LoRA:
+    path: Path
+    strength: float
+    mode: str = "branch"
+
+    def argument(self) -> str:
+        return f"{self.path}:{self.strength:g}:{self.mode}"
+
+
+def _check_interrupted():
+    from comfy import model_management
+
+    model_management.throw_exception_if_processing_interrupted()
+
+
+def _release_vram():
+    from comfy import model_management
+
+    prepare_vram_for_subprocess(model_management)
+
+
+def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, knots, loras,
+                    images, reference_video=None, reference_audio=None, first=None, last=None, *,
+                    preview=False, video_shift=12.0, audio_mode="generate",
+                    text_encoder="auto", video_vae="auto", audio_vae="auto",
+                    vae_tileshare=False, force_single_pass=False, spark=None, explicit_schedule=False,
+                    audio_shift=AUDIO_SHIFT, audio_refs=(), window_settings=None,
+                    strict_runtime_options=False, live_preview=None, preview_settings=None):
+    if live_preview:
+        raise NotImplementedError("工厂链路不使用 Tela 实时预览")
+    executable = find_executable()
+    library = find_h3_library(executable)
+    tokenizer = tokenizer_root(executable)
+    if not (tokenizer / "vocab.json").is_file():
+        raise FileNotFoundError(f"Tela 生成需要内置 tokenizer: {tokenizer}")
+
+    width, height, frames = geometry
+    with temporary_inputs("h3-tela-input-") as work:
+        references = [
+            media.save_reference(image, work / f"reference-{index}.png")
+            for index, image in enumerate(images, start=1)
+        ]
+        out = {}
+        guide_audio = None
+        if reference_video is not None:
+            components = reference_video.get_components()
+            fps = float(components.frame_rate)
+            frames_rgb = components.images
+            if fps != media.H3_FPS or not len(frames_rgb):
+                frames_rgb = frames_rgb[media.reference_frame_indices(len(frames_rgb), fps)]
+            media.validate_guide_frames(len(frames_rgb))
+            guide = work / "guide.npy"
+            rgb = (frames_rgb[..., :3].detach().cpu().clamp(0, 1) * 255).byte()
+            np.save(guide, rgb.numpy(), allow_pickle=False)
+            out.update(guide=str(guide), guide_fps=media.H3_FPS)
+            guide_audio = components.audio
+        for key, audio in (("guide_sound", guide_audio), ("sound", reference_audio)):
+            if audio is not None:
+                sound = work / f"{key}.npy"
+                np.save(sound, media.reference_audio_samples(audio).numpy(), allow_pickle=False)
+                out.update({key: str(sound), f"{key}_rate": audio["sample_rate"]})
+        if audio_refs:
+            out["audio_refs"] = []
+            for index, audio in enumerate(audio_refs, start=1):
+                sound = work / f"audio-reference-{index}.npy"
+                np.save(sound, media.reference_audio_samples(audio).numpy(), allow_pickle=False)
+                out["audio_refs"].append({"path": str(sound), "rate": audio["sample_rate"]})
+        if audio_mode == "forced" and reference_audio is None and guide_audio is None:
+            raise ValueError("强制沿用音频需要参考音频或带声参考视频。")
+
+        output_dir = allocate_comfy_task_directory("h3-tela-latent-")
+        output = output_dir / "tela.npz"
+        progress_file = output_dir / "progress.json"
+
+        config = work / "render.json"
+        first_frame = media.save_reference(first, work / "first.png")
+        last_frame = media.save_reference(last, work / "last.png")
+        config.write_text(json.dumps({
+            "library": str(library),
+            "tokenizer": str(tokenizer),
+            "checkpoint": str(media.checkpoint_path(checkpoint)),
+            "text_encoder": str(media.resolve_weight("text_encoders", text_encoder, media.ENCODER)),
+            "video_vae": str(media.resolve_weight("vae", video_vae, media.VIDEO_VAE)),
+            "audio_vae": str(media.resolve_weight("vae", audio_vae, media.AUDIO_VAE)),
+            "sampler": sampler, "knots": knots, "explicit_schedule": explicit_schedule,
+            "loras": [lora.argument() for lora in loras],
+            "shift": f"{video_shift:g}/{audio_shift:g}", "audio_mode": audio_mode,
+            "first_frame": first_frame.name if first_frame else None,
+            "last_frame": last_frame.name if last_frame else None,
+            "references": [str(path) for path in references],
+            "prompt": prompt, "width": width, "height": height, "frames": frames,
+            "seed": seed, "vram_budget": vram_budget, "preview": preview,
+            "vae_tileshare": vae_tileshare,
+            "force_single_pass": force_single_pass,
+            "window_settings": window_settings,
+            "strict_runtime_options": strict_runtime_options,
+            "spark": spark,
+            "progress_file": str(progress_file),
+            **out,
+        }), encoding="utf-8")
+
+        worker = Path(__file__).resolve().with_name("latent_worker.py")
+        _release_vram()
+        try:
+            description = "原生 H3 latent"
+            run_output_process(
+                [sys.executable, str(worker), str(config), str(output)],
+                output, _check_interrupted, description,
+                progress_file=progress_file,
+                on_progress=make_comfy_progress_callback(False),
+                env=tela_subprocess_env(executable, library=library), cwd=work,
+            )
+            import torch
+
+            with np.load(output, allow_pickle=False) as data:
+                latent = {"samples": torch.from_numpy(data["latent"]).unsqueeze(0)}
+                audio = {
+                    "waveform": torch.from_numpy(data["audio"]).transpose(0, 1).unsqueeze(0).contiguous(),
+                    "sample_rate": int(data["audio_rate"]),
+                }
+                preview_frames = torch.from_numpy(data["frames"]).float().div_(255) if preview else None
+            return latent, audio, preview_frames
+        finally:
+            output.unlink(missing_ok=True)
+            progress_file.unlink(missing_ok=True)
+
+
+def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, seed, vram_budget,
+                  video_shift=VIDEO_SHIFT, *, spark=None, audio_shift=AUDIO_SHIFT):
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    executable = find_executable()
+    checkpoint_path = media.checkpoint_path(checkpoint)
+    work = allocate_comfy_task_directory("h3-tela-refine-")
+    request_path = work / "request.safetensors"
+    output = work / "refined.safetensors"
+    command = [
+        str(executable), "render", "--request", request_path.name, "-o", output.name,
+        "--checkpoint", str(checkpoint_path), "--audio", "none", "--preview", "off",
+        "--vram-budget", vram_budget, "--lora", "none",
+    ]
+    if spark is not None:
+        command.extend(("--spark", spark))
+    for lora in loras:
+        command.extend(("--lora", lora.argument()))
+
+    try:
+        save_file(build_request(video, audio, positive, sigmas, seed, sampler, video_shift, audio_shift=audio_shift),
+                  request_path)
+        _release_vram()
+        run_output_process(command, output, _check_interrupted,
+                           " H3 精修 latent", env=tela_subprocess_env(executable), cwd=work)
+        refined = load_file(output)["video"].unsqueeze(0)
+        if refined.shape != video.shape:
+            shape = tuple(refined.shape)
+            del refined
+            raise RuntimeError(f"Tela 返回的 latent 形状 {shape} 与期望 {tuple(video.shape)} 不一致。")
+        if sys.platform == "win32":
+            refined = refined.clone()
+        return {"samples": refined.to(video.dtype)}
+    finally:
+        for path in (request_path, output):
+            for delay in (0.05, 0.1, 0.2, None):
+                try:
+                    path.unlink(missing_ok=True)
+                    break
+                except OSError as error:
+                    if delay is None or getattr(error, "winerror", None) not in (5, 32, 33):
+                        logger.warning("无法删除 Tela 精修临时文件 %s: %s", path, error)
+                        break
+                    sleep(delay)

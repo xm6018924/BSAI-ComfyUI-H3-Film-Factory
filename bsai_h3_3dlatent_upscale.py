@@ -63,6 +63,14 @@ from .motion_context_ram import (
     _audio_t_for_frames,
 )
 
+# 2026-12-10 用户指令: 时间分块全局屏蔽。屏蔽期间本节点不再按 chunk_length
+# 沿时间切成多块, 每个 clip 整段一次二采(空间 tile 仍照常工作)。
+try:
+    from .bsai_feature_guard import temporal_chunk_disabled as _tc_disabled
+    _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_tc_disabled())
+except Exception:
+    _BSAI_TEMPORAL_CHUNK_HARD_OFF = True
+
 FPS = 24
 AUDIO_HZ = 40
 VAE_DOWNSAMPLE = 16
@@ -542,14 +550,14 @@ class BSAI_H3_3DLatentUpscale:
                     "INT",
                     {
                         "default": 136, "min": 34, "max": 680, "step": 17,
-                        "tooltip": "Refine temporal chunk length (frames, multiple of 17; 136≈5.7s). Larger = fewer seams but more VRAM.",
+                        "tooltip": "GLOBALLY DISABLED since 2026-12-10 (user instruction): temporal chunking is hard-off, every clip is refined whole in one pass; this value is ignored. Refine temporal chunk length (frames, multiple of 17; 136≈5.7s). Larger = fewer seams but more VRAM.",
                     },
                 ),
                 "temporal_overlap": (
                     "INT",
                     {
                         "default": 17, "min": 17, "max": 170, "step": 17,
-                        "tooltip": "Temporal chunk overlap frames (multiple of 17). Larger = smoother seams but more repeated sampling.",
+                        "tooltip": "GLOBALLY DISABLED since 2026-12-10 (user instruction): temporal chunking is hard-off; this value is ignored. Temporal chunk overlap frames (multiple of 17). Larger = smoother seams but more repeated sampling.",
                     },
                 ),
                 "resample_second_pass": (
@@ -646,6 +654,12 @@ class BSAI_H3_3DLatentUpscale:
         ov_frames = max(17, (int(temporal_overlap) // 17) * 17)
         chunk_steps = _token_steps_for_frames(chunk_frames)
         ov_steps = _token_steps_for_frames(ov_frames)
+        # 2026-12-10 用户指令: 时间分块全局屏蔽 -> 单个 clip 整段一次二采
+        # (chunk_steps 取远大于任意 clip 的 token 数, _temporal_chunks 只出 1 块)。
+        if _BSAI_TEMPORAL_CHUNK_HARD_OFF:
+            chunk_steps = 1 << 30
+            ov_steps = 0
+            status_lines.append("temporal chunking globally disabled -> whole clip per pass")
         tile_h = max(8, int(tile_size) // VAE_DOWNSAMPLE)
         tile_w = max(8, int(tile_size) // VAE_DOWNSAMPLE)
         tile_ov_h = max(0, int(spatial_overlap) // VAE_DOWNSAMPLE)

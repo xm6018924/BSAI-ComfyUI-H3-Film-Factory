@@ -171,24 +171,15 @@ def read_state():
 
 
 def start_host_guard(interval=20):
-    """后台守护线程：周期确认看护子进程存活，被杀则重新拉起。"""
-    global _guard_started
+    """按需模式占位：不再起周期常驻守护线程。
+
+    看护子进程改为懒拉起——只有提交含续排节点(A_MiniMaxH3AutoChainAll)的工作流
+    时才由 _prompt_has_chain 命中后 ensure_watchdog()；空闲 / 跑别的工作流时不拉起，
+    也不周期兜底重拉。BSAI_AUTOCHAIN_DISABLE=1 仍可整体关闭。
+    """
     if os.environ.get("BSAI_AUTOCHAIN_DISABLE", "").strip().lower() in ("1", "true", "yes"):
         return
-    if _guard_started:
-        return
-    _guard_started = True
-
-    def _loop():
-        time.sleep(5)
-        while True:
-            try:
-                ensure_watchdog()
-            except Exception:
-                pass
-            time.sleep(interval)
-
-    threading.Thread(target=_loop, daemon=True).start()
+    return
 
 
 # ---- server 路由 ----
@@ -220,6 +211,43 @@ if _HAS_SERVER:
     async def autochain_launch(request):
         ok, msg = ensure_watchdog(force=True)
         return web.json_response({"ok": ok, "msg": msg})
+
+    # 按需懒拉起：提交 prompt 时判断是否含续排节点，命中才起看护子进程；
+    # 普通 / 其它工作流提交时不拉起、不起常驻守护。
+    def _autochain_on_prompt(json_data):
+        try:
+            _try_ensure_for_prompt((json_data or {}).get("prompt"))
+        except Exception:
+            pass
+        return json_data
+
+    try:
+        PromptServer.instance.add_on_prompt_handler(_autochain_on_prompt)
+    except Exception:
+        pass
+
+
+# ---- 按需懒拉起：只在提交含续排节点的工作流时才起看护子进程 ----
+CHAIN_CLASS = "A_MiniMaxH3AutoChainAll"
+
+
+def _prompt_has_chain(prompt):
+    """判断 API 格式 prompt 里是否挂了续排节点（A_MiniMaxH3AutoChainAll）。"""
+    if not isinstance(prompt, dict):
+        return False
+    for node in prompt.values():
+        if isinstance(node, dict) and node.get("class_type") == CHAIN_CLASS:
+            return True
+    return False
+
+
+def _try_ensure_for_prompt(prompt):
+    """提交续排工作流时懒拉起看护；非续排工作流/异常都静默，不影响本次出图。"""
+    try:
+        if _prompt_has_chain(prompt):
+            ensure_watchdog()
+    except Exception:
+        pass
 
 
 # ---- 内置控制节点 ----
@@ -267,5 +295,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "BSAI_AutoChainWatchdog": "BSAI Auto-Chain Watchdog (Built-in)",
 }
 
-# 插件加载即启动常驻守护（可由 BSAI_AUTOCHAIN_DISABLE 关闭）
+# 按需模式：不在插件加载时起常驻守护线程；看护由提交续排工作流的 on_prompt 钩子懒拉起
+# （可由 BSAI_AUTOCHAIN_DISABLE 整体关闭）。
 start_host_guard()

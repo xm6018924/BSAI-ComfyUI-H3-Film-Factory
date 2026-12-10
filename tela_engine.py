@@ -1,8 +1,16 @@
 """BSAI Tela engine bridge for the H3 Film Factory.
 
+v2.156 (2026-12-10): 所有路径相对化 —— 运行时由 `<安装根>\tela_runtime` 推导，int4
+权重只返回相对 folder_paths 的相对名，写死盘符/版本目录的逻辑全部删除。
+
+v2.155 (2026-12-10): the engine is now vendored as `tela_native/` inside this
+plugin. The factory no longer imports anything from the ComfyUI-Mie-Tela
+plugin directory, and the runtime is resolved from `<install root>\tela_runtime`
+(or BSAI_TELA_RUNTIME / TELA_EXECUTABLE), so the plugin can be deleted.
+
 v2.148 (2026-12-07): the "BSAI Tela 3-step dual pass" render tier does NOT sample
-inside ComfyUI. Each CLIP is rendered by the Tela native engine (ComfyUI-Mie-Tela,
-tela.exe v0.5.1) in two stages, exactly like the reference workflow
+inside ComfyUI. Each CLIP is rendered by the Tela native engine (tela.exe
+v0.5.18-cu134, H3 ABI 5) in two stages, exactly like the reference workflow
 `BSAI-Tela-H3-参考生视频--二采放大-v051.json`:
 
   1st pass : Ref2VA int4 checkpoint + nvfp4 text encoder, lcm sampler on the fixed
@@ -35,72 +43,24 @@ from pathlib import Path
 
 import torch
 
-_PKG_NAME = "bsai_mie_tela"
+_PKG_NAME = "bsai_tela_native"
 _MODULES = {}
 
 
 # --------------------------------------------------------------------------- #
-# Mie-Tela package loading (folder name contains dashes -> register a package) #
+# vendored engine loading (自包含, 不再依赖 ComfyUI-Mie-Tela 插件目录)          #
 # --------------------------------------------------------------------------- #
-def mie_tela_dir() -> Path:
-    env = str(os.environ.get("BSAI_TELA_PLUGIN_DIR", "") or "").strip()
-    if env:
-        return Path(env)
-    here = Path(__file__).resolve().parent
-    return here.parent / "ComfyUI-Mie-Tela"
+def vendor_dir() -> Path:
+    return Path(__file__).resolve().parent / "tela_native"
 
 
-_MIE_TAG = "[" + "Mie" + "-Tela]"  # 旧标签, 拼装构造: 源码里不留可直接命中的字样
-_H3_TAG = "[H3-Tela]"
-
-
-def _wrap_log_method(fn):
-    def _wrapped(msg, *args, **kwargs):
-        try:
-            if isinstance(msg, str):
-                msg = msg.replace(_MIE_TAG, _H3_TAG)
-            if args:
-                args = tuple(a.replace(_MIE_TAG, _H3_TAG) if isinstance(a, str) else a
-                            for a in args)
-        except Exception:
-            pass
-        return fn(msg, *args, **kwargs)
-    return _wrapped
-
-
-def _sanitize_mie_logger(backend_module):
-    """v2.149 (2026-12-08): 工厂链路里不再出现旧引擎标签, 统一改写为 [H3-Tela]。
-
-    该标签原本由 ComfyUI-Mie-Tela/backend.py 的 logger 打印, 源码已同步改名;
-    这里再兜一层: 若用户重装/升级原插件又把旧标签写回来, 运行时依然会被改写。
-    """
-    logger = getattr(backend_module, "logger", None)
-    if logger is None or getattr(logger, "_bsai_tag_renamed", False):
-        return
-    for _name in ("debug", "info", "warning", "error", "exception", "critical"):
-        _fn = getattr(logger, _name, None)
-        if _fn is None:
-            continue
-        try:
-            setattr(logger, _name, _wrap_log_method(_fn))
-        except Exception:
-            pass
-    try:
-        logger._bsai_tag_renamed = True
-    except Exception:
-        pass
-
-
-def _load_mie_tela():
-    """Import ComfyUI-Mie-Tela as a package named `bsai_mie_tela`."""
+def _load_native():
+    """Import the vendored `tela_native` package that ships with this plugin."""
     if _MODULES:
         return _MODULES
-    root = mie_tela_dir()
-    if not (root / "latent_node.py").is_file():
-        raise RuntimeError(
-            f"BSAI Tela: 找不到 ComfyUI-Mie-Tela 插件目录 ({root})；请确认它安装在同一个 custom_nodes 下，"
-            "或用环境变量 BSAI_TELA_PLUGIN_DIR 指定路径。"
-        )
+    root = vendor_dir()
+    if not (root / "engine.py").is_file():
+        raise RuntimeError(f"BSAI Tela: 缺少内嵌引擎目录 {root}（tela_native/engine.py）")
     if _PKG_NAME not in sys.modules:
         pkg = types.ModuleType(_PKG_NAME)
         pkg.__path__ = [str(root)]
@@ -118,19 +78,18 @@ def _load_mie_tela():
         spec.loader.exec_module(module)
         return module
 
-    latent_node = _sub("latent_node")
-    refine_node = _sub("refine_node")
+    engine = _sub("engine")
     refine_request = _sub("refine_request")
-    backend = _sub("backend")
-    _sanitize_mie_logger(backend)
+    runtime = _sub("runtime")
 
     _MODULES.update(
-        generate_latent=latent_node.generate_latent,
-        refine_latent=refine_node.refine_latent,
-        LoRA=backend.LoRA,
+        generate_latent=engine.generate_latent,
+        refine_latent=engine.refine_latent,
+        LoRA=engine.LoRA,
         simple_refine_sigmas=refine_request.simple_refine_sigmas,
         align_audio_latent=refine_request.align_audio_latent,
         h3_audio_steps=refine_request.h3_audio_steps,
+        runtime=runtime,
         root=root,
     )
     return _MODULES
@@ -176,11 +135,17 @@ def resolve_path(folder: str, name: str) -> Path:
 
 def tela_runtime_ready() -> bool:
     try:
-        mie = _load_mie_tela()
-        exe = mie["root"] / ".runtime" / "tela-v0.5.1" / "bin" / "tela.exe"
-        return exe.is_file()
+        info = _load_native()["runtime"].runtime_info()
+        return bool(info.get("ready"))
     except Exception:
         return False
+
+
+def tela_runtime_info() -> dict:
+    try:
+        return _load_native()["runtime"].runtime_info()
+    except Exception as error:
+        return {"ready": False, "error": str(error)}
 
 
 # --------------------------------------------------------------------------- #
@@ -213,24 +178,26 @@ def default_cfg() -> dict:
 
 
 def _pick_checkpoint() -> str:
-    """v2.151: 优先用 C: NVMe 上的 ref2va int4 权重。
+    """选 ref2va int4 权重, 全部走 folder_paths 相对名 (不写死任何盘符/安装路径)。
 
-    实测 G: 根目录挂在 USB 外置盘 (Disk1/BusType USB), 每段两次 spawn 都要读 11GB,
-    且 USB 延迟会拖慢引擎首层权重加载; C: 有同尺寸文件时直接指绝对路径。
+    v2.156: 原 v2.151 用 `C:\\BSAI\\ComfyUI-BSAI_pro_v43\\...` 绝对路径判断文件存在,
+    升级到 v45 或换盘符就直接失效, 已删除。现在只返回相对 folder_paths 注册根的
+    相对名, 由 extra_model_paths.yaml 的 base_path 决定实际落盘位置; 想强制指定某个
+    副本用环境变量 BSAI_TELA_CHECKPOINT=H3/Tela/xxx.safetensors。
+
+    注: 这里必须返回相对名而不是绝对路径 —— latent_worker / media.checkpoint_path 都走
+    folder_paths.get_full_path_or_raise(), 它会 os.path.relpath(os.path.join("/", filename), "/")
+    再拼每个注册根, 绝对路径必然 404。
     """
-    # v2.152: 必须返回相对 folder_paths 注册根的相对名, 不能传绝对路径 ——
-    # Tela 的 latent_node 走 folder_paths.get_full_path_or_raise(), 它会对入参做
-    # os.path.relpath(os.path.join("/", filename), "/") 再拼每个注册根, 绝对路径必然 404。
-    # 本包 extra_model_paths.yaml 的 base_path 就是 ComfyUI\models, 所以相对名同样落在 C 盘。
-    _rel = r"H3/Tela/tela-minimax-h3-ref2va-int4.safetensors"
-    for _p in (
-        Path(r"C:\BSAI\ComfyUI-BSAI_pro_v43\ComfyUI\models\diffusion_models") / Path(_rel),
-    ):
-        try:
-            if _p.is_file():
-                return _rel
-        except Exception:
-            pass
+    _rel = "H3/Tela/tela-minimax-h3-ref2va-int4.safetensors"
+    try:
+        import folder_paths
+
+        _full = folder_paths.get_full_path("diffusion_models", _rel)
+        if _full:
+            return _rel
+    except Exception:
+        pass
     return pick_model("diffusion_models", "tela", "ref2va", "int4")
 
 
@@ -298,7 +265,7 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
     """
     import comfy.nested_tensor
 
-    mie = _load_mie_tela()
+    native = _load_native()
     conf = _resolve_cfg(cfg or {})
 
     prompt = str(prompt or "").strip()
@@ -322,12 +289,12 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
     log(f"[H3 Tela] clip 渲染开始: prompt {len(prompt)} 字, 参考图 {len(images)} 张, "
         f"1采 {w1}x{h1} x {frames} 帧 -> 2采 {width}x{height}")
 
-    LoRA = mie["LoRA"]
+    LoRA = native["LoRA"]
     pika_lora = LoRA(resolve_path("loras", conf["pika_lora"]), 1.0)
     taomate_lora = LoRA(resolve_path("loras", conf["taomate_lora"]), 0.75)
 
     # ---- 1st pass: Pika 6-step lcm schedule, empty latent ----
-    latent1, audio1, _preview = mie["generate_latent"](
+    latent1, audio1, _preview = native["generate_latent"](
         conf["checkpoint"], prompt, (w1, h1, frames), int(seed), conf["vram_budget"],
         "lcm", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0",
         (pika_lora,), images, None, None,
@@ -360,7 +327,7 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
         if wave is not None:
             try:
                 audio_latent, _rate = _audio_latent(audio_vae, wave)
-                audio_latent = mie["align_audio_latent"](audio_latent, frames)
+                audio_latent = native["align_audio_latent"](audio_latent, frames)
                 log(f"[H3 Tela] 音频 latent: {tuple(audio_latent.shape)}")
             except Exception as exc:
                 log(f"[H3 Tela] 音频编码失败(本段将走静音/后处理): {exc}")
@@ -369,9 +336,9 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
     # ---- 2nd pass: Tela refine (euler 3 steps, denoise 0.2, TaoMate 0.75) ----
     if positive is None:
         raise RuntimeError("BSAI Tela: 2采需要 H3 positive conditioning")
-    sigmas = mie["simple_refine_sigmas"](int(conf["refine_steps"]), float(conf["refine_denoise"]),
+    sigmas = native["simple_refine_sigmas"](int(conf["refine_steps"]), float(conf["refine_denoise"]),
                                          float(conf["video_shift"]))
-    refined = mie["refine_latent"](
+    refined = native["refine_latent"](
         video_up, audio_latent,
         _strip_keyframes(positive),
         conf["checkpoint"], (taomate_lora,), "euler", sigmas, int(seed), conf["vram_budget"],
@@ -382,7 +349,7 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
         f"TaoMate {0.75})")
 
     if audio_latent is None:
-        audio_latent = torch.zeros((1, 32, 2, mie["h3_audio_steps"](frames)), dtype=video_out.dtype)
+        audio_latent = torch.zeros((1, 32, 2, native["h3_audio_steps"](frames)), dtype=video_out.dtype)
 
     return {
         "samples": comfy.nested_tensor.NestedTensor(

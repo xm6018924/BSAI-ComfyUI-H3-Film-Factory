@@ -120,6 +120,27 @@ from .patch_h3_audio_row_order import (
 # v2.140: 字幕烧录（clips_json 的 subtitle 字段 → ffmpeg drawtext 上屏）
 from . import bsai_h3_subtitle_burn as subtitle_burn
 
+# ===== 2026-12-10 用户指令: 全管线时间分块硬屏蔽 =========================
+# 指令: “屏蔽所有的时间分块功能, 直到明确下达打开指令; 不管用户选择哪种
+# 渲染管线, 都默认禁用时间分块。”
+# 唯一闸门 = bsai_feature_guard.TEMPORAL_CHUNK_DISABLED。True 时:
+#   ① 节点入参 temp_chunk_enable 一律按 False(压过工作流/快捷按钮/配方档);
+#   ② temporal_chunk_tokens 一律归 0(压过工作流里残留的 40/48 等值);
+#   ③ _sample_h3 的 _tc_chunk_on 恒 False -> v14.228/v14.270 token 预算自动
+#      切块、v14.390 真重绘撤销、配方档强制分块全部失效, 二采整段一次;
+#   ④ bsai_h3_temporal_chunks.plan_temporal_segments 兜底只返回单段;
+#   ⑤ 3D Latent 分块超清节点的 chunk_length 按整段处理(空间分块保留)。
+# 恢复方式: bsai_feature_guard.TEMPORAL_CHUNK_DISABLED 改 False + 重启
+# ComfyUI(前端 extender.js 的 BSAI_TEMPORAL_CHUNK_OFF 同源同步)。
+try:
+    from .bsai_feature_guard import temporal_chunk_disabled as _bsai_temporal_chunk_disabled
+except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
+    def _bsai_temporal_chunk_disabled():
+        return True
+
+
+_BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
+
 BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
@@ -133,7 +154,9 @@ BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5
 # QKV 激活(546k×3072×2B≈3.4GB×4)叠 DiT 驻留 12.9GB 已超卡容。
 # 结论：本机无 sol_attn 原生核(comfy_kitchen 无)，torch 回退路径扛不住整段；
 # 空间分块带 128~256px overlap 混合，不产生时间维接缝，保留。
-# 需要恢复时间分块时设 BSAI_H3_CHUNKED_DENOISE=1 后重启 ComfyUI。
+# 恢复时间分块: 2026-12-10 起总闸在 bsai_feature_guard.TEMPORAL_CHUNK_DISABLED,
+# 只设 BSAI_H3_CHUNKED_DENOISE=1 已经不够(会被全局硬屏蔽压回去)。要恢复必须先
+# 把该开关改 False, 再决定是否用 BSAI_H3_CHUNKED_DENOISE=1 放开 v14.306 的口子。
 _CHUNKED_DENOISE_ON = str(os.environ.get("BSAI_H3_CHUNKED_DENOISE", "0")).strip().lower() in ("1", "true", "on")
 
 # v14.240: 二采 workspace reserve 记忆。
@@ -602,6 +625,262 @@ def _release_dynamic_vram(tag=""):
         _f81, _t81b = _t81.cuda.mem_get_info()
         print(f"[H3 Extender] v1.81 显存释放[{tag}]: "
               f"free={_f81/1024**3:.2f}GB/{_t81b/1024**3:.2f}GB")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 后台进程回收（v14.588）：工厂渲染前把非渲染占用进程让出来，独占内存/显存。
+# 设计原则：白名单优先保护当前进程树 / 系统外壳 / 助手自身；交互式应用
+# （浏览器 / 微信 / 办公）默认只提示不强杀，避免丢标签页、表单或下载任务。
+# ---------------------------------------------------------------------------
+
+# 系统 / 外壳关键进程名（小写、去扩展名），一律保护
+_BSAI_PROTECTED_NAMES = {
+    "system", "system idle process", "svchost", "csrss", "winlogon",
+    "services", "lsass", "dwm", "explorer", "conhost", "cmd", "memory compression",
+    "secure system", "msmpeng", "searchhost", "startmenuexperiencehost",
+    "textinputhost", "applicationframehost", "widgetboard", "systemsettings",
+    "windowsterminal", "runtimebroker", "dllhost", "fontdrvhost", "audiodg",
+    "nvidia overlay", "nahimic3", "nahimicsvc64", "shellhost", "sihost",
+    "taskhostw", "ctfmon", "wininit", "smss", "fontcache", "spoolsv",
+    # 系统压缩 / 虚拟机计算 / 驱动容器 / 系统宿主进程，一律保护
+    "memcompression", "vmcompute", "registry", "wudfhost", "wmiprvse",
+    "lsaiso", "ngciso", "nvdisplay.container", "nvcontainer", "gcubridge",
+    "intelaudioservice", "pushnotificationslongrunningtask",
+    "dynamicdependencylifetimemanagershadow", "warp-svc",
+}
+
+# 安全后台：默认回收（常驻本地 LLM 服务 / 下载服务组件，无未保存交互状态）
+_BSAI_BG_KILL = {
+    "ollama", "ollama app", "thunderplatform", "downloadsdkserver",
+    "misterdownloadmanager",
+}
+
+# 交互式应用：默认只统计占用并提示，不强杀；置 BSAI_H3_AGGRESSIVE_KILL=1 才纳入
+_BSAI_BG_REPORT_ONLY = {
+    "chrome", "msedge", "msedgewebview2", "quark", "thunder",
+    "weixin", "wechatappex", "cefsharp.browsersubprocess", "whsubchromprocess",
+}
+
+
+def _bsai_ancestor_pids():
+    """返回当前进程及其全部祖先 PID 集合（工厂主进程 / watchdog / 启动器链）。"""
+    pids = set()
+    try:
+        import psutil as _ps
+        cur = _ps.Process()
+        pids.add(cur.pid)
+        for _a in cur.parents():
+            pids.add(_a.pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _bsai_clean_wsl_residual():
+    """清理 WSL 内残留的推理/验证 worker（如未退出的 Vidu-S3 validate 进程）。
+
+    不整体 ``wsl --shutdown``（避免影响其他 WSL 用途）；逐发行版按命令行特征
+    匹配残留 python worker 后 kill -9。匹配不到或 wsl 不可用时静默跳过。
+    """
+    residual_markers = ("validate_transformers", "engine.apps", "vidu_s3", "vidu-s3")
+    try:
+        list_r = subprocess.run(["wsl", "-l", "-q"], capture_output=True,
+                                timeout=15, text=True, errors="replace")
+        distros = [d.strip() for d in (list_r.stdout or "").splitlines() if d.strip()]
+    except Exception:
+        return 0
+    killed = 0
+    for _d in distros:
+        try:
+            ps_r = subprocess.run(["wsl", "-d", _d, "--", "ps", "-eo", "pid,cmd"],
+                                  capture_output=True, timeout=15, text=True,
+                                  errors="replace")
+            rows = [r for r in (ps_r.stdout or "").splitlines()[1:] if r.strip()]
+            targets = []
+            for row in rows:
+                low = row.lower()
+                if any(m in low for m in residual_markers) and "python" in low:
+                    _pid = row.strip().split()[0]
+                    if _pid.isdigit():
+                        targets.append(_pid)
+            if targets:
+                subprocess.run(["wsl", "-d", _d, "--", "kill", "-9", *targets],
+                               capture_output=True, timeout=15)
+                killed += len(targets)
+                print(f"[H3 Extender] 回收 WSL({_d}) 残留推理进程: PID {targets}")
+        except Exception:
+            continue
+    return killed
+
+
+def _bsai_reclaim_background_processes():
+    """枚举并回收占用内存/显存的非渲染后台进程。
+
+    - 保护：当前进程树、ComfyUI 安装目录内进程、系统外壳、Doubao 助手自身。
+    - 默认回收：``_BSAI_BG_KILL`` 中的常驻 LLM / 下载服务。
+    - 默认仅提示：``_BSAI_BG_REPORT_ONLY`` 中的浏览器 / 微信 / 办公交互进程。
+    环境变量：
+      BSAI_H3_KILL_BG=0  完全跳过后台进程回收（只停 LLM 引擎）。
+      BSAI_H3_AGGRESSIVE_KILL=1  把交互类后台也纳入强杀（谨慎）。
+    """
+    if os.environ.get("BSAI_H3_KILL_BG", "1").lower() in ("0", "false", "no", "off"):
+        return
+    try:
+        import psutil as _ps
+    except Exception as e:
+        print(f"[H3 Extender] 后台进程回收跳过(psutil 不可用): {type(e).__name__}: {e}")
+        return
+
+    aggressive = os.environ.get("BSAI_H3_AGGRESSIVE_KILL", "0").lower() in ("1", "true", "yes", "on")
+    protect_pids = _bsai_ancestor_pids()
+    comfy_root = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+
+    freed_rss = 0
+    killed_names = []
+    report = []
+    for _proc in _ps.process_iter(["pid", "name", "exe", "cmdline", "memory_info"]):
+        try:
+            info = _proc.info
+            pid = info.get("pid")
+            name = (info.get("name") or "").lower().replace(".exe", "")
+            exe = os.path.normcase(info.get("exe") or "")
+            if pid is None or pid in protect_pids:
+                continue
+            # 保护：当前 ComfyUI 安装目录内的进程（主进程 / watchdog / conhost 等）
+            if exe and comfy_root and exe.startswith(comfy_root):
+                continue
+            # 保护：助手自身
+            if exe and "doubao" in exe:
+                continue
+            if name in _BSAI_PROTECTED_NAMES:
+                continue
+
+            rss = 0
+            try:
+                rss = int((info.get("memory_info") or _ps.Process(pid).memory_info()).rss)
+            except Exception:
+                rss = 0
+
+            if name in _BSAI_BG_KILL:
+                _bsai_kill_proc(_proc, pid, name)
+                freed_rss += rss
+                killed_names.append(f"{name}({pid})")
+            elif name in _BSAI_BG_REPORT_ONLY:
+                if aggressive:
+                    _bsai_kill_proc(_proc, pid, name)
+                    freed_rss += rss
+                    killed_names.append(f"{name}({pid})")
+                elif rss > 50 * 1024 * 1024:
+                    report.append(f"{name}({pid}) {rss/1024**2:.0f}MB")
+        except (_ps.NoSuchProcess, _ps.AccessDenied):
+            continue
+        except Exception:
+            continue
+
+    if killed_names:
+        print(f"[H3 Extender] 已回收后台进程 {len(killed_names)} 个 "
+              f"(约 {freed_rss/1024**3:.2f}GB RSS): {', '.join(killed_names)}")
+    if report:
+        print(f"[H3 Extender] 提示: 以下交互类后台仍驻留内存(未强杀, "
+              f"BSAI_H3_AGGRESSIVE_KILL=1 可回收): {', '.join(report)}")
+
+
+def _bsai_kill_proc(proc, pid, name):
+    """先 terminate，2 秒未退出再 kill；单进程失败不阻断渲染。"""
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _bsai_pre_render_cleanup():
+    """电影工厂进入渲染前的前置清理：停残留 LLM 引擎 + 清后台进程 + 回收显存/内存。
+
+    顺序：
+      1) 停所有残留本地 HTTP LLM 引擎（独立进程；stop_all_running_engines）。
+      2) 清 WSL 内残留推理 worker。
+      3) 回收非渲染后台进程（白名单保护当前进程树 / 系统 / 助手自身）。
+      4) 进程内显存/内存回收：prefetch/malloc 清理 + free_memory(仅非动态模型)
+         + gc + CUDA empty_cache + ComfyUI 软缓存。
+
+    不卸载本节点输入已加载的 model / clip / vae；动态量化 DiT 不走
+    unload_all_models / to(cpu)（规避原生 access violation 崩溃链）。
+    """
+    # 1) 停所有残留本地 HTTP LLM 引擎（独立进程；缓存回收放第 4 步统一做）
+    try:
+        import importlib.util as _ilu_ff
+        _p_ff = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "..", "BSAI-LLM-Strata", "strata_manager.py")
+        if os.path.exists(_p_ff):
+            _spec_ff = _ilu_ff.spec_from_file_location("bsai_strata_manager_for_ff", _p_ff)
+            _m_ff = _ilu_ff.module_from_spec(_spec_ff)
+            _spec_ff.loader.exec_module(_m_ff)
+            if hasattr(_m_ff, "stop_all_running_engines"):
+                _m_ff.stop_all_running_engines(release_cache=False)
+    except Exception as e:
+        print(f"[H3 Extender] pre-render cleanup: stop LLM engines skipped: "
+              f"{type(e).__name__}: {e}")
+
+    # 2) 清 WSL 内残留推理 / 验证 worker
+    try:
+        _bsai_clean_wsl_residual()
+    except Exception as e:
+        print(f"[H3 Extender] pre-render cleanup: WSL residual skipped: "
+              f"{type(e).__name__}: {e}")
+
+    # 3) 回收非渲染后台进程（常驻 LLM / 下载服务；交互类默认仅提示）
+    try:
+        _bsai_reclaim_background_processes()
+    except Exception as e:
+        print(f"[H3 Extender] pre-render cleanup: background reclaim skipped: "
+              f"{type(e).__name__}: {e}")
+
+    # 4) 进程内显存 / 内存回收（A 方案：清非动态残留，避开量化 DiT 崩溃链）
+    # 4a) prefetch 队列 / malloc graph 清理（释放 staged/vbar 暂存权重）
+    try:
+        import comfy.model_prefetch as _mp_ff
+        for _fn_ff in ("cleanup_prefetch_queues", "cleanup_malloc_graph"):
+            _f_ff = getattr(_mp_ff, _fn_ff, None)
+            if _f_ff is not None:
+                try:
+                    _f_ff()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    # 4b) free_memory 只卸非动态残留模型；动态量化模型交 DynamicVRAM 调度
+    try:
+        import comfy.model_management as _mm_ffb
+        try:
+            _dev_ffb = _mm_ffb.get_torch_device()
+            _mm_ffb.free_memory(1e30, _dev_ffb, for_dynamic=True)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    # 4c) gc + CUDA / ComfyUI 缓存回收
+    try:
+        import gc as _gc_ff
+        _gc_ff.collect()
+    except Exception:
+        pass
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+    try:
+        import comfy.model_management as _mm_ff
+        if hasattr(_mm_ff, "soft_empty_cache"):
+            _mm_ff.soft_empty_cache()
     except Exception:
         pass
 
@@ -5398,6 +5677,64 @@ _FF_UPSCALER_ARCH_CACHE = {}
 _FF_SEAM_CACHE = {}
 
 
+def _ff_head_lock_rows_2x(dst, hrows, clip_index, mode=None):
+    """v2.160 (2026-12-10): 段头锁行的「高清内容源」。
+
+    背景: 一采段头锁行是 1x 内容(如 34x60), 二采 latent 已是 2x(68x120); 旧逻辑
+    把这些 1x 行经 3D 放大后原样 mask=0 锁住 → 成片段首就是 1x 放大块/双层叠影
+    (实测 1 行仍漏 ~9 帧), 且一采 `_n_head = max(1, …)` 有硬下限, clip2+ 段段必中。
+    这里改用一采缓存的「上一段二采 2x 尾 latent」末尾 hrows 行作为锁行内容:
+    行数/位置不变(连续性不掉), 内容换成真 2x → 段首是高清延续。
+
+    返回: 与 dst[:, :, :hrows] 同形状的片段; 不可用返回 None(调用方回退旧行为)。
+    开关: BSAI_H3_HEAD_LOCK_SRC=off 关闭。
+    """
+    try:
+        hrows = int(hrows)
+        if hrows < 1 or dst is None or not hasattr(dst, "shape") or int(dst.dim()) < 3:
+            return None
+        md = mode
+        if md is None:
+            try:
+                md = str(os.environ.get("BSAI_H3_HEAD_LOCK_SRC", "2x")).strip().lower()
+            except Exception:
+                md = "2x"
+        if md in ("off", "0", "false", "no", "samples"):
+            return None
+        pv = _FF_SEAM_CACHE.get("prev_video")
+        if pv is None or not hasattr(pv, "shape") or int(pv.dim()) < 3:
+            return None
+        if int(_FF_SEAM_CACHE.get("at_clip", -999)) != int(clip_index):
+            return None
+        avail = int(pv.shape[2])
+        take = min(hrows, avail)
+        rows = pv[:, :, avail - take:].to(device=dst.device, dtype=dst.dtype)
+        if tuple(rows.shape[-2:]) != tuple(dst.shape[-2:]):
+            r5 = rows if int(rows.dim()) == 5 else rows.unsqueeze(0)
+            r5 = torch.nn.functional.interpolate(
+                r5,
+                size=(int(r5.shape[2]), int(dst.shape[-2]), int(dst.shape[-1])),
+                mode="trilinear",
+                align_corners=False,
+            )
+            rows = r5 if int(rows.dim()) == 5 else r5.squeeze(0)
+        while int(rows.dim()) < int(dst.dim()):
+            rows = rows.unsqueeze(0)
+        while int(rows.dim()) > int(dst.dim()) and int(rows.shape[0]) == 1:
+            rows = rows.squeeze(0)
+        if take != hrows:
+            # 上一段尾 latent 行数不够(极短段) —— 少锁几行也不要用 1x 块
+            return None
+        _exp = list(dst.shape)
+        _exp[int(dst.dim()) - 3] = hrows   # 时间轴 = 倒数第 3 维(5D=2 / 4D=1)
+        if tuple(rows.shape) != tuple(_exp):
+            return None
+        return rows.contiguous()
+    except Exception as _e:
+        print(f"[H3 Extender] v2.160 段头锁 2x 源不可用(回退 1x): {type(_e).__name__}: {_e}", flush=True)
+        return None
+
+
 def _ff_upscaler_weight_path(name):
     """权重文件名 -> 绝对路径; 找不到返回空串。"""
     if not name:
@@ -7142,7 +7479,10 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     # 2026-11-23 时间/空间分块总开关门控(入口归一化, 压过配方档覆写):
     # 关 -> 该类分块的所有触发点(用户显式、配方档、自动门、兜底、OOM fallback)
     # 一律不再发生; 开 -> 完全恢复原有逻辑。
-    _tc_chunk_on = bool(temp_chunk_enable)
+    # 2026-12-10 用户指令: 时间分块全局硬屏蔽。无论配方档/工作流/env 怎么要求,
+    # _tc_chunk_on 恒 False, 下游所有时间分块分支(显式、自动、真重绘撤销、OOM
+    # 兜底)全部不触发; 空间分块(_sp_tile_on)不受影响。
+    _tc_chunk_on = bool(temp_chunk_enable) and not _BSAI_TEMPORAL_CHUNK_HARD_OFF
     _sp_tile_on = bool(spatial_tile_enable)
     if not _tc_chunk_on:
         temporal_chunk_tokens = 0
@@ -8679,7 +9019,10 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             # 修法: denoise>0(真重绘)时这两道否决一律作废, 交回 token 预算自动分块;
             # 纯超分(denoise=0)与单采档的旧行为保持不变。
             _redraw390 = _r_denoise > 1e-6
-            _tc_override390 = bool(refine_no_temp_chunk) and not _use_temporal and _redraw390
+            # 2026-12-10 用户指令: 全局屏蔽时连 v14.390 的"真重绘撤销整段一次"
+            # 也不允许生效。
+            _tc_override390 = (bool(refine_no_temp_chunk) and not _use_temporal
+                               and _redraw390 and not _BSAI_TEMPORAL_CHUNK_HARD_OFF)
             if _FF_SPLIT_SIGMA_MODE:
                 # v14.401: 切分档即便 denoise>0 也不允许 v14.390 撤销"整段一次"
                 # (见上面 _use_temporal 处的注释: 分块会逐段重加噪)。
@@ -9055,6 +9398,23 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                         if _hrows_os >= 1:
                             _smem_os, _ = _ff_extract_members(samples)
                             _s_v_os = _smem_os[0]
+                            # v2.160 (2026-12-10 段首劣化根治): 二采段头锁行的**内容来源**
+                            # 改成一采缓存的「上一段二采 2x 尾 latent」, 不再用一采 1x 锁行
+                            # 经 3D 放大后的块。
+                            # 根因链(与 v14.583/v14.588 自述一致, 但当时只砍行数没换内容):
+                            #   一采段头锁行是 1x 内容(34x60) → 二采 latent 已是 2x(68x120),
+                            #   samples 里这几行只是 2x 放大块; 二采再把它们 mask=0 锁住不改写
+                            #   → 成片段首就是「1x 放大块 / 上下双层叠影」, 实测 1 行仍漏 ~9 帧;
+                            #   而一采 `_n_head` 有 max(1, …) 硬下限, 所以 clip2+ 段段必中,
+                            #   clip1(trim=0)天然没有 → 与「clip2 开始每段段首劣化」完全吻合。
+                            # 处置: 同位置同行数继续锁(连续性不掉), 但内容换成真 2x 尾 latent
+                            #   (形状/几何与二采 latent 一致), 段首从此是高清延续而不是放大块。
+                            # 关掉回到旧行为: BSAI_H3_HEAD_LOCK_SRC=off
+                            _hl_src = "samples"
+                            _rows_hl = _ff_head_lock_rows_2x(_s_v_os, _hrows_os, clip_index)
+                            if _rows_hl is not None:
+                                _s_v_os = torch.cat([_rows_hl, _s_v_os[:, :, _hrows_os:]], dim=2)
+                                _hl_src = "prev2x"
                             if tuple(_s_v_os.shape[-2:]) == tuple(_rv_os.shape[-2:]):
                                 _rv_os = _rv_os.clone()
                                 _rv_os[:, :, :_hrows_os] = _s_v_os[:, :, :_hrows_os]
@@ -9070,7 +9430,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     _amask_os = torch.zeros((1, 1, 1, int(_a_part_os.shape[-1])),
                                                            dtype=_rv_os.dtype, device=_rv_os.device)
                                 _r_latent["noise_mask"] = comfy.nested_tensor.NestedTensor((_vmask_os, _amask_os))
-                                print(f"[H3 Extender] v14.240 非分块二采段头锁 keep: 段头 {_hrows_os} 行锁定为一采延续画面(接缝零二次重绘)")
+                                print(f"[H3 Extender] v14.240 非分块二采段头锁 keep: 段头 {_hrows_os} 行锁定为"
+                                      f"{'上一段 2x 尾 latent(v2.160 高清源)' if _hl_src == 'prev2x' else '一采延续画面'}"
+                                      f"(接缝零二次重绘)")
                     except Exception as _rlock_err:
                         print(f"[H3 Extender] v14.240 二采段头锁失败(可忽略): {_rlock_err}")
                 # v14.347: 第 35 档人物替换 —— 把一采的人物掩码带进二采。
@@ -10511,6 +10873,10 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     _hrows_os = min(_os_head_rows, int(_cv_os.shape[2]))
                                     if _hrows_os >= 1:
                                         _s_v_os = _mem_full[0]
+                                        # v2.160: 段头锁行改用上一段 2x 尾 latent 内容(同非分块路径)
+                                        _rows_hl0 = _ff_head_lock_rows_2x(_s_v_os, _hrows_os, clip_index)
+                                        if _rows_hl0 is not None:
+                                            _s_v_os = torch.cat([_rows_hl0, _s_v_os[:, :, _hrows_os:]], dim=2)
                                         if _st == 0 and tuple(_s_v_os.shape[-2:]) == tuple(_cv_os.shape[-2:]):
                                             _cv_os = _cv_os.clone()
                                             _cv_os[:, :, :_hrows_os] = _s_v_os[:, :, :_hrows_os]
@@ -10591,7 +10957,11 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 try:
                                     _r_prof.stop()
                                     import collections as _pc
-                                    _prof_dir = r"C:\BSAI\ComfyUI-BSAI_pro_v43"
+                                    # v2.156: 不再写死 v43 安装路径，改用 TEMP / BSAI_H3_PROF_DIR
+                                    import tempfile as _tf
+                                    _prof_dir = os.environ.get("BSAI_H3_PROF_DIR") or os.path.join(
+                                        _tf.gettempdir(), "bsai_h3_prof")
+                                    os.makedirs(_prof_dir, exist_ok=True)
                                     _prof_trace = os.path.join(_prof_dir, "refine_profiler_trace.json")
                                     _r_prof.export_chrome_trace(_prof_trace)
                                     _kt = _pc.defaultdict(float)
@@ -14288,7 +14658,9 @@ class BSAIH3FilmFactory:
         default_scheduler = "simple" if "simple" in scheduler_names else scheduler_names[0]
 
         required = {
-            "model": ("MODEL",),
+            # v2.157: model 改为惰性输入。Tela 档不会拉取 UNETLoader（省掉 19.5GB 占位
+            # 权重的加载），只有非 Tela 档才在 check_lazy_status 里请求它。
+            "model": ("MODEL", {"lazy": True}),
             "clip": ("CLIP",),
             "vae": ("VAE",),
             "run_mode": (["clip_by_clip", "full_batch"], {"default": "clip_by_clip"}),
@@ -14595,7 +14967,7 @@ class BSAIH3FilmFactory:
             ),
             "temporal_chunk_tokens": (
                 "INT",
-                {"default": 0, "min": 0, "max": 200, "step": 1, "tooltip": "v2.02 temporal chunking (along the T axis, unlike tile_count which is along H/W). 0 = off (default full-segment refine); >0 splits the refine latent along T into token segments of that length with overlap, each run through the existing (spatial-tiled) sampler, with the overlap zones frozen and taken over by smoothstep. Lowers attention/activation peaks to prevent OOM. For T~107, 40~60 is recommended. Requires temp_chunk_enable = on."},
+                {"default": 0, "min": 0, "max": 200, "step": 1, "tooltip": "GLOBALLY DISABLED since 2026-12-10 (user instruction): every temporal chunk path is hard-off in every render pipeline; this value is ignored and forced to 0. v2.02 temporal chunking (along the T axis, unlike tile_count which is along H/W). 0 = off (default full-segment refine); >0 splits the refine latent along T into token segments of that length with overlap, each run through the existing (spatial-tiled) sampler, with the overlap zones frozen and taken over by smoothstep. Lowers attention/activation peaks to prevent OOM. For T~107, 40~60 is recommended. Requires temp_chunk_enable = on."},
             ),
             "temporal_overlap_tokens": (
                 "STRING",
@@ -14876,7 +15248,7 @@ class BSAIH3FilmFactory:
             "BOOLEAN",
             {
                 "default": False,
-                "tooltip": "v14.444 Temporal chunking master switch (default OFF; turn ON manually). OFF = every temporal chunk path in the pipeline is disabled: temporal_chunk_tokens is ignored, and v14.228/v14.270 token-budget auto-chunking and v14.390 redraw override are suppressed; the 2nd pass runs the whole segment at once. ON = restore all original temporal chunking logic. Old workflows without this key default to OFF.",
+                "tooltip": "GLOBALLY DISABLED since 2026-12-10 (user instruction): the backend forces this switch OFF in every render pipeline regardless of its value (workflow / quick bar / tier recipe / env). v14.444 Temporal chunking master switch. OFF = every temporal chunk path in the pipeline is disabled: temporal_chunk_tokens is ignored, and v14.228/v14.270 token-budget auto-chunking and v14.390 redraw override are suppressed; the 2nd pass runs the whole segment at once. ON = restore all original temporal chunking logic. Old workflows without this key default to OFF.",
             },
         )
         # v14.360: 换脸工序**不再追加 widget** —— 追加会改变电影工厂的既有参数位置，
@@ -14925,6 +15297,25 @@ class BSAIH3FilmFactory:
         # 等历史遗留值）能进入 extend()，由函数内容错逻辑统一归一到默认最低档。
         # 真正的类型/语义校验在 extend() 入口处完成。
         return True
+
+    def check_lazy_status(self, **kwargs):
+        """v2.157: 决定是否真的去求值惰性的 `model` 端口。
+
+        只有「BSAI Tela 三步双采」档在真正跑（总开关 ON 且没开手动展开旁路）时返回空，
+        于是上游 UNETLoader 整条链不会被调度，19.5GB 的 int8 占位权重不会被读进内存
+        （--disable-mmap 下这一份约占 24GB 私有提交）。其它任何档位、
+        以及 PIPE OFF / 展开 ON 的手动链路，都必须照旧求值 model。
+        """
+        try:
+            _pipe_on = bool(kwargs.get("render_pipeline_enable", False))
+            _manual_on = bool(kwargs.get("manual_override_enable", False))
+            _mode = str(kwargs.get("render_pipeline", "") or "")
+            _mode = _RENDER_PIPELINE_EN2ZH.get(_mode, _mode)
+            if _pipe_on and not _manual_on and _mode == "BSAI Tela三步双采":
+                return []
+        except Exception:
+            pass
+        return ["model"]
 
     @staticmethod
     def _resolve_asset_library_refs(clips, asset_library):
@@ -15293,7 +15684,9 @@ class BSAIH3FilmFactory:
               f"{'/'.join(f'{d:.2f}s' if d > 0 else 'off' for d in _clip_durations)}")
         return {"waveform": _full.cpu(), "sample_rate": _clip_sr}, _clip_durations
 
-    def extend(self, model, clip, vae, **kwargs):
+    def extend(self, model=None, clip=None, vae=None, **kwargs):
+        # 渲染前先清掉上游残留的本地 LLM 引擎进程与进程内缓存，保证工厂独占显存/内存。
+        _bsai_pre_render_cleanup()
         # v14.347: exact sigma 开关只属于第 35 档, 每次进入 extend 先复位,
         # 免得上一轮跑了第 35 档之后, 别的档位偷偷继承"真实 denoise"手感。
         global _SIGMAS_EXACT
@@ -15582,6 +15975,19 @@ class BSAIH3FilmFactory:
         # 2026-11-23 时间/空间分块总开关(默认关; 老工作流缺此 widget 视为关, 须手动开)
         spatial_tile_enable = bool(kwargs.get("spatial_tile_enable", False))
         temp_chunk_enable = bool(kwargs.get("temp_chunk_enable", False))
+        # 2026-12-10 用户指令: 时间分块全局屏蔽 —— 工作流/旧存档里哪怕存着
+        # temp_chunk_enable=True, 这里也一律按 False 归一, 不传下去。
+        if _BSAI_TEMPORAL_CHUNK_HARD_OFF:
+            if temp_chunk_enable:
+                print("[H3 Extender] ⛔ 时间分块已全局屏蔽(2026-12-10 指令): "
+                      "忽略工作流 temp_chunk_enable=True -> 按关闭处理", flush=True)
+            temp_chunk_enable = False
+            if not globals().get("_BSAI_TC_HARD_OFF_NOTICE"):
+                globals()["_BSAI_TC_HARD_OFF_NOTICE"] = True
+                print("[H3 Extender] ⛔ 时间分块已全局屏蔽(bsai_feature_guard."
+                      "TEMPORAL_CHUNK_DISABLED=True): 所有渲染管线的二采一律整段"
+                      "一次, 工作流/env/配方档的切块请求全部忽略; 空间分块不受影响。",
+                      flush=True)
         # v14.181 (2026-10-23): 回滚 v14.180 的 overlap 钳制 64px -> 恢复 128px。
         # 实测崩坏(分镜模式, 22:00 渲染): v14.179 声称 overlap 64 的接缝由
         # motion-context keyframe 对齐兜底, 但该兜底仅在一镜到底(one_shot=on)
@@ -15622,6 +16028,12 @@ class BSAIH3FilmFactory:
             temporal_chunk_tokens = _safe_int(_tc_raw, 0)
         if not _CHUNKED_DENOISE_ON and temporal_chunk_tokens > 0:
             print(f"[H3 Extender] v14.306 时间分块关闭 (工作流请求 {temporal_chunk_tokens} token/段 -> 整段一次; BSAI_H3_CHUNKED_DENOISE=1 可恢复)", flush=True)
+            temporal_chunk_tokens = 0
+        # 2026-12-10 用户指令: 全局屏蔽压过一切入口(含 v14.306 的 env 恢复口)。
+        if _BSAI_TEMPORAL_CHUNK_HARD_OFF and temporal_chunk_tokens > 0:
+            print(f"[H3 Extender] ⛔ 时间分块已全局屏蔽(2026-12-10 指令): "
+                  f"忽略 temporal_chunk_tokens={temporal_chunk_tokens} -> 整段一次二采",
+                  flush=True)
             temporal_chunk_tokens = 0
         # v14.152: 兼容老工作流 'global_inherit' 等历史字符串 — 非数字一律取默认 8
         temporal_overlap_tokens = _safe_int(kwargs.get("temporal_overlap_tokens"), 8)
@@ -18636,6 +19048,11 @@ class BSAIH3FilmFactory:
             height,
             refs,
         )
+        # v2.159 (2026-12-10): 记下「用户实际选出来的画布」朝向。后面所有接管
+        # (显式 REFINE_TARGET / Director 画布 / Omni 钳制 / 未来新增配方)都
+        # 不许把横竖构图翻过来, 收尾处有朝向一致性总兜底。
+        _user_req_w = int(requested_resolution.get("width") or 0)
+        _user_req_h = int(requested_resolution.get("height") or 0)
 
         # v14.238 MiniMaxH3 Director 极速双采移植 —— 分辨率接管。
         # 参考插件语义: Director 节点画布 = 一采低清(864x480 @0.4MP), Refine
@@ -18669,6 +19086,20 @@ class BSAIH3FilmFactory:
                 except Exception:
                     _df_ew = _df_eh = 0
             if _df_ew >= 256 and _df_eh >= 256:
+                # v2.159 (2026-12-10): 显式目标尺寸必须服从用户画布朝向。
+                # 旧实现无条件吃 BSAI_H3_REFINE_TARGET(全局 env 常驻 1920x1088),
+                # 竖版 9:16 请求会被整体扳成横版: 一采 960x544 + 二采 x2.000 ->
+                # 1920x1088, 用户选 9:16 也照样出横版。这里只在「朝向冲突」时
+                # 转置目标(面积/像素预算不变, 二采因子仍精确 2.000), 同朝向的
+                # 横版工作流完全不受影响。
+                if (_df_ref_w > 0 and _df_ref_h > 0
+                        and (_df_ref_w > _df_ref_h) != (_df_ew > _df_eh)):
+                    _df_old_w, _df_old_h = _df_ew, _df_eh
+                    _df_ew, _df_eh = _df_eh, _df_ew
+                    print(f"[H3 Extender] v2.159 显式目标尺寸与用户画布朝向冲突: "
+                          f"BSAI_H3_REFINE_TARGET={_df_old_w}x{_df_old_h} -> 转置为 "
+                          f"{_df_ew}x{_df_eh} (用户目标画布 {_df_ref_w}x{_df_ref_h})",
+                          flush=True)
                 _df_tw = _ff_snap_to_multiple(_df_ew, 32)
                 _df_th = _ff_snap_to_multiple(_df_eh, 32)
                 _df_fw = max(256, _ff_snap_to_multiple(int(_df_tw) // 2, 32))
@@ -18769,6 +19200,20 @@ class BSAIH3FilmFactory:
                 resolution["height"] = _nh
                 resolution["requested_width"] = _nw
                 resolution["requested_height"] = _nh
+
+        # v2.159 (2026-12-10): 朝向一致性总兜底 (所有渲染管线共用)。
+        # 任何接管路径只要把用户画布的横竖构图翻过来(历史实例: 常驻
+        # BSAI_H3_REFINE_TARGET=1920x1088 把 9:16 请求扳成横版), 都在这里转置
+        # 回用户朝向。转置不改变面积/像素预算, 二采倍率与时序 token 只与面积相关,
+        # 因此不会引入新的显存或时长风险; 同朝向的正常渲染完全不受影响。
+        if (_user_req_w > 0 and _user_req_h > 0
+                and (int(resolved_width) > int(resolved_height)) != (_user_req_w > _user_req_h)):
+            print(f"[H3 Extender] v2.159 ⚠️ 管线输出画布与用户朝向冲突: "
+                  f"{resolved_width}x{resolved_height} (用户 {_user_req_w}x{_user_req_h}) "
+                  f"-> 转置为 {resolved_height}x{resolved_width}", flush=True)
+            resolved_width, resolved_height = int(resolved_height), int(resolved_width)
+            resolution["width"] = resolved_width
+            resolution["height"] = resolved_height
 
         # v14.157: 声明的最终输出尺寸必须尽早落盘。
         # 逐段 MP4 解码靠 manifest 里的 output_width/height 才会把"二采被
@@ -19819,10 +20264,19 @@ class BSAIH3FilmFactory:
                 )
 
         # Build the accelerated sampling model once for the whole pass.
+        # v2.157: Tela 档下 model 是惰性端口，没被求值就是 None（UNETLoader 未执行）。
         sampling_model = model
+        if sampling_model is None and _rp_mode != "BSAI Tela三步双采":
+            raise RuntimeError(
+                "[BSAI H3] model 端口为空：当前档位需要 ComfyUI 侧采样，"
+                "请把 UNETLoader（H3 主模型）接到工厂节点的 model 输入。"
+            )
+        if sampling_model is None:
+            print("[H3 Extender] v2.157 Tela 档: model 端口惰性跳过（UNETLoader 未执行, "
+                  "不加载 int8 占位权重, 不注入低显存 patch/缓存）", flush=True)
         # v14.342 诊断: 采样前打印当前 ModelPatcher 上已挂载的 LoRA/补丁数量,
         # 用于核对角色替换 LoRA 是否真的到达采样模型。只统计、不改动模型。
-        if True:
+        if sampling_model is not None:
             try:
                 _pm = getattr(sampling_model, "patches", None)
                 if _pm is None:
@@ -19861,7 +20315,7 @@ class BSAIH3FilmFactory:
             ff_seq_threshold=4096,
             attn_head_chunks=4,
         )
-        if int(cache_dit):
+        if sampling_model is not None and int(cache_dit):
             sampling_model = _apply_cache_dit(
                 model,
                 model_type="Auto",
@@ -19869,7 +20323,7 @@ class BSAIH3FilmFactory:
                 skip_interval=0,
                 print_summary=True,
             )
-        elif int(block_cache):
+        elif sampling_model is not None and int(block_cache):
             sampling_model = _apply_h3_block_cache(
                 model,
                 residual_diff_threshold=float(block_cache_threshold),

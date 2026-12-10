@@ -47,15 +47,22 @@ def main():
     src = io.open(EXT, "r", encoding="utf-8").read()
 
     i_red = src.find("_redraw390 = _r_denoise > 1e-6")
-    i_auto = src.find("if ((_CHUNKED_DENOISE_ON or _redraw390)")
+    # v14.444 起自动分块条件前面多了 _tc_chunk_on(时间分块总开关)门控 ——
+    # 旧锚点 "if ((_CHUNKED_DENOISE_ON or _redraw390)" 早已匹配不到, 一直 FAIL。
+    i_auto = src.find("if (_tc_chunk_on and (_CHUNKED_DENOISE_ON or _redraw390)")
     check("真重绘判定 _redraw390 存在", i_red > 0, f"at {i_red}")
     check("_redraw390 在自动时间分块之前", 0 < i_red < i_auto, f"red={i_red} auto={i_auto}")
     check("自动分块条件接受 _redraw390(不再只看 _CHUNKED_DENOISE_ON)",
           "(_CHUNKED_DENOISE_ON or _redraw390)" in src)
     check("真重绘不再被 refine_no_temp_chunk 否决",
           "and (not refine_no_temp_chunk or _tc_override390)" in src)
-    check("_tc_override390 定义为「双采 + 真重绘」",
-          "_tc_override390 = bool(refine_no_temp_chunk) and not _use_temporal and _redraw390" in src)
+    # 2026-12-10 用户指令: 全管线时间分块硬屏蔽。_tc_override390 定义末尾必须
+    # 叠加 not _BSAI_TEMPORAL_CHUNK_HARD_OFF, 且 _tc_chunk_on 本身被硬屏蔽压死。
+    check("_tc_override390 定义为「双采 + 真重绘」(叠加全局时间分块屏蔽)",
+          "bool(refine_no_temp_chunk) and not _use_temporal" in src
+          and "_redraw390 and not _BSAI_TEMPORAL_CHUNK_HARD_OFF" in src)
+    check("时间分块总开关 _tc_chunk_on 被全局硬屏蔽压死",
+          "_tc_chunk_on = bool(temp_chunk_enable) and not _BSAI_TEMPORAL_CHUNK_HARD_OFF" in src)
 
     # 64k 分块目标
     check("真重绘分块目标常量存在(默认 65536)",
@@ -72,7 +79,9 @@ def main():
     # off 开关让位
     i_off = src.find('if _trig270 == "off":')
     check("BSAI_H3_TEMPORAL_TRIGGER=off 分支存在", i_off > 0, f"at {i_off}")
-    seg_off = src[i_off:i_off + 900] if i_off > 0 else ""
+    # 窗口从 900 放宽到 2400: v14.390 之后这段注释越写越长, 900 字早就截断到
+    # 日志行之前, 导致本条长期 FAIL(误报), 真回归反而被淹没。
+    seg_off = src[i_off:i_off + 2400] if i_off > 0 else ""
     check("off 在真重绘 + 超预算时被显式推翻",
           "_redraw390 and _per_tile226 > _tok_tgt270" in seg_off
           and "忽略 BSAI_H3_TEMPORAL_TRIGGER=off" in seg_off)

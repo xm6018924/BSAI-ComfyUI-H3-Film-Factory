@@ -1234,8 +1234,8 @@ const BSAI_BILINGUAL_LABELS = {
     "refine_steps": "Refine steps",
     "refine_upscale_factor": "Latent upscale factor (1.0 = no upscale)",
     "speed_preset": "Speed preset (custom / Fast 4+2 / Balanced 6+4 / Fine 8+6 / VDN x3; model recipes live in Render Pipeline)",
-    "temporal_chunk_tokens": "Temporal chunk size (split along T axis to prevent OOM; 0=off, T~107 recommends 40~60)",
-    "temporal_overlap_tokens": "Temporal chunk overlap (tokens shared by adjacent chunks; higher = steadier but slower; usually 8-12)",
+    "temporal_chunk_tokens": "[GLOBALLY DISABLED 2026-12-10] Temporal chunk size (ignored & forced to 0; every render pipeline runs the 2nd pass whole)",
+    "temporal_overlap_tokens": "Temporal chunk overlap (ignored while temporal chunking is globally disabled)",
     "refine_upscaler_model": "Refine upscale model (3D semantic upscale / default bilinear)",
     "refine_align_to": "Refine alignment stride (default 32; rounds the resolution to avoid edge color bands)",
     "refine_audio_denoise": "Refine audio denoise (0 = keep the audio unchanged, recommended; 0.5-1.0 alters the sound)",
@@ -1243,7 +1243,7 @@ const BSAI_BILINGUAL_LABELS = {
     "tile_count": "Spatial tile count (higher = less VRAM but slower; default 4)",
     "tile_overlap": "Tile overlap in pixels (adjacent tiles are blended; default 128)",
     "spatial_tile_enable": "Spatial tiling master switch (default OFF; turn ON manually). OFF = disable every spatial tile path; ON = restore original tiling logic",
-    "temp_chunk_enable": "Temporal chunking master switch (default OFF; turn ON manually). OFF = disable every temporal chunk path; ON = restore original chunking logic",
+    "temp_chunk_enable": "[GLOBALLY DISABLED 2026-12-10] Temporal chunking master switch (forced OFF by the backend in every render pipeline)",
     "semantic_bridge_enable": "Semantic Bridge toggle (default off)",
     "semantic_bridge_adapter": "Semantic Bridge weights (place in models/semantic_bridge, about 11MB)",
     "semantic_bridge_alpha": "Semantic Bridge strength (C = H + alpha*(S-H); default 0.15)",
@@ -1301,6 +1301,30 @@ function bsaiApplyBilingualLabels(node) {
         node.__bsaiBilingualDone = true;
         console.log("[BSAI] node", node.id, "applied", applied, "bilingual labels");
     }
+}
+
+// 2026-12-10 用户指令: 时间分块全局屏蔽(唯一开关在后端
+// bsai_feature_guard.TEMPORAL_CHUNK_DISABLED)。前端只把这两个 widget 归零并
+// 标成「已屏蔽」, 让新存档也保持关闭; 真正的门控在后端 —— 工作流 JSON 里残留
+// 的 temp_chunk_enable=true / temporal_chunk_tokens=40 一样会被忽略。
+const BSAI_TEMPORAL_CHUNK_OFF = true;
+
+function bsaiEnforceTemporalChunkOff(node) {
+    if (!BSAI_TEMPORAL_CHUNK_OFF || !node || !node.widgets) return;
+    let touched = false;
+    for (const w of node.widgets) {
+        if (!w) continue;
+        if (w.name === "temp_chunk_enable") {
+            if (w.value !== false) { w.value = false; touched = true; }
+            w.label = "⛔ temp_chunk_enable  [GLOBALLY DISABLED 2026-12-10]";
+        } else if (w.name === "temporal_chunk_tokens") {
+            if (Number(w.value) !== 0) { w.value = 0; touched = true; }
+            w.label = "⛔ temporal_chunk_tokens  [GLOBALLY DISABLED 2026-12-10]";
+        } else if (w.name === "temporal_overlap_tokens") {
+            w.label = "⛔ temporal_overlap_tokens  [ignored while temporal chunking is disabled]";
+        }
+    }
+    if (touched) { try { node.setDirtyCanvas?.(true, false); } catch (e) {} }
 }
 
 function effectiveManualResolution(width, height) {
@@ -6955,7 +6979,10 @@ abortBtn.addEventListener("click", (e) => { e.preventDefault(); sendRenderContro
         // 默认 OFF（须手动开）：OFF 时后端入口归一化压过配方档，全管线该类分块
         // 一律不发生（门控点见 extender.py _sample_h3）；手动 ON 才恢复原逻辑。
         { key: "spatial_tile_enable", en: "SpTile", desc_en: "Spatial tiling master switch (default OFF; turn ON manually). OFF = every spatial tile path is disabled: tiled_refine/tile_count ignored, and v14.157 VRAM-budget auto-enable, v14.181 token-gate auto-tiling, v14.180 fallback n_tiles=8, and v1.92 OOM-fallback tiled rerun are suppressed; the 2nd pass runs whole-frame. ON = restore all original spatial tiling logic." },
-        { key: "temp_chunk_enable", en: "TmChunk", desc_en: "Temporal chunking master switch (default OFF; turn ON manually). OFF = every temporal chunk path is disabled: temporal_chunk_tokens ignored, and v14.228/v14.270 token-budget auto-chunking and v14.390 redraw override are suppressed; the 2nd pass runs the whole segment at once. ON = restore all original temporal chunking logic." },
+        // 2026-12-10 用户指令: 「时间分块」快捷按钮已下架 —— 全管线时间分块
+        // 被 bsai_feature_guard.TEMPORAL_CHUNK_DISABLED 硬屏蔽, 留按钮只会误导。
+        // 恢复时把下面这行注释还原即可(与 bsai_feature_guard.py 同步)。
+        // { key: "temp_chunk_enable", en: "TmChunk", desc_en: "Temporal chunking master switch (default OFF; turn ON manually). OFF = every temporal chunk path is disabled: temporal_chunk_tokens ignored, and v14.228/v14.270 token-budget auto-chunking and v14.390 redraw override are suppressed; the 2nd pass runs the whole segment at once. ON = restore all original temporal chunking logic." },
         { key: "semantic_bridge_enable", en: "SemBrg", desc_en: "Semantic Bridge (about 11MB small MLP residual mix; makes H3 follow composition/spatial/count cues better)." },
         { key: "semantic_bridge_magnitude_match", en: "MagMatch", desc_en: "Match the Semantic Bridge vector magnitude to the original hidden state (on by default upstream)." },
         // v14.221 (2026-10-26): 保脸由布尔升级为三态枚举。cycle 必须与后端 INPUT_TYPES
@@ -8863,6 +8890,8 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
 
         // Apply bilingual (EN/中文) labels to all widgets
         bsaiApplyBilingualLabels(this);
+        // 2026-12-10: 工作流存档里若把时间分块存成开/非 0, 这里立刻归零。
+        bsaiEnforceTemporalChunkOff(this);
 
         // Workflow widget arrays are positional. The two v14.25 resolution
         // widgets were intentionally appended after clips_json so old values do
@@ -9565,6 +9594,8 @@ app.registerExtension({
             removeLegacyImageRefInputs(this);
             // Apply bilingual (EN/中文) labels to all widgets
             bsaiApplyBilingualLabels(this);
+            // 2026-12-10: 新建节点默认关闭时间分块(与后端硬屏蔽同步)。
+            bsaiEnforceTemporalChunkOff(this);
             if (runtime) {
                 // v2.114 (fix): 从搜索框拖到画布的新建节点只走 onNodeCreated,
                 // onConfigure 只在"从工作流 JSON 恢复"时才触发 —— 之前宽度修正只

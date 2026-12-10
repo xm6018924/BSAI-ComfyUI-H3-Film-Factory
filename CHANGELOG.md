@@ -4,6 +4,69 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.160 (2026-12-10) 段首劣化根治：二采段头锁行改用上一段 2x 尾 latent 内容 / clip-head lock now carries true 2x content
+
+- 现象（用户）：预设 1（`BSAI 6+2 High/Low-Noise Split`）从 clip2 起，**每段段首都明显掉画质**；clip1 干净。
+- 根因（几何错配，与 clip1/clip2 差异完全对应）：一采段头锁行是 **1x 内容**（34×60），并带 `_n_head = max(1, …)` 的 **1 行硬下限**；二采 latent 已是 **2x**（68×120），`samples` 里这几行只是 2x 放大块。二采又把同样行数 `noise_mask=0` 锁住不重绘 → 成片段首就是「1x 放大块 / 上下双层叠影」，实测 1 行仍漏约 9 帧、第 10 帧突然变清晰。clip1 的 `trim_frames=0`，压根没有段头锁 → 天然干净，所以问题只在 clip2+ 出现。
+- 与既有开关的关系：v14.583/v14.584/v14.588 只做了「砍行数」（`BSAI_H3_REFINE_HEAD_LOCK_EXTRA`、`BSAI_H3_HEAD_LOCK_EXTRA`）和「丢 keyframe」（`BSAI_H3_REFINE_KF_DROP`），**始终没换锁行内容**，所以只能把 9 帧压到几帧，换任何启动脚本/档位都会复发；且砍行是由 `.bat` 环境变量驱动的，8182 的启动脚本没带这几个 env → 等于没修。
+- 改法：新增 `_ff_head_lock_rows_2x(dst, hrows, clip_index)`（extender.py，紧邻 `_FF_SEAM_CACHE`）。二采段头锁**行数与位置完全不变**（连续性不掉），内容换成 v14.588 一采阶段缓存的「上一段二采 2x 尾 latent」末尾 `hrows` 行；空间/维数/形状不匹配时先 trilinear 对齐，缓存不可用、clip 不对齐、行数不够则**自动回退旧行为**（绝不因此打崩渲染）。非分块二采（`9335` 区）与分块二采首块（`10841` 区）两条路径同时接上。
+- 开关：`BSAI_H3_HEAD_LOCK_SRC=off` 回到旧口径（默认 `2x` = 修复口径）。
+- 验证：`py_compile` 通过；AST 抽出真实函数做 6 条单测全 PASS（正常取末行/值与缓存逐位相等、clip 不对齐→None、1x 尾 latent→trilinear 到 2x、行数不足→None、`off`→None、4D latent 也正确）；分块与非分块两处调用形状口径一致（`(1,24,T,H,W)`，时间轴=倒数第 3 维）。
+- 注意：需重启 ComfyUI 生效；当前运行实例不受影响（不中断渲染）。验收口径：下一轮 clip2+ 段首应无 1x 放大块，日志出现 `v14.240 非分块二采段头锁 keep: 段头 N 行锁定为上一段 2x 尾 latent(v2.160 高清源)`。
+
+### v2.159 (2026-12-10) 竖版请求被扳成横版根治：显式目标尺寸按画布朝向转置 / portrait request no longer forced to landscape
+
+- 现象：ResolutionSelector 设 9:16 / 0.5MP / multiple 32（应 544x960），参考图 1088x1920，出片却是 1920x1088；实测 mp4 `1920x1088 / 243 帧`，chain manifest `first_pass 960x544 -> output 1920x1088`。
+- 根因：`BSAI_H3_REFINE_TARGET=1920x1088` 是常驻的用户级环境变量，二采档（Preset 2「BSAI Standard 2nd Pass」、极速二采、SelfLift、高清二采等所有 `_director_fast_active` 档）在 extender.py 18993 起的「显式目标尺寸直通」分支里无条件吃它：一采强制 960x544、二采 x2.000 -> 1920x1088，用户选择的宽高比/朝向被完全绕过（该 env 本来是给 #606 参考工作流写死 1920x1088 用的）。
+- 改法：显式目标尺寸仅在「与用户目标画布朝向冲突」时转置（面积与像素预算不变，二采因子仍精确 2.000），并打日志说明；同为横版的既有工作流行为完全不变。
+- 验证：`py_compile` 通过；用真实函数实测 544x960 + env 1920x1088 -> 目标 1088x1920、一采 544x960、factor 2.0、面积误差 0.0；无 env 时 2MP 画布 1056x1888（同朝向，未受影响）。
+- 全管线复查（同批）：逐个核对 57 个渲染档的尺寸来源，只有「显式目标尺寸直通」会注入绝对分辨率；其余档一律是标量倍率（一采→二采 factor）、面积等比钳制（Omni 960×544 健康区）、空间分块选轴（`axis = "H" if h >= w else "W"`）、latent 3D 放大（`shape[-2]/[-1]` 独立、与 `v.shape` 校验）、链快照几何（`video_h = shape[3]`、`video_w = shape[4]`）、声明输出像素（H/W 各自推导），全部保比例、无宽高交换。
+- 另加「朝向一致性总兜底」：解析出用户画布后记下其朝向，渲染开始前若被任何接管翻面则转置回用户朝向并打日志（面积不变，二采倍率只与面积相关）。以后新增档位/新接管路径越权翻面也会被拦下。
+- 遗留语义（非比例 bug）：4K重生成 OpenH3Regenerate2K 的 x1.9、TaoMate 建议的半尺寸 960x544、4K直出以 2560 宽为标定，都是按 16:9 写的**标量/建议值**，竖版下只是绝对值不同，不会翻转构图。
+- 注意：需重启 ComfyUI 生效；运行中的旧实例仍按旧逻辑出片。
+
+### v2.158 (2026-12-10) 时间分块全插件硬屏蔽 / Temporal chunking hard-off everywhere
+
+- 背景（用户指令）：屏蔽电影工厂插件内所有「时间分块」功能，直到明确下达打开指令；不论选择哪种渲染管线，一律默认禁用时间分块。
+- 新增 `bsai_feature_guard.py`（唯一开关）：`TEMPORAL_CHUNK_DISABLED = True`，四个消费方共用，改一处即可整体恢复。
+- `extender.py`：模块级 `_BSAI_TEMPORAL_CHUNK_HARD_OFF`；节点入口归一化把 `temp_chunk_enable` 强制 False、`temporal_chunk_tokens` 强制 0（工作流存档里存 `True` / `48` 也照样忽略并打日志）；`_sample_h3` 的 `_tc_chunk_on` 加硬屏蔽 —— v14.228/v14.270 token 预算自动切块、v14.390 真重绘撤销、6+2 / 一镜到底 / MV 双采等配方档的强制分块全部失效，二采整段一次；空间分块（SpTile / tile_count）不受影响。
+- `bsai_h3_temporal_chunks.py`：`plan_temporal_segments()` 在屏蔽期间恒返回单段 `[(0, total)]`（最后一道兜底，任何调用方都切不开）。
+- `bsai_h3_3dlatent_upscale.py`：「3D Latent 分块超清」的 `chunk_length` / `temporal_overlap` 失效，单个 clip 整段一次二采（空间 tile 保留），status 里输出 `temporal chunking globally disabled`。
+- `web/extender.js`：新增 `BSAI_TEMPORAL_CHUNK_OFF` + `bsaiEnforceTemporalChunkOff()`，新建/载入节点时把两个 widget 归零并标注 `GLOBALLY DISABLED 2026-12-10`；「TmChunk」快捷按钮下架（保留注释，恢复时取消注释即可）。
+- 验证：四个 py 文件 `py_compile` 通过；`node --check` 通过 `extender.js`；插件自带 `tools/check_quickbar_enum_sync.py` 全量通过；运行时门控探针 `_sample_h3(..., temp_chunk_enable=True, temporal_chunk_tokens=48)` → `_tc_chunk_on=False`、`temporal_chunk_tokens=0`；`plan_temporal_segments(107, 40, 8) == [(0, 107)]`。
+- 注意：Python/JS 均需重启 ComfyUI 生效。恢复时间分块时把 `bsai_feature_guard.TEMPORAL_CHUNK_DISABLED` 改为 False、前端 `BSAI_TEMPORAL_CHUNK_OFF` 改为 false，再重启。
+
+### v2.157 (2026-12-10) model 端口改惰性输入：Tela 档不再加载 int8 占位权重 / lazy MODEL input, Tela tier skips UNETLoader
+
+- 背景（实测）：8182 启动带 `--disable-mmap`，`comfy/utils.py` 会 `tensor.to(copy=True)`，19.5GB 的 `minimax_h3_ref2va_pruned_int8_convrot` 在 Tela 档虽不参与采样，仍实打实吃下 **约 24GB 私有提交**（`unload_all_models` / 参数置空 / 丢引用只能回收 0.07~2.9GB，因为 torch CPU 堆不还页）；mmap 开启时才只占 0.2GB。
+- 改法：`INPUT_TYPES` 里 `"model": ("MODEL", {"lazy": True})`，新增 `check_lazy_status()`——只有「BSAI Tela 三步双采」档（且 PIPE 总开关 ON、未开手动展开旁路）返回 `[]`，上游 UNETLoader 整条链不被调度；其余所有档位 / PIPE OFF / 展开 ON 均返回 `["model"]`，行为与改动前一致。
+- `extend()` 签名改为 `(self, model=None, clip=None, vae=None, **kwargs)`；model 为 None 时跳过 DEBUG-PATCHES 统计、低显存 patch 注入、cache-dit / block-cache 挂载，并打印 `v2.157 Tela 档: model 端口惰性跳过`；非 Tela 档 model 缺失则抛明确错误（提示接 UNETLoader）。
+- 验证：`py_compile` 通过；包上下文导入 `BSAIH3FilmFactory`，`INPUT_TYPES()["required"]["model"] == ("MODEL", {"lazy": True})`，`check_lazy_status` 五个分支实测 —— Tela 中/英文档 → `[]`，Sol-H3 双采 / PIPE OFF / 展开 ON → `["model"]`。
+- 注意：需重启 ComfyUI 生效；重启后首次 Tela 渲染要确认日志出现上述 v2.157 行且未出现 UNETLoader 加载记录。非 Tela 档多一次惰性求值调度（PENDING→重入），耗时无实质变化。
+
+### v2.156 (2026-12-10) Tela 运行时/权重路径全部相对化，升级版本或换盘符不再失效 / Tela paths fully relative
+
+- 目标：`tela_runtime` 与 int4 权重的定位不再写死任何盘符或 `pro_v43`/`pro_v44` 目录名，整包搬到 `pro_v45`、换盘符、改安装路径都能正常加载。
+- `tela_engine.py::_pick_checkpoint()`：删掉 `C:\BSAI\ComfyUI-BSAI_pro_v43\ComfyUI\models\diffusion_models` 这个硬编码判存路径，改为只返回相对 `folder_paths` 注册根的 `H3/Tela/tela-minimax-h3-ref2va-int4.safetensors`，存在性交给 `folder_paths.get_full_path()`；找不到再回退关键词 `tela + ref2va + int4` 自动选。强制指定副本仍可用 `BSAI_TELA_CHECKPOINT`。
+- `tela_native/runtime.py`：新增 `runtime_homes()`，候选根目录全部由 `Path(__file__)` 推导——`<安装根>\tela_runtime`（主）、`<ComfyUI>\tela_runtime`、`<custom_nodes>\tela_runtime`、旧插件 `.runtime` 兜底；`candidate_executables()` 改为遍历这份列表。`runtime_home()` 签名与日志文案不变。
+- `extender.py`（二采 profiler 导出）：`_prof_dir` 不再写死 `v43` 安装路径，改用 `BSAI_H3_PROF_DIR` 或 `%TEMP%\bsai_h3_prof`（仅 `BSAI_H3_PROFILE_REFINE=1` 时才走）。
+- 验证：把 `runtime.py` 复制到假的 `<临时根>\ComfyUI\custom_nodes\...\tela_native\` 后 `runtime_home()` 正确推导为该临时根的 `tela_runtime`；在 `%TEMP%` 作 cwd 下真实解析得到 `...pro_v44\tela_runtime\tela-v0.5.18-cu134\bin\tela.exe`（0.5.18 / ABI 5），`_pick_checkpoint()` 返回相对名并解析到 `...pro_v44\ComfyUI\models\diffusion_models\H3\Tela\tela-minimax-h3-ref2va-int4.safetensors`（存在）。三个文件 `py_compile` 通过。
+- 注意：改的是 Python，需重启 ComfyUI 才生效；本次改动不影响非 Tela 档。
+
+### v2.155 (2026-12-10) Tela 引擎内嵌进工厂，脱离 ComfyUI-Mie-Tela 依赖 / vendored Tela engine, plugin no longer required
+
+- 目标：Tela 档不再依赖 `custom_nodes\ComfyUI-Mie-Tela`，插件可删；删掉后工厂 Tela 档仍能 1 采 + latent 放大 + 2 采出片。
+- 新增 `tela_native/`（自包含包）：
+  - `latent_worker.py`、`refine_request.py`：原样拷贝（H3 ABI ctypes worker 与 refine 请求打包）。
+  - `runtime.py`：运行时定位与校验（`TELA_EXECUTABLE` → `BSAI_TELA_RUNTIME` / `TELA_RUNTIME_DIR` → `<安装根>\tela_runtime` → 旧插件 `.runtime` 兜底），按 `tela.exe --version` 核对版本与 H3 ABI。
+  - `process.py`：任务目录、显存释放、日志/进度流、失败尾日志（源自 `backend.py` 进程侧）。
+  - `media.py`：权重查找、参考图/音频落盘、Ref2VA 输入校验。
+  - `engine.py`：`generate_latent`（1 采 Pika 6 步 LCM）与 `refine_latent`（2 采 Euler + TaoMate）。
+- `tela_engine.py`：`_load_mie_tela()` → `_load_native()`，只从本包加载；`tela_runtime_ready()` 改用运行时探测，新增 `tela_runtime_info()`；`render_clip()` 参数与返回结构不变。
+- 运行时迁移：`tela-v0.5.18-cu134`（0.8GB, v0.5.18 / ABI 5）复制到 `C:\BSAI\ComfyUI-BSAI_pro_v44\tela_runtime\`，与 custom_nodes 解耦。
+- 验证：`tela_runtime_info()` 解析到新路径；`render_clip()` 实跑 448×256 × 5 帧、1 采 224×128 → 2 采，119.2s 出 `(1,24,2,8,14)` video latent + `(1,32,2,8)` audio latent，全 finite；引擎日志显示 `v0.5.18 / int4.w4a8 / 11.9GB resident / peak 14730MiB`。
+- 注意：改 Python 后需重启 ComfyUI；`BSAI-Tela-H3-参考生视频--二采放大*.json` 等直接使用 `MieTela*` 节点的工作流在删插件后会缺节点，工厂链路不受影响。
+
 ### v2.154 (2026-12-09) 看护状态牌不再开机/空闲自动弹出；移除开机脚本的 MSXML 网络探测 / watchdog HUD no longer auto-pops at boot or idle; remove MSXML probe from launcher VBS
 
 - 现象：开机启动 `start-watch.vbs` 无条件拉起状态牌 HUD，无工作流时弹出“看护器未运行 / 没有读到 state.json”空窗；上一版在 VBS 内用 `MSXML2.XMLHTTP` 探测队列，在本机抛 `800C0005（系统无法找到指定的资源）`，又弹出 Windows Script Host 报错窗。

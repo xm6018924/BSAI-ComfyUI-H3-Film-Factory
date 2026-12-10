@@ -17,6 +17,10 @@ bsai_h3_temporal_chunks.py  (v1.00, 2026-09-19)
 
 本文件只提供纯张量几何/mask/合并工具; 真正的 guider.sample 仍在 extender.py 主流程里
 按段调用, 不重复实现采样调度。默认关闭, 由 extender 传 chunk_tokens>0 才启用。
+
+2026-12-10 用户指令: 时间分块全插件硬屏蔽。本模块的 plan_temporal_segments()
+在屏蔽期间恒返回单段(整段一次), 作为最后一道兜底 —— 任何调用方即便传了
+chunk_tokens>0 也切不开。开关见 bsai_feature_guard.TEMPORAL_CHUNK_DISABLED。
 """
 
 import torch
@@ -24,6 +28,29 @@ import torch
 # H3 非均匀帧/token 映射 (与 comfy.ldm.minimax.model 一致)
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 FRAME_RESCALE = 5.0 / 3.0
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-10 用户指令: 时间分块全局屏蔽。
+# 本模块是纯几何工具(会被 extender 以 importlib standalone 方式加载, 拿不到
+# 包内相对导入), 所以直接按文件路径读取唯 一开关 bsai_feature_guard.py。
+# 屏蔽期间 plan_temporal_segments 一律只返回单段 = 整段一次, 任何调用方
+# 都无法把二采重新切成时间块。读取失败时保守按"屏蔽"处理。
+def _read_global_disabled() -> bool:
+    try:
+        import importlib.util as _ilu
+        import os as _os
+        _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                           "bsai_feature_guard.py")
+        _spec = _ilu.spec_from_file_location("bsai_feature_guard", _p)
+        _m = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_m)
+        return bool(getattr(_m, "TEMPORAL_CHUNK_DISABLED", True))
+    except Exception:
+        return True
+
+
+GLOBAL_DISABLED = _read_global_disabled()
 
 
 def frames_for_tokens(count: int) -> int:
@@ -42,6 +69,9 @@ def plan_temporal_segments(total_tokens: int, chunk_tokens: int, overlap_tokens:
     total_tokens = int(total_tokens)
     chunk_tokens = int(chunk_tokens)
     overlap_tokens = int(overlap_tokens)
+    # 2026-12-10 用户指令: 全局屏蔽 -> 永远单段(整段一次)。
+    if GLOBAL_DISABLED:
+        return [(0, total_tokens)]
     if chunk_tokens <= 0 or total_tokens <= 0:
         return [(0, total_tokens)]
     if total_tokens <= chunk_tokens:

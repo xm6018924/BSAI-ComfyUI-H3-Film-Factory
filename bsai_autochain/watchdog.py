@@ -149,6 +149,14 @@ RETRY_DELAY = [45, 150]
 CHAIN_GRACE = 30.0      # 段完成后等续排节点自己排队的宽限
 VANISH_GRACE = 25.0     # 队列空了但历史里查不到这条 prompt 的宽限
 
+# 按需退出：看护是懒拉起的子进程，只在续排工作流期间常驻。
+# - 一直没等到续排任务（刚被别的工作流误触发 / 启动时队列已是别的任务）→ 静默退出；
+# - 跑的是别的工作流(foreign) → 不介入，短暂观察后退出；
+# - 全部段跑完(done) → 收工退出，不占后台；
+# - 空闲断点(waiting/retrying/paused) 属正常续排待命，保留等用户继续。
+IDLE_EXIT_DELAY = float(os.environ.get("BSAI_AUTOCHAIN_IDLE_EXIT", "120"))
+FOREIGN_EXIT_DELAY = float(os.environ.get("BSAI_AUTOCHAIN_FOREIGN_EXIT", "12"))
+
 # 开机后 ComfyUI 没启动 → 自己找到整合包的 8181 启动脚本拉起来再续排
 # 不写死盘符：优先环境变量 → 上次记录 → 反查正在跑的 8181 进程 → 扫盘找整合包
 AUTO_LAUNCH = os.environ.get("BSAI_AUTO_LAUNCH_COMFY", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -821,11 +829,14 @@ def tick(st):
             st["status"] = "foreign"
             st["msg"] = "当前任务是别的工作流，看护器不介入"
             st["pid"] = None
+            if not st.get("foreign_since"):
+                st["foreign_since"] = time.time()
             return
         if st.get("pid") != pid:
             prev_seed = st.get("seed")
             st["pid"] = pid
             st["queued_pid"] = None
+            st["foreign_since"] = 0
             st["seed"] = ctx["seed"]
             st["done"] = max(int(st.get("done") or 0), ctx["seed"] - 1)
             st["next"] = ctx["seed"] + 1
@@ -1029,6 +1040,7 @@ def main():
     st["status"] = "init"
     save(st)
     threading.Thread(target=_prime_launcher, daemon=True).start()
+    start_ts = time.time()
     while True:
         try:
             tick(st)
@@ -1038,10 +1050,47 @@ def main():
             if st["status"] == "running" and st.get("seg_start"):
                 st["elapsed"] = int(time.time() - st["seg_start"])
             st["last_log"] = tail_line() or st.get("last_log", "")
+
+            # ---- 按需退出判定 ----
+            now = time.time()
+            if _should_exit(st, now, start_ts):
+                log("无续排任务，看护进程自动退出（释放后台资源；下次提交续排工作流会再拉起）")
+                st["status"] = "exited"
+                st["msg"] = "空闲退出"
+                save(st)
+                return
             save(st)
+        except SystemExit:
+            raise
         except Exception:
             log("tick 异常: %s" % traceback.format_exc(limit=3))
         time.sleep(POLL)
+
+
+def _should_exit(st, now, start_ts):
+    """按需模式：没有续排任务时看护子进程自行退出，不常驻后台。
+
+    退出条件（任一命中即退）：
+    - done：全部段跑完收工；
+    - foreign：跑的是别的工作流，观察 FOREIGN_EXIT_DELAY 后退出；
+    - 启动后一直 idle / waiting 断点但从没捕获到续排任务，超过 IDLE_EXIT_DELAY 退出。
+    保留：running / queued / waiting / retrying / paused / offline / 续排断点待命。
+    """
+    status = str(st.get("status") or "")
+    if status == "done":
+        return True
+    if status == "foreign":
+        since = st.get("foreign_since") or now
+        if now - float(since) >= FOREIGN_EXIT_DELAY:
+            return True
+        return False
+    # 尚未捕获过任何续排段（pid/seed 都空）且处于空闲态 → 启动超时退出，
+    # 避免被普通工作流误触发后一直空转。
+    never_chain = not st.get("pid") and not st.get("queued_pid") and not st.get("seed")
+    if never_chain and status in ("idle", "init", "waiting"):
+        if now - start_ts >= IDLE_EXIT_DELAY:
+            return True
+    return False
 
 
 if __name__ == "__main__":
