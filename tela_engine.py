@@ -293,14 +293,67 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
     pika_lora = LoRA(resolve_path("loras", conf["pika_lora"]), 1.0)
     taomate_lora = LoRA(resolve_path("loras", conf["taomate_lora"]), 0.75)
 
+    # ---- v2.161 (2026-12-11): 一采必须拿 lip_voice 当「强制音频」 ----
+    # 旧实现一采 reference_audio=None 且 audio_mode 缺省 "generate": 引擎按
+    # --audio generate 自造一条对白音轨, 视频口型跟着那条自造音轨动; 工厂随后
+    # 只把音频行换成 lip_voice(tela_engine 里的 audio_latent), 于是成片"声音对、
+    # 口型全错"。H3 的口型由 AV latent 的音频行驱动, 一采不喂 lip_voice 就没有
+    # 任何环节能把它锁回来 —— 二采 denoise 0.2 只能在既成口型上微调。
+    # 修法: 把本段 lip_segment(已含段头 context 重叠、与 frames 严格同长)作为
+    # reference_audio 传进去 + audio_mode="forced", 引擎按 --audio forced 在
+    # 该音轨条件下生成, 口型与 lip_voice 同源; 二采再用同一段音频 refine。
+    # 回滚开关: BSAI_TELA_FORCE_LIP_AUDIO=0 → 恢复旧 generate 行为。
+    _force_lip = str(os.environ.get("BSAI_TELA_FORCE_LIP_AUDIO", "1")).strip().lower() \
+        not in ("0", "false", "off", "no", "")
+    lip_audio = None
+    if _force_lip and lip_segment is not None:
+        _lip_wave = lip_segment.get("waveform")
+        if torch.is_tensor(_lip_wave) and _lip_wave.numel() > 0 and int(_lip_wave.shape[-1]) > 0:
+            _sr = int(lip_segment.get("sample_rate") or 32000)
+            # 强制音频必须与本段帧数严格同长(引擎按 frames/24s 取音轨):
+            # 段长差几个样本时宁可补静音/截尾, 也不让引擎自己判长度。
+            _need = max(1, int(round(float(frames) / 24.0 * float(_sr))))
+            _have = int(_lip_wave.shape[-1])
+            if _have != _need:
+                if _have > _need:
+                    _lip_wave = _lip_wave[..., :_need]
+                else:
+                    _pad = torch.zeros(*_lip_wave.shape[:-1], _need - _have,
+                                       dtype=_lip_wave.dtype, device=_lip_wave.device)
+                    _lip_wave = torch.cat([_lip_wave, _pad], dim=-1)
+                log(f"[H3 Tela] 强制音频长度对齐帧数: {_have} -> {_need} samples "
+                    f"({frames} 帧 @ {_sr}Hz)")
+            lip_audio = {"waveform": _lip_wave, "sample_rate": _sr}
+    audio_mode = "forced" if lip_audio is not None else "generate"
+    if lip_audio is not None:
+        _lip_dur = int(lip_audio["waveform"].shape[-1]) / float(lip_audio["sample_rate"])
+        log(f"[H3 Tela] 1采强制音频 = lip_voice ({_lip_dur:.2f}s @ {audio_mode}, "
+            f"覆盖 {frames} 帧 ≈ {frames / 24.0:.2f}s)")
+    elif lip_segment is not None:
+        log("[H3 Tela] 一采未拿到可用的 lip_voice 波形 → 退回 audio_mode=generate, "
+            "本段口型不会与输入音频同步")
+
     # ---- 1st pass: Pika 6-step lcm schedule, empty latent ----
-    latent1, audio1, _preview = native["generate_latent"](
-        conf["checkpoint"], prompt, (w1, h1, frames), int(seed), conf["vram_budget"],
-        "lcm", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0",
-        (pika_lora,), images, None, None,
-        preview=False, video_shift=float(conf["video_shift"]),
-        text_encoder=conf["text_encoder"], video_vae=conf["video_vae"], audio_vae=conf["audio_vae"],
-    )
+    def _first_pass(_audio, _mode):
+        return native["generate_latent"](
+            conf["checkpoint"], prompt, (w1, h1, frames), int(seed), conf["vram_budget"],
+            "lcm", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0",
+            (pika_lora,), images, None, _audio,
+            preview=False, video_shift=float(conf["video_shift"]), audio_mode=_mode,
+            text_encoder=conf["text_encoder"], video_vae=conf["video_vae"], audio_vae=conf["audio_vae"],
+        )
+
+    try:
+        latent1, audio1, _preview = _first_pass(lip_audio, audio_mode)
+    except Exception as _forced_err:
+        if lip_audio is None:
+            raise
+        # 引擎不接受这条强制音轨时不要在成片里留哑巴口型: 大声记日志, 退回旧行为
+        # (generate)让本次渲染继续, 但明确标注本段口型未与 lip_voice 同步。
+        log(f"[H3 Tela] ⚠️ 强制音频一采失败({type(_forced_err).__name__}: {_forced_err}) "
+            f"→ 退回 audio_mode=generate, 本段口型不与输入音频同步 "
+            f"(如反复出现请设 BSAI_TELA_FORCE_LIP_AUDIO=0 并反馈日志)")
+        latent1, audio1, _preview = _first_pass(None, "generate")
     video1 = latent1["samples"]
     log(f"[H3 Tela] 1采完成: video latent {tuple(video1.shape)} "
         f"({video1.shape[-1] * 16}x{video1.shape[-2] * 16})")

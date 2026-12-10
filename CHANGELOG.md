@@ -4,6 +4,15 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.161 (2026-12-11) Tela 口型根治：一采改用 `--audio forced` 强制喂 lip_voice / Tela 1st pass now forces the lip track
+
+- 现象（用户）：Tela 三步双采档三段出片（`h3_clip_2242_1/2/3`）**声音是对的（就是 lip_voice），但人物口型全部对不上**。量化取证：按口部带（y 0.36–0.64 / x 0.28–0.72）逐帧运动能量 vs 音频 RMS 包络做互相关，clip1/2/3 的 `ncc@0` 仅 +0.144 / +0.048 / +0.038，最佳滞后也只是 ±0.13~0.27 的噪声级 —— 不是「整体偏移」而是「压根没被音频驱动」。
+- 根因：`tela_engine.render_clip()` 的一采调用把 `reference_audio` 传成 `None`、`audio_mode` 走缺省 `generate` → 引擎按 `--audio generate` **自造一条对白音轨**，视频口型跟着那条自造音轨动；工厂随后只把音频行换成 `lip_segment`（`audio_latent` → 二采 refine 的音频行 / 成片音轨），于是「声音对、口型错」。而 H3 的口型是由 AV latent 的音频行/强制音轨驱动的（运行时 `h3_inputs.audio` = “the clip's sound (forced audio)”，`--audio forced|generate|none|<path>`，`encode_sound` 与 `encode_prompt` 同阶段），一采不喂就再没有环节能把它锁回来 —— 二采 euler 3 步 denoise 0.20 只能在既成口型上微调，改不了台词。
+- 改法：一采把本段 `lip_segment["waveform"]` 作为 `reference_audio` 传入并置 `audio_mode="forced"`；同时把波形按 `frames/24fps` **严格对齐样本数**（多则截尾、少则补零静音），避免引擎因音轨长度与帧数不匹配报错。段内 `lip_segment` 本身已按 v14.252 口径含段头 motion-context 重叠，与 `frames` 等长，头对齐即与 lip_voice 同源；二采继续用同一段音频 refine。
+- 安全阀：一采 `forced` 若被引擎拒绝，**大声记日志后自动重跑一次 `generate`**，不让整段渲染中断（日志标「本段口型不与输入音频同步」）；`BSAI_TELA_FORCE_LIP_AUDIO=0` 可整体回滚到旧行为。
+- 影响面：只改 Tela 档的一采；非 Tela 档本来就按 v2.119 把 lip_voice 编码后注入 AV latent 音频区并用 `noise_mask=0` 锁定（模型必须配已锁音频），不受影响。
+- 验证：`py_compile` 通过；桩测 4 条全 PASS（有 lip_segment → `reference_audio`=lip 波形/`audio_mode=forced`/长度=`round(frames/24*sr)`/声道=2；无 lip_segment → `generate`；`BSAI_TELA_FORCE_LIP_AUDIO=0` → `generate`；引擎抛错 → 调用序列 `['forced','generate']` 且渲染继续）。真机口型需重启后一次实拍验收。
+
 ### v2.160 (2026-12-10) 段首劣化根治：二采段头锁行改用上一段 2x 尾 latent 内容 / clip-head lock now carries true 2x content
 
 - 现象（用户）：预设 1（`BSAI 6+2 High/Low-Noise Split`）从 clip2 起，**每段段首都明显掉画质**；clip1 干净。
