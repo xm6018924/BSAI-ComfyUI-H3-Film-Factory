@@ -122,8 +122,12 @@ from . import bsai_h3_subtitle_burn as subtitle_burn
 # v2.163: 口播字幕轴同步（用 lip_voice 的真实发声时间轴排字幕）
 try:
     from . import bsai_h3_subtitle_sync as subtitle_sync
-except Exception:  # 缺 numpy 等极端情况不影响出片
+except Exception as _subsync_imp_e:  # 缺 numpy 等极端情况不影响出片
     subtitle_sync = None
+    # v2.168: 以前这里静默吞异常，结果"字幕整段不生效、日志里一条 [H3 Subtitle] 都没有"，
+    # 排查时看不出是开关关了还是模块压根没加载。现在把原因打出来。
+    print(f"[H3 Subtitle] ⚠️ 字幕轴模块加载失败（本次出片不会叠加任何字幕）: "
+          f"{type(_subsync_imp_e).__name__}: {_subsync_imp_e}")
 
 # ===== 2026-12-10 用户指令: 全管线时间分块硬屏蔽 =========================
 # 指令: “屏蔽所有的时间分块功能, 直到明确下达打开指令; 不管用户选择哪种
@@ -19872,6 +19876,10 @@ class BSAIH3FilmFactory:
                         )
                         print(f"[H3 Subtitle] v2.163 cue 已登记: {_n_cue} 条 "
                               f"({_sub_plan.get('mode')} / {_sub_plan.get('source')})")
+                else:
+                    # v2.168: 模块没加载时以前是彻底静默，跑完发现没字幕也查不出原因
+                    print("[H3 Subtitle] ⚠️ 字幕轴模块未加载（subtitle_sync=None），"
+                          "本次不生成逐句字幕；看启动日志里那条加载失败原因")
             except Exception as _subsync_e:
                 print(f"[H3 Subtitle] v2.163 口播字幕轴同步跳过(不影响出片): "
                       f"{type(_subsync_e).__name__}: {_subsync_e}")
