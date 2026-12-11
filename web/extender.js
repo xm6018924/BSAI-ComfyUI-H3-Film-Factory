@@ -1273,8 +1273,8 @@ const BSAI_BILINGUAL_LABELS = {
     "render_pipeline": "Render pipeline (all model recipes are selected here, v14.184): Sol-H3 Self-Lift dual-pass (default) -> FastH3-Trim (8+4) -> FastH3 4-step VSA (4+2) -> Turbo-v4 (6+4, shift 12/3) -> DMAD 4-step (4+2, lcm) -> action combo (8+4, euler) -> 4K direct secret sauce (self-lift 6+3, latent x2.0 -> DLSS5 pixel upscale to 4K) -> FastH3 Omni 8-step single-pass (skips refine; switch the loader to the Omni model + VSA) -> dual-pass 2K (8+4, latent not upscaled + HyperVAE 2x decode -> 2x pixels -> 2K, audio refine inherits w33 0.7) -> live commerce fully automatic (12+4 one-click tier: audio_context_length=0 + context off from clip2; manual parameters are ignored) -> H25 Hybrid 8-Step Multi-Ref (v14.223, BV1dygg6EE6W: H25 Hybrid = base FL2VA + overlay Ref2VA, Block Range Additive 25-49, + LightX2V 8-step FL2V accel LoRA; 8-step single-pass euler/simple shift 12/3 denoise 1.0, refine skipped; Loader=minimax_h3_hybrid_fl2va_ref2va_b25-49-int8, accel-LoRA=minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16). ACC 8-step 8+4 (v14.387): the 8-step acceleration LoRA under H3加速\ACC (Ref2VA variant MiniMax-H3-Ref2VA-Acc-8Step_comfyui_pdd-T8 / FL2VA variant MiniMax-H3-FL2VA-Acc-8Step_comfy), strength 1.0 + euler/simple + shift 12/3, 8 first-pass steps + 4 refine steps (the refine is pure super-resolution since v14.384), never stack a second acceleration LoRA.",
     "render_pipeline_enable": "Render pipeline master switch (v14.422, default OFF): OFF = all recipe tiers locked, only the manual 1st/2nd-pass parameter rows render; ON = unlocks the Pipeline quick button and every one-click recipe tier (Live Commerce / Video Recast / Viggle)",
     "manual_override_enable": "Manual override expand (v14.423, default OFF): ON = expand the full manual panel and bypass the recipe chain (expanded values win); independent of the PIPE switch. LoRA mounting / model loader / CFG / VSA-SegAttention stay external to this node",
-    "subtitle_auto_sync": "Lip-audio subtitle sync (v14.445, default OFF): ON = burn subtitles on the lip_voice speech timeline (VAD + per-character weighting + sentence edges snapped onto measured pauses), each sentence shows while spoken and clears on the pause. Text: any clip card's Subtitle box (multi-line = whole film) / one line per card = per-clip / the '…上屏字幕：' block in the global prompt. OFF = nothing is added. Toggle from the SUB ON/OFF quick button.",
-    "subtitle_auto_asr": "SUB AUTO (v2.176, default ON): auto-transcribe when no subtitle text was written. Cards and global prompt both empty -> demucs vocal separation + whisper large-v3 produce an editable SRT draft at output/bsai_subtitles/extender_<node>.srt, which is then burned; edit that SRT and re-render to use your own text without running ASR again. OFF = no transcription. Needs SUB ON to show on screen; env BSAI_H3_SUBTITLE_ASR=0 disables it globally. Toggle from the SUB AUTO quick button.",
+    "subtitle_auto_sync": "口播字幕轴（见 SUB 按钮）",
+    "subtitle_auto_asr": "自动提词（见 SUB AUTO 按钮）",
     "refine_wholeframe": "Whole-frame",
     "first_pass_pipeline": "1st pass pipeline (Follow = obey render_pipeline; otherwise this 1st pass is paired with any 2nd pass below)",
     "second_pass_pipeline": "2nd pass pipeline (Follow = obey render_pipeline; Off = 1st pass only / direct single-pass output)",
@@ -7796,6 +7796,17 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     }
     refreshAuto();
     quickBar.append(autoBtn);
+
+    // v2.177: 这两个开关已经有快捷按钮，原生参数行不再显示。
+    // 官方可见性 API（widget.hidden / options.hidden → suppression.byExtension）：
+    // 行彻底不占位、不画边框，widgets_values 顺序与长度不变，旧工作流零影响。
+    // 不这么做的话，双语标签把长说明写进行标签，会横向溢出到节点外面。
+    try { hideNativeWidget(node, subW); } catch (e) {}
+    try { hideNativeWidget(node, autoW); } catch (e) {}
+    // 兜底：万一前端版本不支持 hidden API，行还在画，就把标签缩到不溢出
+    // （原来双语标签把整段英文说明拼进 label，横向顶到节点外面）。
+    try { if (subW) subW.label = "subtitle_auto_sync  → SUB 按钮"; } catch (e) {}
+    try { if (autoW) autoW.label = "subtitle_auto_asr  → SUB AUTO 按钮"; } catch (e) {}
 
     // ── v2.167 全片字幕样式下拉（点 SUB 按钮/右侧 ▾ 弹出）───────────────────
     // 只改 clips_json 里每个分镜的 subtitle_* 字段（后端烧字幕就读这些字段），
