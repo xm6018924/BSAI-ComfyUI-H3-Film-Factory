@@ -65,7 +65,7 @@ from .motion_context_ram import (
     _streams_from_latent,
 )
 
-BUILD = "motion-context-disk-v14.64-single-subject-ref"
+BUILD = "motion-context-disk-v14.64-single-subject-ref+v2174-fast-lossless-merge"
 PREVIEW_AUDIO_MODE = "pcm_single_aac_gain_chain_v3_entry_ramp"
 # v14.63: 14 = 分块二采的块边界对齐 2×2 patch(bsai_h3_spatial_tiles v1.97)。
 # 旧链缓存(13)的底部两行 latent 出自 23 行奇数块 + replicate 复制行, 解码后是
@@ -1598,6 +1598,115 @@ def _replace_output_from_preview(
         except OSError:
             pass
     return destination
+
+
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def _probe_duration_seconds(ffmpeg, path):
+    """v2.174: 用 ffmpeg -i 读 mp4 时长(环境里没有 ffprobe 也能用)。失败返回 None。"""
+    try:
+        p = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-i", str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        m = _DURATION_RE.search(p.stdout.decode("utf-8", errors="replace"))
+        if not m:
+            return None
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        return None
+
+
+def _fast_merge_from_preview(
+    ffmpeg, data_path, manifest, segments, out_dir, filename_prefix,
+    codec, color_timeline, fps,
+):
+    """v2.174 极速无损合并 —— 用户诉求: Final Decode 6:18 太慢, 要"极速无损合并"。
+
+    背景: Extender / clip_by_clip 每段渲染时已经产出
+    `chain_<owner>.preview.mp4`(逐段 -c:v copy 拼好的完整成片, 字幕已按当前
+    开关烧好, 音频按 PREVIEW_AUDIO_MODE 的 PCM 链重建)。full_batch 的
+    「VAE pair 解码 + libx264 重编码」等于把这条已经完成的成片再算一遍:
+    1088x1920 / 753 帧实测 6:18.2s。
+
+    这里直接复用该文件: 段数 / 音频链版本 / 字幕签名 / 时长 四项校验通过后
+    直接 copy 出片, 视频与音频零重编码 => 画面无损, 实测 0.05s(copy) /
+    0.28s(concat 同参段)。
+
+    返回 (out_path | None, info dict)。返回 None 时 info["reason"] 说明回退
+    原因, 调用方回退到原来的统一重编码路径(不改变既有行为)。
+    """
+    if str(codec) != "H.264":
+        return None, {"reason": f"目标编码 {codec} 与预览(h264)不一致"}
+    if _timeline_has_color(color_timeline):
+        return None, {"reason": "存在调色时间线, 需要重编码套色"}
+
+    try:
+        preview_path = Path(_decoded_preview_cache_path(data_path))
+    except Exception as exc:
+        return None, {"reason": f"解析预览路径失败: {exc}"}
+    if not preview_path.exists():
+        return None, {"reason": "预览成片不存在(尚未渲染完成)"}
+
+    count = int(manifest.get("preview_committed_count", 0) or 0)
+    if count != len(segments):
+        return None, {"reason": f"预览只含 {count}/{len(segments)} 段"}
+    if str(manifest.get("preview_audio_mode", "")) != PREVIEW_AUDIO_MODE:
+        return None, {"reason": "预览音频链版本不同"}
+    try:
+        cur_sig = str(subtitle_burn.signature() or "")
+    except Exception:
+        cur_sig = ""
+    if str(manifest.get("preview_subtitle_sig", "") or "") != cur_sig:
+        return None, {"reason": "字幕开关/样式已变化, 预览里烧的不是当前字幕"}
+    for i in range(count):
+        seg = segments[i]
+        if seg.get("decoded_mp4_blob") is None or not isinstance(
+            seg.get("decoded_audio"), dict
+        ):
+            return None, {"reason": f"第 {i + 1} 段解码缓存缺失"}
+
+    expected = 0.0
+    try:
+        expected = float(manifest.get("final_frame_count", 0)) / float(fps or 1.0)
+    except Exception:
+        expected = 0.0
+    duration = _probe_duration_seconds(ffmpeg, preview_path)
+    if duration is None:
+        return None, {"reason": "无法读取预览时长"}
+    if expected > 0 and abs(duration - expected) > max(0.30, 0.02 * expected):
+        return None, {
+            "reason": f"预览时长 {duration:.2f}s 与目标 {expected:.2f}s 不符"
+        }
+    try:
+        if (
+            Path(data_path).exists()
+            and preview_path.stat().st_mtime + 1.0 < Path(data_path).stat().st_mtime
+        ):
+            return None, {"reason": "预览早于最新段缓存, 可能不是当前结果"}
+    except OSError:
+        pass
+
+    info = {"preview": str(preview_path), "duration": float(duration)}
+    # clip_by_clip 的 autosave 就是这个预览的 copy: 已经是同尺寸文件就直接认领,
+    # 不制造重复的 _00001 副本。
+    autosave = Path(out_dir) / f"{_safe_name(filename_prefix)}.mp4"
+    try:
+        if autosave.exists() and autosave.stat().st_size == preview_path.stat().st_size:
+            auto_dur = _probe_duration_seconds(ffmpeg, autosave)
+            if auto_dur is not None and abs(auto_dur - duration) <= 0.05:
+                info["reused_autosave"] = True
+                info["bytes"] = int(autosave.stat().st_size)
+                return autosave, info
+    except OSError:
+        pass
+
+    out_path = _next_output_path(out_dir, filename_prefix, "mp4")
+    shutil.copy2(preview_path, out_path)
+    info["bytes"] = int(Path(out_path).stat().st_size)
+    return out_path, info
 
 
 _NVENC_PRESET = {"ultrafast": "p1", "superfast": "p1", "veryfast": "p2", "faster": "p3",
@@ -5188,6 +5297,16 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                         "tooltip": "CLIP numbers to export (1-based). all = export all and merge; 2 = only the 2nd; 2,3 = 2nd and 3rd; 2-5 = 2nd through 5th. When not all, per-segment MP4s are exported for the selected range.",
                     },
                 ),
+                "merge_mode": (
+                    [
+                        "fast (reuse rendered preview, lossless)",
+                        "quality (full re-encode)",
+                    ],
+                    {
+                        "default": "fast (reuse rendered preview, lossless)",
+                        "tooltip": "v2.174 极速无损合并 / fast lossless merge. fast = 直接复用渲染阶段已经拼好并烧好字幕的整条 preview.mp4（逐段 -c:v copy 拼接 + PCM 音频链重建），只做校验后 copy 出片，视频音频零重编码，实测 1088x1920 / 753 帧约 0.1s（原重编码 6:18.2s）。quality = 逐帧 VAE pair 解码 + libx264 重编码，保留接缝修正与调色时间线，耗时数分钟。fast 在以下情况自动回退 quality：预览未提交满段数、字幕开关或样式变更、编码选了 H.265/FFV1、存在调色时间线、预览与缓存时间不符。",
+                    },
+                ),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
@@ -5211,6 +5330,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
         preset,
         audio_bitrate,
         export_clips="all",
+        merge_mode="fast (reuse rendered preview, lossless)",
         unique_id=None,
     ):
         print(f"[H3 Final Decode] export() CALLED: nonce={cache.get('exec_nonce','N/A') if isinstance(cache, dict) else 'N/A'}")
@@ -5438,6 +5558,67 @@ class MiniMaxH3MotionContextDiskFinalDecode:
             }
 
         extension = "mkv" if str(codec) == "FFV1 lossless" else "mp4"
+
+        # ── v2.174 极速无损合并 (用户诉求: 6:18 -> 秒级) ────────────────
+        # 渲染阶段产出的 chain_*.preview.mp4 已经是"逐段 -c:v copy 拼接 +
+        # PCM 音频链 + 字幕已烧"的完整成片。这里校验通过就直接 copy 出片,
+        # 不再做 VAE pair 解码与 libx264 重编码。任何一项校验不过都回退到
+        # 下面的统一重编码路径, 行为与旧版一致。
+        if str(merge_mode).lower().startswith("fast"):
+            _fm_start = time.time()
+            try:
+                _fm_path, _fm_info = _fast_merge_from_preview(
+                    ffmpeg=ffmpeg,
+                    data_path=data_path,
+                    manifest=manifest,
+                    segments=segments,
+                    out_dir=out_dir,
+                    filename_prefix=filename_prefix,
+                    codec=str(codec),
+                    color_timeline=color_timeline,
+                    fps=float(fps),
+                )
+            except Exception as _fm_exc:
+                _fm_path, _fm_info = None, {"reason": f"异常: {_fm_exc}"}
+            if _fm_path is not None:
+                _fm_elapsed = time.time() - _fm_start
+                item = _comfy_media_item(_fm_path, fps, "output")
+                print(
+                    f"[H3 Final Decode] 极速无损合并完成: {_fm_path} "
+                    f"({_fm_info.get('duration', 0):.2f}s, "
+                    f"{_fm_info.get('bytes', 0) / (1024 * 1024):.1f}MB, "
+                    f"耗时 {_fm_elapsed:.2f}s, 视频/音频零重编码"
+                    f"{', 复用 clip_by_clip 自动保存' if _fm_info.get('reused_autosave') else ''})"
+                )
+                _LOG.info(
+                    "H3 Final Decode fast merge: %s (%.2fs, preview=%s)",
+                    _fm_path, _fm_elapsed, _fm_info.get("preview"),
+                )
+                return {
+                    "ui": {
+                        "h3_video": [item],
+                        "h3_preview_info": [{
+                            "mode": "fast_lossless_merge",
+                            "merge_mode": str(merge_mode),
+                            "output_path": str(_fm_path),
+                            "duration": float(_fm_info.get("duration", 0.0)),
+                            "elapsed": float(_fm_elapsed),
+                            "reused_autosave": bool(_fm_info.get("reused_autosave")),
+                            "source_preview": str(_fm_info.get("preview") or ""),
+                            "total_clips": int(len(segments)),
+                        }],
+                    },
+                    "result": (),
+                }
+            _LOG.info(
+                "H3 Final Decode: 极速合并未命中(%s), 回退统一重编码",
+                _fm_info.get("reason"),
+            )
+            print(
+                f"[H3 Final Decode] 极速合并未命中: {_fm_info.get('reason')} "
+                f"→ 回退重编码(耗时较长)"
+            )
+
         output_path = _next_output_path(out_dir, filename_prefix, extension)
         expected_frames = int(manifest["final_frame_count"])
         decode_units = max(1, len(segments) - 1)

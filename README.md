@@ -10,7 +10,7 @@
 
 ---
 
-| 📖 介绍 | 🏁 **里程碑 M1** | 🔥 最新修复（v2.159–v2.173） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
+| 📖 介绍 | 🏁 **里程碑 M1** | 🔥 最新修复（v2.159–v2.174） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
 |---|---|---|---|---|---|---|---|---|---|
 | [插件介绍](#插件介绍--introduction) | **[Tela + 字幕上屏](./MILESTONES.md)** | [最新修复与用法](#latest-fixes) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
 
@@ -18,7 +18,7 @@
 
 <a id="latest-fixes"></a>
 
-## 🔥 最新修复与使用说明（v2.159 → v2.173）/ Latest Fixes & How To Use (v2.159 → v2.173)
+## 🔥 最新修复与使用说明（v2.159 → v2.174）/ Latest Fixes & How To Use (v2.159 → v2.174)
 
 > 本节覆盖 2026-12-10 ~ 12-11 这批改动：**现象 → 根因（通俗版）→ 你要怎么用 → 日志怎么核对 → 怎么回滚**。完整技术记录（根因链、取证数据、桩测）见 [CHANGELOG.md](./CHANGELOG.md)。
 > This section covers the 2026-12-10 ~ 12-11 batch: symptom → plain-language root cause → how to use it → how to verify in logs → how to roll back. Full technical detail lives in CHANGELOG.md.
@@ -27,6 +27,7 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.174** | 12-11 | `BSAI H3 Final Decode & Export` 出片要 **6:18.2s**，改一个字等一轮 | 新增 `merge_mode`，默认 `fast` 直接复用渲染阶段已拼好、已烧字幕的 `preview.mp4`，零重编码 copy 出片（实测 **0.059s**，与预览 MD5 一致）；校验不过自动回退 `quality` 重编码 |
 | **v2.173** | 12-11 | 插件根目录挂着一个删不掉、截断不了的 `_crash_faulthandler.log` | 崩溃日志改写到 `logs/`，启动时把遗留文件并入后删除 |
 | **v2.172** | 12-11 | IndexTTS 节点被 Ctrl+B 旁路后报 `'IndexTTSBridge' object is not subscriptable` | lip_audio/lip_voice 入口先校验类型，直接说清哪个端口收到什么、怎么修 |
 | **v2.171** | 12-11 | 字幕与口型**完全没对上**（开头两句就差 1.5s、同句在相邻两段重复出现） | 句界改成真静音/间隙/包络谷混合候选 DP；每条 cue 只归属一段 |

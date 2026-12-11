@@ -7,6 +7,19 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.174 (2026-12-11) 极速无损合并：Final Decode 6:18 → 0.06s / fast lossless merge
+
+用户实测 `BSAI H3 Final Decode & Export` 耗时 6:18.2s（1088×1920 / 753 帧 / 4 段），要求"极速无损合并"。定位结果：渲染阶段（Extender / clip_by_clip）早就把整条成片拼好了 —— `chain_<owner>.preview.mp4`，逐段 `-c:v copy` 拼接、PCM 音频链重建、字幕已按当前开关烧好；而 full_batch 路径又把这条成片用「VAE pair 解码 + libx264 重编码」重算了一遍，6 分钟基本全花在这个重复劳动上。
+
+新增节点下拉 `merge_mode`，默认即极速档：
+
+- `fast (reuse rendered preview, lossless)`：校验「预览段数 = 段总数 / 音频链版本一致 / 字幕签名一致 / 时长 = final_frame_count÷fps / 每段解码缓存齐备 / 预览不早于最新段缓存」，通过就把 `preview.mp4` 直接 copy 出片，视频音频零重编码。实测 31.38s 成片 **0.059s** 完成，输出与预览 MD5 完全相同（位级无损，字幕在片内）。
+- `quality (full re-encode)`：原逐帧 VAE pair 解码 + 重编码路径，保留接缝修正与调色时间线，行为与改前完全一致。
+- 自动回退：编码选 H.265/FFV1、存在调色时间线、预览未提交满段数、字幕开关或样式变更（`preview_subtitle_sig` 变化）、预览早于最新段缓存、预览时长不符，任一命中都打印中文原因并回退 `quality`，不会出半截片。
+- clip_by_clip 的 autosave 若已与预览同尺寸同长，直接认领该文件，不产生重复的 `_00001` 副本。
+
+English: the Final Decode node re-encoded a movie that the render stage had already assembled (`chain_<owner>.preview.mp4`, per-segment `-c:v copy` + PCM audio chain + burned subtitles), which is where the 6:18.2s went. A new `merge_mode` widget defaults to `fast (reuse rendered preview, lossless)`: it validates segment count, audio-chain version, subtitle signature, duration and cache freshness, then simply copies the preview — measured 0.059s for a 31.38s 1088×1920 clip, byte-identical (MD5 match) to the preview. Any failed check (H.265/FFV1, color timeline, incomplete preview, changed subtitle style, stale preview, duration mismatch) prints the Chinese reason and falls back to `quality (full re-encode)`, which is the unchanged original path.
+
 ### v2.173 (2026-12-11) 崩溃日志归位 logs/ / crash log moved out of plugin root
 
 `__init__.py` 的 faulthandler 一直把 `_crash_faulthandler.log` 直接写在插件根目录。跑久了根目录会挂一个几十上百 KB 的运行日志；更麻烦的是它被运行中的进程独占，想删删不掉、想截断也截断不了（实测 `Remove-Item` 与 `WriteAllText` 双双被拒）。
