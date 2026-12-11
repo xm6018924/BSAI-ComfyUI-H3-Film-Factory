@@ -7,7 +7,7 @@
 
 ---
 
-| 📖 介绍 | 🔥 最新修复（v2.159–v2.170） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
+| 📖 介绍 | 🔥 最新修复（v2.159–v2.171） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
 |---|---|---|---|---|---|---|---|---|
 | [插件介绍](#插件介绍--introduction) | [最新修复与用法](#latest-fixes) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
 
@@ -15,7 +15,7 @@
 
 <a id="latest-fixes"></a>
 
-## 🔥 最新修复与使用说明（v2.159 → v2.170）/ Latest Fixes & How To Use (v2.159 → v2.170)
+## 🔥 最新修复与使用说明（v2.159 → v2.171）/ Latest Fixes & How To Use (v2.159 → v2.171)
 
 > 本节覆盖 2026-12-10 ~ 12-11 这批改动：**现象 → 根因（通俗版）→ 你要怎么用 → 日志怎么核对 → 怎么回滚**。完整技术记录（根因链、取证数据、桩测）见 [CHANGELOG.md](./CHANGELOG.md)。
 > This section covers the 2026-12-10 ~ 12-11 batch: symptom → plain-language root cause → how to use it → how to verify in logs → how to roll back. Full technical detail lives in CHANGELOG.md.
@@ -24,6 +24,7 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.171** | 12-11 | 字幕与口型**完全没对上**（开头两句就差 1.5s、同句在相邻两段重复出现） | 句界改成真静音/间隙/包络谷混合候选 DP；每条 cue 只归属一段 |
 | **v2.170** | 12-11 | 长句字幕**左右被裁**（开头一两个字没了、句号贴边） | 按画面宽自动折行 1~3 行，2 行不小于原字号 72%，字号只缩不放 |
 | **v2.169** | 12-11 | 口播被当成歌曲处理（句界切在句中换气上）、长素材吸附半径不够、末句一路挂到片尾 | 用"停顿里到底有没有能量"分口播/歌曲；吸附半径按句长自适应；片尾只留到最后一次发声 |
 | **v2.168** | 12-11 | MV/唱歌（`lip_audio`）的歌词字幕**句界落在正在唱的字中间** | 带伴奏时改吸包络"呼吸点"，字数比例 + 节距做有序子集 DP 全曲对齐 |
@@ -140,6 +141,10 @@
 **开关 / Switches**：快捷条上的 `SUB ON / SUB OFF` 按钮（v2.165）——**默认 SUB OFF = 完全不叠加字幕轨**，成片画面保持原样；点成 ON 才按发声时间逐句上屏，状态随工作流保存。字幕是开是关只看这个按钮，不用改 bat。环境变量仍是保底：设了 `BSAI_H3_SUBTITLE_SYNC=1/0` 就以它为准（批量固化用），不设就听按钮。另有 `BSAI_H3_SUBTITLE_MIN_CUE`（单条最短显示，默认 0.45）、`BSAI_H3_SUBTITLE_SNAP=0`（关掉句界吸附，回到纯比例）、`BSAI_H3_SUBTITLE_SNAP_TOL`（默认 1.5s，吸附半径）。
 
 **外观和原来的字幕一模一样 / Same look as the existing subtitles**：逐句 cue 和 v2.140 静态字幕共用同一条 drawtext 链——字体 `subtitle_font`（默认 `msyh.ttc`）、字号 `subtitle_font_size`（默认 24，实际像素 = size×画高/544）、颜色 `subtitle_color`（默认 `#FFFFFF`）、底板 `subtitle_box` / `subtitle_box_color` / `subtitle_box_width`、水平居中 + 底部 5% 画高边距、行距 px×0.18。逐句上屏只是多挂了一个 `enable='between(t,a,b)'` 时间窗，没有新增任何样式参数，卡片里原来怎么调，现在还是怎么调。
+
+**句界只落在"真的停下来"的地方（v2.171）/ Boundaries only where speech actually stops**：以前的句界路由是二选一 —— 真静音停顿够就用停顿吸附，不够就整条切到"包络呼吸点"。连读的 TTS 配音常常只够一半（32s 素材：4 个真停顿 vs 7 个句界），于是句界被丢到字与字之间的包络谷上，开头两句就差 1.5s，看起来就是"字幕完全没跟上口型"。现在三类候选一起进同一个 DP：**真静音停顿**（基础代价 0）、**VAD 间隙**（0.25）、**包络谷**（0.9），距离项按吸附半径归一化后只占 0.6 —— 是不是真停顿，压过离比例先验多近。同一个素材实测 7 个句界全部落在语音真正停下的位置。另外每条 cue 只归属一段（按句中点），跨段的句子不会在相邻两段各烧一遍。日志会打印逐条 cue 时间表，方便一眼核对。
+
+English: the old router was all-or-nothing — enough true pauses meant pause snapping, otherwise the whole track fell back to RMS "breath" dips, which sit between characters and put the first two lines 1.5s off. All three candidate kinds now share one monotone DP (base cost 0 / 0.25 / 0.9, normalized distance weighted 0.6), so pause evidence beats proximity. Each cue also belongs to exactly one segment (by midpoint), so cross-segment lines are no longer burned twice. Per-cue timing is logged.
 
 **长句自动折行，不再左右裁字（v2.170）/ Long captions wrap instead of being clipped**：一句话超过画面能放下的宽度时，`drawtext` 的居中算式会算出负偏移，把左右两边一起推到画外 —— 竖屏 1088×1920、默认字号 24（=85px）只放得下约 11 个全角字，16 字的句子开头两个字就没了。现在烧录前先排版：能一行就一行；放不下按 2 行、3 行反算字号（**字号只缩不放**，2 行不低于原字号 72%，到 3 行不再设下限，宁可缩小也不堆成 5 行压住画面），断行优先落在标点后、标点不进行首、末行孤字并回上一行。字幕最终宽度恒定在画面 90% 以内，样式参数（字体/字号/颜色/底板/边距）都不用改。1 句 1 行太长的极端情况下（比如一整段文案塞进一条 cue），最好的办法还是在提示词里按句拆行 —— `SUB` 会自动把每行当独立 cue。
 
@@ -734,7 +739,7 @@ output/H3_transparent_video/<时间戳>_h3_transparent/
 >
 > All version notes (v2.67 → v1.0, bilingual) live on the dedicated changelog page.
 >
-> **当前版本 / Current: v2.170**（长句字幕按画宽折行不再左右裁字，加口播/歌曲分流判据、吸附半径自适应、末句长挂三项根治，加歌曲字幕呼吸点对齐、口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向七项，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
+> **当前版本 / Current: v2.171**（字幕句界改为混合候选 DP、跨段不再重复，根治与口型错位；长句按画宽折行不裁字；加口播/歌曲分流判据、吸附半径自适应、末句长挂三项根治，加歌曲字幕呼吸点对齐、口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向七项，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
 
 ---
 

@@ -583,6 +583,101 @@ def _snap_boundaries(cues, spans, tol, min_cue):
         snapped += 1
     return snapped
 
+def _boundary_candidates(spans, env, hop, duration):
+    """v2.171: 句界候选统一池（真静音 / VAD 间隙 / 包络谷 混在一起）。
+
+    病根：v2.169 把"口播停顿"和"歌曲呼吸点"做成二选一 —— 真静音停顿数不够
+    句界数（TTS 连读时常常只够一半）就整条切到包络谷，于是句界落到字与字之间
+    的谷上。实测 32s IndexTTS 素材：7 个句界只有 4 个真静音停顿，切到包络谷后
+    第 1 个句界从 3.0s 被拉到 4.4s，开头两句就错 1.5s，观感是"完全没对上"。
+    改成混合候选：三类一起进 DP，按可信度给不同基础代价。
+      0 真静音停顿（句子级、停顿区间几乎没能量）
+      1 VAD 间隙（换气也算，越长越像句界）
+      2 包络谷（带伴奏歌曲的兜底）
+    """
+    cands = []
+    ref = -1.0
+    if np is not None and env is not None and hop and len(env) > 1:
+        voiced = []
+        for s, e in spans:
+            a = max(0, int(s / hop))
+            b = min(len(env), int(e / hop) + 1)
+            if b > a:
+                voiced.append(float(np.mean(env[a:b])))
+        if voiced:
+            ref = float(np.percentile(voiced, 75))
+    for gs, ge in _silence_gaps(spans):
+        gl = ge - gs
+        if gl < 0.08:
+            continue
+        kind = 1
+        if ref > 0 and gl >= 0.18:
+            a = max(0, int(gs / hop))
+            b = min(len(env), int(ge / hop) + 1)
+            if b > a and float(np.mean(env[a:b])) <= 0.02 * ref:
+                kind = 0
+        cands.append((round(0.5 * (gs + ge), 3), kind, round(gl, 3), gs, ge))
+    for t, _ratio in _breath_candidates(env, hop, 0.0):
+        if t is None or t < 0:
+            continue
+        if duration and t > float(duration):
+            continue
+        if all(abs(float(t) - c[0]) > 0.12 for c in cands):
+            cands.append((round(float(t), 3), 2, 0.0, float(t), float(t)))
+    cands.sort(key=lambda c: c[0])
+    return cands
+
+
+def _align_by_candidates(cues, cands, tol, min_cue, stats=None):
+    """v2.171: 用混合候选做一次单调 DP，替换"停顿 / 呼吸点"二选一。"""
+    n = len(cues)
+    if n < 2 or not cands:
+        return 0
+    no_cost = max(0.45, 0.55 * float(tol))
+    # 候选可信度权重：真静音停顿几乎不用怀疑；VAD 间隙次之；包络谷最弱
+    # （连读时字与字之间随口都是谷，光凭"离比例界近"就选它会整体跑偏）。
+    # 距离项按 tol 归一化并压到 0.6，让"是不是真停顿"压过"离先验多近"。
+    base_cost = {0: 0.00, 1: 0.25, 2: 0.90}
+
+    def _cost(prior, _g, cand):
+        pos, kind, glen = cand[0], cand[1], cand[2]
+        d = abs(float(pos) - float(prior))
+        if d > tol:
+            return None
+        c = base_cost.get(kind, 0.90) + 0.6 * (d / max(0.15, float(tol)))
+        if kind != 2:
+            # 太短的间隙多半是句中换气，别拿它当句界（0.09s 换气 vs 0.33s 句停）
+            c += max(0.0, 0.30 - float(glen)) * 0.9
+        return c
+
+    priors = [float(cues[i + 1][0]) for i in range(n - 1)]
+    picked = _dp_match(n, priors, cands, tol, no_cost, _cost)
+    snapped = 0
+    kinds = {}
+    for i, g in picked:
+        pos, kind, _glen, gs, ge = cands[g]
+        if pos < cues[i][0] + min_cue:
+            continue
+        if i + 2 < n and pos > cues[i + 2][0] - min_cue:
+            continue
+        if kind == 2:
+            cues[i][1] = max(cues[i][0] + min_cue, float(pos))
+            cues[i + 1][0] = cues[i][1] + 0.02
+        else:
+            cues[i][1] = float(gs)
+            cues[i + 1][0] = float(ge)
+        snapped += 1
+        kinds[kind] = kinds.get(kind, 0) + 1
+    if stats is not None:
+        stats["kinds"] = kinds
+        stats["dips"] = kinds.get(2, 0)
+        stats["snapped"] = stats.get("snapped", 0) + snapped
+        stats["bounds"] = stats.get("bounds", 0) + (n - 1)
+        stats["route"] = "混合候选 真静音 %d / 间隙 %d / 包络谷 %d" % (
+            kinds.get(0, 0), kinds.get(1, 0), kinds.get(2, 0))
+    return snapped
+
+
 def align_lines(lines, spans, duration, min_cue=None, stats=None, env=None, env_hop=0.02):
     """把句子按语音时间轴排成 (start, end, text) 列表（绝对时间）。
 
@@ -633,38 +728,34 @@ def align_lines(lines, spans, duration, min_cue=None, stats=None, env=None, env_
             # 漂移，又不会跨到邻句的停顿上（单调 DP 本身已防乱序）。
             _tol = max(1.5, 0.5 * (float(total) / max(1, len(cues))))
         _tol = max(0.15, _tol)
-        # v2.168: 歌曲/带伴奏素材 → VAD 基本没有静音(覆盖率≈100%)，
-        # 改吸"呼吸点"(包络局部谷)，而不是等一段真正的静音。
         _cov = (sum(e - s for s, e in spans) / float(duration)) if duration else 1.0
-        _n = 0
-        _mode = "pause"
-        # v2.169: 分流判据从"覆盖率"改成"句子级停顿够不够用"。
-        # 55s 连续口播实测覆盖率 0.88（换气也算发声），旧判据 _cov>=0.80 会把
-        # 纯口播误判成带伴奏歌曲 → 句界去吸"呼吸点"，而口播的换气点在句子中间，
-        # 一句话就被劈成两半。带伴奏的歌里 VAD 的句子级停顿本来就少（<句界数），
-        # 所以先数够不够，不够才进歌曲模式；够就老老实实吸真停顿。
-        _need = max(0, len(cues) - 1)
-        _quiet = _quiet_gap_count(spans, env, env_hop) if env is not None else -1
-        if _quiet < 0:
-            # 没有包络可比 → 退回 v2.168 的覆盖率口径
-            _dip_ok = env is not None and _cov >= 0.80
-            _why = "cov=%.2f" % _cov
-        else:
-            _dip_ok = env is not None and _quiet < _need
-            _why = "真静音停顿 %d/%d cov=%.2f" % (_quiet, _need, _cov)
-        if _dip_ok:
-            _n = _dip_boundaries(cues, env, env_hop, _tol, min_cue)
-            _mode = "dip"
+        # v2.171: 不再二选一。真静音停顿、VAD 间隙、包络谷放同一个候选池里做
+        # 单调 DP，按可信度给不同基础代价 —— 连读 TTS 只有一半句界是真静音时，
+        # 剩下的句界仍然落回"较长的换气间隙"，而不是被丢到字间的包络谷上。
+        _legacy = str(os.environ.get("BSAI_H3_SUBTITLE_ROUTE", "")).strip().lower() == "legacy"
+        if _legacy:
+            _need = max(0, len(cues) - 1)
+            _quiet = _quiet_gap_count(spans, env, env_hop) if env is not None else -1
+            if _quiet < 0:
+                _dip_ok = env is not None and _cov >= 0.80
+                _why = "cov=%.2f" % _cov
+            else:
+                _dip_ok = env is not None and _quiet < _need
+                _why = "真静音停顿 %d/%d cov=%.2f" % (_quiet, _need, _cov)
+            _n = _dip_boundaries(cues, env, env_hop, _tol, min_cue) if _dip_ok else 0
+            if not _dip_ok or _n == 0:
+                _n += _snap_boundaries(cues, spans, _tol, min_cue)
             if stats is not None:
-                stats["dips"] = stats.get("dips", 0) + int(_n)
+                stats["snapped"] = stats.get("snapped", 0) + int(_n)
+                stats["bounds"] = stats.get("bounds", 0) + max(0, len(cues) - 1)
+                stats["dips"] = int(_n) if _dip_ok else 0
+                stats["route"] = ("歌曲呼吸点" if _dip_ok else "口播停顿") + f" ({_why}) [legacy]"
+        else:
+            _cands = _boundary_candidates(spans, env, env_hop, duration)
+            _align_by_candidates(cues, _cands, _tol, min_cue, stats=stats)
+            if stats is not None:
                 stats["cov"] = round(float(_cov), 2)
-        if _mode == "pause" or _n == 0:
-            _n2 = _snap_boundaries(cues, spans, _tol, min_cue)
-            _n = _n + _n2 if _mode == "dip" else _n2
-        if stats is not None:
-            stats["snapped"] = stats.get("snapped", 0) + int(_n)
-            stats["bounds"] = stats.get("bounds", 0) + max(0, len(cues) - 1)
-            stats["route"] = ("歌曲呼吸点" if _dip_ok else "口播停顿") + f" ({_why})"
+                stats["n_cands"] = len(_cands)
     # 收尾：保证最短显示时长、不越过下一条、不越过片尾
     end_cap = float(duration or (cues[-1][1] + 1.0))
     for i, c in enumerate(cues):
@@ -788,14 +879,25 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
 
     if mode == "global":
         g = align_lines(lines, spans, film_dur, stats=_stats, env=_env, env_hop=_env_hop)
+        # v2.171: 每条 cue 只归属一段（按句中点），不再"跨段两段都烧"。
+        # 旧逻辑把跨段句在上一段尾部烧一次、下一段开头再烧一次 —— 连续播放时
+        # 就是同一句字幕连着出现两遍、和口型完全对不上，这是"全部错位"的主因之一。
         for (a, b, t) in g:
-            for i, (w0, wd) in enumerate(wins):
-                s = max(a, w0)
-                e = min(b, w0 + wd)
-                if e - s < 0.06:
-                    continue
-                cues[i].append((round(s - w0, 3), round(e - w0, 3), t))
-                film_cues.append((i, round(s, 3), round(e, 3), t))
+            mid = 0.5 * (a + b)
+            i = None
+            for k, (w0, wd) in enumerate(wins):
+                if w0 <= mid < w0 + wd:
+                    i = k
+                    break
+            if i is None:
+                i = len(wins) - 1 if mid >= wins[-1][0] + wins[-1][1] else 0
+            w0, wd = wins[i]
+            s = max(a, w0)
+            e = min(b, w0 + wd)
+            if e - s < 0.06:
+                continue
+            cues[i].append((round(s - w0, 3), round(e - w0, 3), t))
+            film_cues.append((i, round(s, 3), round(e, 3), t))
     else:
         for i, c in enumerate(list(clips or [])):
             my = per_clip[i] if i < len(per_clip) else []
@@ -825,15 +927,32 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
     if not total_cues:
         return None
     print(
-        f"[H3 Subtitle] v2.163 口播字幕轴同步: 文案 {len(lines)} 句 (来源: {source}, "
+        f"[H3 Subtitle] v2.171 口播字幕轴同步: 文案 {len(lines)} 句 (来源: {source}, "
         f"模式: {mode}), 语音段 {len(spans)}, 有效语音 "
         f"{sum(e - s for s, e in spans):.2f}s / 全长 {film_dur:.2f}s → "
         f"{total_cues} 条 cue 分发到 {sum(1 for c in cues if c)}/{len(cues)} 段"
-        f" | 句界吸附{'呼吸点' if _stats.get('dips') is not None else '停顿'} "
-        f"{_stats.get('snapped', 0)}/{_stats.get('bounds', 0)}"
-        + (f" | 分流 {_stats.get('route')}" if _stats.get("route") else "")
-        + (f" (连续发声 {_stats.get('cov')} → 歌曲模式)" if _stats.get("dips") is not None else "")
+        f" | 句界吸附 {_stats.get('snapped', 0)}/{_stats.get('bounds', 0)}"
+        + (f" | 候选 {_stats.get('route')}" if _stats.get("route") else "")
+        + (f" | cov={_stats.get('cov')}" if _stats.get("cov") is not None else "")
     )
+    # v2.171: 把每条 cue 的时间表打进日志 —— 错位排查全靠这张表，
+    # 只有"吸附 7/7"这种汇总数字是没法判断到底偏在哪一句的。
+    _shown = 0
+    for i, seg in enumerate(cues):
+        for (a, b, t) in seg:
+            if _shown >= 40:
+                break
+            print(f"[H3 Subtitle]   seg{i + 1} {a:6.2f}-{b:6.2f} ({b - a:4.2f}s) {t[:20]}")
+            _shown += 1
+    # v2.171: 文案和音频对不上时（句数差太多）先喊一声 —— 这种情况任何对齐算法
+    # 都救不回来，只能提示用户换文案，否则用户看到的就是"字幕全部错位"。
+    _avg = float(film_dur) / max(1, len(lines))
+    if _avg > 12.0 or _avg < 0.6:
+        print(
+            f"[H3 Subtitle] 警告 文案 {len(lines)} 句 / 音频 {film_dur:.1f}s, 平均每句 "
+            f"{_avg:.1f}s —— 文案很可能不是这段音频念的内容, 字幕会整体错位, "
+            f"请确认字幕块与配音文本一致"
+        )
     return {"mode": mode, "source": source, "lines": len(lines),
             "cues": cues, "film_cues": film_cues, "spans": len(spans),
             "snapped": _stats.get("snapped", 0), "bounds": _stats.get("bounds", 0),

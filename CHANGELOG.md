@@ -4,6 +4,29 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.171 (2026-12-11) 字幕与口型错位根治 / subtitle-vs-lip-sync misalignment fixed
+
+用户实测"字幕与口型完全没对上、全部错位"。用真实素材复算，定位到两个硬缺陷。
+
+1. **句界被丢到"字间包络谷"（主因）**
+   - 现象：32s IndexTTS 素材（8 句、16 个语音段），字幕第 1 句占 0.19–4.36s，而实际语音 2.84s 就停了 —— 开头两句直接错 1.5s，越往后越飘。
+   - 根因：v2.169 的分流是**二选一** —— "真静音停顿数 ≥ 句界数"才走停顿吸附，否则整条切到"包络呼吸点"。连读 TTS 只有 4 个真静音停顿、却有 7 个句界，于是全部去吸 RMS 包络的局部谷，而字与字之间随口都是谷。
+   - 改法：新增 `_boundary_candidates()` / `_align_by_candidates()`，把三类候选（0 真静音停顿 / 1 VAD 间隙 / 2 包络谷）放进**同一个单调 DP**，基础代价 0 / 0.25 / 0.9；距离项按 tol 归一化后只乘 0.6，让"是不是真停顿"压过"离比例先验多近"；≤0.30s 的短间隙再按缺口长度加罚（句中换气）。
+   - 实测：7 个句界 → 真静音 5 + VAD 间隙 2 + 包络谷 0，全部落在语音真正停下的位置（2.84 / 5.29 / 7.15 / 11.95 / 14.92 / 22.64 / 26.84），句内不再被切开。55s 口播样本同样 7/7（真静音 6 + 间隙 1）。
+
+2. **跨段句子在相邻两段各烧一次**
+   - 现象：每段开头重播上一段末尾的那句、同一条字幕连着出现两遍，是"全部错位"观感的直接来源。
+   - 根因：global 分发把每条 cue 与**每个**段窗口求交，跨段句自然在上一段尾、下一段头各出现一次。
+   - 改法：按句中点归属**唯一**段（`_starts` 扫描 + 中点判定），段内时间照旧减段起点。8 句 → 8 条 cue，零重复。
+
+3. **可观测性**
+   - 日志新增逐条 cue 时间表：`seg2   8.01- 11.95 (3.94s) 我们只做一件事…`，错位排查不用再靠猜。
+   - 新增文案/音频不匹配告警：平均每句 >12s 或 <0.6s 时提示"字幕块很可能不是这段配音的文本"。
+
+4. **回滚**：`BSAI_H3_SUBTITLE_ROUTE=legacy` 退回 v2.169 的二选一路由；`BSAI_H3_SUBTITLE_SNAP=0` 仍可关掉全部吸附回到纯比例。
+
+English: two hard bugs caused the "everything is off" report. (1) Sentence boundaries fell on RMS "breath" dips between characters, because the old router was all-or-nothing: fewer true-silence pauses than boundaries sent the whole track to envelope dips (32s TTS: 4 pauses vs 7 boundaries, first boundary drifted 3.0 → 4.4s). Candidates from three sources (true silence / VAD gap / envelope dip) now share one monotone DP with base costs 0 / 0.25 / 0.9 and a normalized distance term — evidence beats proximity. Result: 7/7 boundaries land on real speech offsets. (2) Cross-segment cues were burned twice (tail of one clip, head of the next); each cue now belongs to exactly one segment by its midpoint. Per-cue timing is logged, plus a "text does not match this audio" warning.
+
 ### v2.170 (2026-12-11) 长句字幕超宽被裁 / long-line captions clipped on both sides
 
 真实渲染片（1088×1920，默认字号 24）抽帧发现：超过约 12 个全角字的一句字幕，文字宽度超过画面宽度。
