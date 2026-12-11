@@ -7,11 +7,107 @@
 
 ---
 
-| 📖 介绍 | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
-|---|---|---|---|---|---|---|---|
-| [插件介绍](#插件介绍--introduction) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
+| 📖 介绍 | 🔥 最新修复（v2.159–v2.162） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
+|---|---|---|---|---|---|---|---|---|
+| [插件介绍](#插件介绍--introduction) | [最新修复与用法](#latest-fixes) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
 
 
+
+<a id="latest-fixes"></a>
+
+## 🔥 最新修复与使用说明（v2.159 → v2.162）/ Latest Fixes & How To Use (v2.159 → v2.162)
+
+> 本节覆盖 2026-12-10 ~ 12-11 这批改动：**现象 → 根因（通俗版）→ 你要怎么用 → 日志怎么核对 → 怎么回滚**。完整技术记录（根因链、取证数据、桩测）见 [CHANGELOG.md](./CHANGELOG.md)。
+> This section covers the 2026-12-10 ~ 12-11 batch: symptom → plain-language root cause → how to use it → how to verify in logs → how to roll back. Full technical detail lives in CHANGELOG.md.
+
+### 版本总览 / Version Overview
+
+| 版本 | 日期 | 你看到的问题 | 一句话改法 |
+|---|---|---|---|
+| **v2.162** | 12-11 | 口播成片**后半段整段没声音**（约 5.95s 起静音到片尾） | 视频段长锁定音频段长，落在 H3 的 17 帧网格上；渲完不污染分镜模板 |
+| **v2.161** | 12-11 | Tela 档出片**声音是对的、口型全不对** | 一采改用 `--audio forced` 强制喂 lip_voice，不再让引擎自造对白音轨 |
+| **v2.160** | 12-10 | 预设 1（6+2）**clip2 起每段段首掉画质** | 二采段头锁行内容从 1x 放大块换成上一段真实 2x 尾 latent |
+| **v2.159** | 12-10 | 竖版 9:16 工作流**出片被扳成 1920×1088 横版** | 显式目标尺寸与用户画布朝向冲突时转置，面积不变、倍率仍 2.000 |
+| **时间分块** | 12-10 | 任何档位都可能被时间分块切段 | 全局屏蔽，唯一闸门 `bsai_feature_guard.TEMPORAL_CHUNK_DISABLED` |
+
+### 一、口播成片后半段静音（v2.162）/ Second half of the film goes silent
+
+**现象 / Symptom**：一条 10s 的 clip，前半有人声、后半安静。实测 `silencedetect` 给出 `silence_start: 5.954625`，与「音频段 5.95s、画面 10s」严丝合缝。
+
+**根因（三处口径叠加，不是音频坏了）/ Root cause**：
+
+1. TTS 只合成 29.98s 台词，工作流却是 5 个分镜 × `duration=10`（共 50s）；
+2. 后端把台词按时长分给前面几段，并把多出来的段自动置 `render_enabled=False`，但切分时总时长仍把这些已关闭段算进去 → 比率虚高到 1.77x，触发「等分」兜底，台词被切成 5×5.95s；
+3. 渲染端仍按 `duration=10` 推导 243 帧 → 每段音频只够铺 5.95s，剩下 4s 用零填充 → 成片后半静音。
+
+**现在怎么用 / How to use it**（默认已开启，无需任何设置）：
+
+- 分镜 `duration` 可以照旧写你想要的 10s，**不必**手工对齐台词长度；
+- 台词明显短于分镜总时长（>1.3x）时，台词会被**按帧网格均分到全部分镜**，并自动重新启用被关掉的段 —— 画面一个都不丢，代价是每段变短（本例 5.88/5.67/5.67/5.67/7.08s）；
+- 台词长于分镜总时长时，前面各段保持整帧，多出来的时长由**末段**吸收；
+- 你在卡片里填的 `duration` 只是模板：渲染期间临时改小，**渲染结束会自动还原**，不会把你的模板永久改掉。
+
+**日志核对 / Check the log**（两条都在 = 生效）：
+
+```
+[H3 LipSync] v2.162 CLIP总时长(...) > 音频总时长(...): 按 17 帧网格均分到 5 段, 视频段长锁定为音频段长...
+[H3 LipSync] v2.162 段时长已写回 clips (5 段): 1:10.00->5.88s, 2:10.00->5.67s, ...
+```
+
+成片可用 `ffmpeg -i out.mp4 -af silencedetect=noise=-45dB:d=0.3 -f null -` 复核，正常情况下除片尾外不应再出现长静音段。
+
+**回滚 / Rollback**：`BSAI_H3_LIP_SYNC_VIDEO=0`（只切音频、不改段长的旧口径）。
+
+### 二、Tela 档口型对不上（v2.161）/ Tela lip-sync mismatch
+
+**根因**：Tela 一采缺省按 `--audio generate` 走，引擎会**自己造一条对白音轨**，视频口型跟着那条假音轨动；工厂随后只把音频行换成你的 lip_voice → 声音对、口型错。二采 3 步 denoise 0.20 只能在既成口型上微调，改不了台词。
+
+**现在怎么用 / How to use it**：选 `BSAI Tela 3-step Dual-Pass (Tela engine)` 档、分镜挂上 `lip_voice` 即可，一采会自动把本段 lip 波形作为 `forced` 音轨喂给引擎，并按帧数严格对齐样本数。口型锁选项保持推荐的 `Lock lip-sync (recommended)`。
+
+**日志核对**：`[H3 Tela] 1采强制音频 = lip_voice (10.12s @ forced, 覆盖 243 帧 ≈ 10.12s)`。
+
+**注意**：若日志出现「引擎拒绝 forced，本段回退 generate」并标注口型不同步，说明音轨格式被引擎拒绝 —— 优先检查 lip_voice 是否为 1~2 声道、采样率是否正常（引擎要求单/双声道）。
+
+**回滚 / Rollback**：`BSAI_TELA_FORCE_LIP_AUDIO=0`。
+
+### 三、预设 1 从 clip2 起段首掉画质（v2.160）/ Clip-head quality drop from clip 2
+
+**根因**：一采段头锁行是 **1x 内容**（34×60），二采 latent 已经是 **2x**（68×120），二采又按同样行数 `noise_mask=0` 锁死不重绘 → 段首是「1x 放大块 + 上下叠影」，约 9 帧后突然变清晰。clip1 没有段头锁，所以天然干净、问题只在 clip2+ 出现。
+
+**现在怎么用 / How to use it**：默认已修，无需操作。段头锁**行数与位置完全不变**（连续性不掉），只是内容换成上一段真实的 2x 尾 latent；缓存缺失或形状不符时自动回退旧行为，不会打崩渲染。
+
+**日志核对**：`v14.240 非分块二采段头锁 keep: 段头 N 行锁定为上一段 2x 尾 latent(v2.160 高清源)`。
+
+**回滚 / Rollback**：`BSAI_H3_HEAD_LOCK_SRC=off`。
+
+### 四、竖版被扳成横版（v2.159）/ Portrait forced to landscape
+
+**根因**：`BSAI_H3_REFINE_TARGET=1920x1088` 是常驻的用户级环境变量（原本给参考工作流 #606 写死横版用），二采的「显式目标尺寸直通」分支无条件吃它，用户选 9:16 也照样出横版。
+
+**现在怎么用 / How to use it**：什么都不用改。显式目标尺寸只在**与用户画布朝向冲突**时转置（面积、像素预算、二采倍率 2.000 全部不变），同朝向的横版工作流行为完全不变；收尾还有一层朝向一致性总兜底。
+
+**日志核对**：`v2.159 显式目标尺寸与用户画布朝向冲突: ... -> ...`；若触发兜底会打印 `v2.159 ⚠️ 管线输出画布与用户朝向冲突: ...`。
+
+### 五、时间分块全局屏蔽（2026-12-10）/ Temporal chunking globally disabled
+
+**现状**：所有渲染档位默认禁用时间分块，快捷条上**没有** TmChunk 按钮。入口处强制 `temp_chunk_enable=False` / `temporal_chunk_tokens=0`，`plan_temporal_segments()` 恒返回单段，3D Latent 超清的 chunk_length 一并失效。
+
+**唯一闸门**：`bsai_feature_guard.py` 的 `TEMPORAL_CHUNK_DISABLED = True`。**恢复**需要同时把 `web/extender.js` 的 `BSAI_TEMPORAL_CHUNK_OFF` 改为 `false`，然后重启 ComfyUI。
+
+### 六、PIPE 总开关与预设 1–4 的关系（v14.422 / v14.545）/ PIPE master switch vs presets
+
+**PIPE OFF**：所有配方档（预设 1–4 写入的 render_pipeline、FastH3 Omni 单采、直播带货、Recast、Remix、Viggle、Rhythm 等）**全部旁路不生效**，只剩参数区手动 1采/2采 参数照常工作，日志打印 `v14.423 配方旁路(渲染管线总开关=关)`。
+
+**预设 1–4 快捷按钮**：**故意不进门控**（v14.545 设计）—— PIPE OFF 时点它仍会一键写入配方并把 PIPE 自动切回 ON。也就是说「预设按钮」= 想用配方；「PIPE OFF + 手动参数」= 完全自己配。
+
+### 七、重启与验收清单 / Restart & acceptance checklist
+
+1. 这批改动都在 Python 侧（`extender.py` / `tela_engine.py` / `bsai_feature_guard.py`），**必须重启 ComfyUI 进程**才生效；只有 `web/*.js` 可以只刷新页面。重启前确认其它端口没有正在跑的渲染。
+2. 重渲一条对口型/口播片，先在日志里找齐上面各条 `v2.162` / `v2.161` / `v14.240` / `v2.159` 标记。
+3. 成片用 `silencedetect` 查后半段静音，用逐帧口部运动能量对音频包络做互相关查口型（`ncc@0` 应在 0.3 以上；只有 0.0x 说明压根没被音频驱动）。
+4. 竖向工作流顺手确认成片分辨率与工作流选择的宽高比一致（9:16 就应是 1088×1920，而不是 1920×1088）。
+
+---
 
 ## 渲染管道速查与画质/速度最佳设置 / Render Pipeline Guide
 
@@ -123,6 +219,15 @@
 | `face_lock_mode` | auto | auto |
 | `block_cache` / `cache_dit` | off（画质） | on（速度） |
 | `semantic_bridge_enable` | 按需（增强指令遵循） | off |
+
+**这批修复引入的回滚开关 / Rollback switches (v2.159–v2.162)**：
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `BSAI_H3_LIP_SYNC_VIDEO` | `1` | `0` = 回滚 v2.162（只切音频不改段长，会出现段尾补零静音） |
+| `BSAI_TELA_FORCE_LIP_AUDIO` | `1` | `0` = 回滚 v2.161（Tela 一采回到 `generate`，口型重新对不上） |
+| `BSAI_H3_HEAD_LOCK_SRC` | `2x` | `off` = 回滚 v2.160（二采段头用回 1x 放大块，预设 1 的 clip2+ 段首会再劣化） |
+| `TEMPORAL_CHUNK_DISABLED`（`bsai_feature_guard.py`） | `True` | 时间分块总闸，改 `False` 并同步 `BSAI_TEMPORAL_CHUNK_OFF=false` 后重启才恢复 |
 
 ### 六、按场景一键选 / Pick by Scenario
 
@@ -565,6 +670,8 @@ output/H3_transparent_video/<时间戳>_h3_transparent/
 > # 👉 [打开 CHANGELOG.md](./CHANGELOG.md)
 >
 > All version notes (v2.67 → v1.0, bilingual) live on the dedicated changelog page.
+>
+> **当前版本 / Current: v2.162**（口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向四项根治，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
 
 ---
 
