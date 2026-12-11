@@ -27,6 +27,7 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.175** | 12-11 | 脚本里没写字幕，但还想让字跟着歌/口播走；自动提取的字又没法改 | 没人写字幕时 demucs 分离人声 + whisper large-v3 自动提词，先落 `output/bsai_subtitles/extender_<节点号>.srt` 再上屏；改这份 SRT 重跑即生效，不再跑 ASR |
 | **v2.174** | 12-11 | `BSAI H3 Final Decode & Export` 出片要 **6:18.2s**，改一个字等一轮 | 新增 `merge_mode`，默认 `fast` 直接复用渲染阶段已拼好、已烧字幕的 `preview.mp4`，零重编码 copy 出片（实测 **0.059s**，与预览 MD5 一致）；校验不过自动回退 `quality` 重编码 |
 | **v2.173** | 12-11 | 插件根目录挂着一个删不掉、截断不了的 `_crash_faulthandler.log` | 崩溃日志改写到 `logs/`，启动时把遗留文件并入后删除 |
 | **v2.172** | 12-11 | IndexTTS 节点被 Ctrl+B 旁路后报 `'IndexTTSBridge' object is not subscriptable` | lip_audio/lip_voice 入口先校验类型，直接说清哪个端口收到什么、怎么修 |
@@ -211,6 +212,21 @@ Captions are laid out before burning: one line if it fits, otherwise 2–3 lines
 | `BSAI_H3_SUBTITLE_MIN_CUE` | 单条最短显示，默认 0.45s / minimum cue length |
 | `BSAI_H3_SUBTITLE_SCALE` | 字号系数，默认 1/544 / font scale factor |
 | `BSAI_H3_SUBTITLE_ROUTE=legacy` | 退回 v2.169 的"停顿/呼吸点二选一"路由 / legacy router |
+
+#### 没写字幕时：自动提词出稿（v2.175）/ No script text? Auto-transcribe a draft
+
+卡片 Subtitle 与提示词字幕块**都为空**时才触发，有文案时优先级完全不变。
+
+链路：`lip_audio` → demucs `htdemucs` 分离人声 → whisper `large-v3` 转写（自带段级时间戳）→ 草稿 SRT + 当轮直接上屏。
+
+- 草稿位置：`<ComfyUI>/output/bsai_subtitles/extender_<节点号>.srt`。**用记事本/剪映/Premiere 改这份文件，下次渲染就按它上屏，不再跑 ASR**（实测 0.01s）。
+- 想重新提词：删掉该 srt，或设 `BSAI_H3_SUBTITLE_ASR_REDO=1`。
+- 实测（40s 音频，5090）：demucs 加载 0.5s + 分离 1.7s + whisper 加载 8.3s + 转写 3.4s ≈ **15.7s**；248s 整首歌约 40s。
+- ASR 必然有错字，别当成品：先自动出稿、再人工改 SRT 定稿。实测样本「天地多辽阔」被识别成「地多辽阔」。
+- 开关：`BSAI_H3_SUBTITLE_ASR=0` 关、`_ASR_SPLIT=0` 跳过人声分离、`_ASR_MODEL`、`_ASR_DEVICE=cpu`、`_ASR_LANG`、`_ASR_DIR`、`_ASR_REDO=1`。
+- 显存：demucs 约 1.5GB + whisper 约 3GB，先后跑、跑完即释放；只在渲染结束（Tela 子进程退出）后的字幕阶段执行。
+
+English: triggered only when both the card Subtitle and the global subtitle block are empty. `lip_audio` → demucs `htdemucs` vocal separation → whisper `large-v3` (segment timestamps) → draft SRT plus immediate burn-in. Edit `output/bsai_subtitles/extender_<node>.srt` and the next render uses it instead of re-running ASR. Measured 15.7s for 40s of audio. ASR always has typos — treat the SRT as a draft to correct, not a final cut.
 
 ### 八、重启与验收清单 / Restart & acceptance checklist
 

@@ -7,6 +7,32 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.175 (2026-12-11) 自动提词：没文案时从人声出字幕草稿（SRT 可手改）
+
+用户诉求：分镜脚本没写字幕时，能不能直接从歌曲/口播的人声里把字提出来上屏；而且**提出来要能手动改**。
+
+新增模块 `bsai_h3_subtitle_asr.py`，挂在字幕轴链路的最前端：卡片 Subtitle 和全局提示词字幕块**都为空**时才触发，有文案时优先级完全不变。
+
+链路（实测《走过世界每个角落》60–100s）：
+
+- `lip_audio` / `lip_voice` 波形 → demucs `htdemucs` 分离人声（唱歌必须分离）→ whisper `large-v3` 转写（自带段级时间戳）。
+- 结果先落一份 SRT 草稿：`<ComfyUI>/output/bsai_subtitles/extender_<节点号>.srt`，同时按草稿上屏，本轮回放就能看到效果。
+- **下次渲染检测到这份 SRT 就直接按它的时间与文本上屏，不再跑 ASR**（实测 0.01s）。改 srt 就是改字幕 —— 记事本、剪映、Premiere 都能改，不用动脚本。
+- 想重新提词：删掉该 srt，或设 `BSAI_H3_SUBTITLE_ASR_REDO=1`。
+
+实测数据（40s 音频，RTX 5090）：demucs 加载 0.5s + 分离 1.7s + whisper 加载 8.3s + 转写 3.4s = **15.7s**；二次走 SRT 0.01s。
+
+两个踩坑已固化成代码：
+
+- htdemucs 输入必须是双声道，单声道要复制成 `(1,2,N)`，否则第一层卷积直接报 channel 不匹配。
+- `demucs.get_model()` 默认会去 huggingface 拉 `htdemucs.yaml` 元数据，断网机上白等 156s（5×8s 重试）。现在只在加载瞬间打开 `HF_HUB_OFFLINE`/`TRANSFORMERS_OFFLINE`，读完立刻还原，不影响其它需要联网的节点。
+
+开关（都在环境变量里，不动工作流）：`BSAI_H3_SUBTITLE_ASR=0` 关闭（默认 1）、`..._ASR_SPLIT=0` 跳过人声分离、`..._ASR_MODEL` 换模型、`..._ASR_DEVICE=cpu`、`..._ASR_LANG`、`..._ASR_DIR` 改草稿目录、`..._ASR_REDO=1` 强制重提。
+
+注意：ASR 一定有错字（本轮实测「天地多辽阔」→「地多辽阔」、「再黑的夜也不寂寞」→「在黑的夜夜不寂寞」），所以定稿流程是**先自动出稿、再人工改 SRT**，不是全自动封版。
+
+English: when neither card subtitles nor the global prompt subtitle block is present, the new `bsai_h3_subtitle_asr.py` transcribes the lip audio: demucs `htdemucs` vocal separation → whisper `large-v3` (segment timestamps included). A draft SRT is written to `output/bsai_subtitles/extender_<node>.srt` and burned immediately; **the next render reads that SRT instead of running ASR again** (0.01s), so editing the SRT is how you edit the subtitles. Measured on 40s of audio: 0.5s demucs load + 1.7s separation + 8.3s whisper load + 3.4s transcription = 15.7s. Two traps are now handled in code: htdemucs requires stereo input, and `get_model()` otherwise blocks for 156s trying to fetch `htdemucs.yaml` from HuggingFace on an offline machine. Switches: `BSAI_H3_SUBTITLE_ASR`, `_ASR_SPLIT`, `_ASR_MODEL`, `_ASR_DEVICE`, `_ASR_LANG`, `_ASR_DIR`, `_ASR_REDO`. ASR always has typos, so the intended flow is draft-then-edit, not fully automatic.
+
 ### v2.174 (2026-12-11) 极速无损合并：Final Decode 6:18 → 0.06s / fast lossless merge
 
 用户实测 `BSAI H3 Final Decode & Export` 耗时 6:18.2s（1088×1920 / 753 帧 / 4 段），要求"极速无损合并"。定位结果：渲染阶段（Extender / clip_by_clip）早就把整条成片拼好了 —— `chain_<owner>.preview.mp4`，逐段 `-c:v copy` 拼接、PCM 音频链重建、字幕已按当前开关烧好；而 full_batch 路径又把这条成片用「VAE pair 解码 + libx264 重编码」重算了一遍，6 分钟基本全花在这个重复劳动上。

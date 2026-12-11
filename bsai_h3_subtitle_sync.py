@@ -815,10 +815,13 @@ def _mono(seg):
 
 # ── 主入口 ──────────────────────────────────────────────────────────────
 
-def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
+def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None,
+         asr_key=None):
     """构建字幕 cue 计划。
 
     enable=None 时按环境变量裁决（旧调用）；extender 现在显式传开关值。
+    asr_key: 本次渲染的稳定标识(extender 传 owner), 用于定位
+             output/bsai_subtitles/<asr_key>.srt —— 没文案时的自动提词草稿。
     返回 dict 或 None：
       {"mode", "lines", "cues": [[(s,e,text)]...], "film_cues": [(idx,s,e,text)]}
     """
@@ -869,6 +872,33 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
         if lines:
             mode = "global"
             source = "全局提示词字幕块"
+    _asr_cues = []
+    if not lines and asr_key:
+        # v2.175: 卡片和提示词都没写字幕时, 从人声里自动提词(用户诉求:
+        # "分镜脚本没提供字幕, 能不能通过歌曲人声自动提取上屏").
+        # 先看 output/bsai_subtitles/<key>.srt, 有就按这份(用户手改过的)上屏,
+        # 没有才跑 demucs + whisper 出草稿并落 SRT。
+        try:
+            from . import bsai_h3_subtitle_asr as subtitle_asr
+        except Exception:
+            try:
+                import bsai_h3_subtitle_asr as subtitle_asr
+            except Exception:
+                subtitle_asr = None
+        if subtitle_asr is not None:
+            try:
+                _asr_cues, _asr_src = subtitle_asr.cues_for(
+                    asr_key, wav, sr, film_dur=film_dur)
+            except Exception as _asr_e:
+                _asr_cues, _asr_src = [], "异常: %s" % _asr_e
+                print("[H3 Subtitle ASR] 自动提词失败(不影响出片): "
+                      "%s: %s" % (type(_asr_e).__name__, _asr_e))
+            if _asr_cues:
+                mode = "asr"
+                source = _asr_src
+                lines = [t for (_a, _b, t) in _asr_cues]
+        else:
+            print("[H3 Subtitle ASR] 模块未加载(bsai_h3_subtitle_asr), 跳过自动提词")
     if not lines:
         print("[H3 Subtitle] v2.163 口播字幕轴: 没有可用文案(卡片/提示词都空), 保留静态字幕")
         return None
@@ -877,8 +907,10 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
     film_cues = []
     _stats = {}
 
-    if mode == "global":
-        g = align_lines(lines, spans, film_dur, stats=_stats, env=_env, env_hop=_env_hop)
+    if mode in ("global", "asr"):
+        g = (align_lines(lines, spans, film_dur, stats=_stats, env=_env,
+                         env_hop=_env_hop)
+             if mode == "global" else list(_asr_cues))
         # v2.171: 每条 cue 只归属一段（按句中点），不再"跨段两段都烧"。
         # 旧逻辑把跨段句在上一段尾部烧一次、下一段开头再烧一次 —— 连续播放时
         # 就是同一句字幕连着出现两遍、和口型完全对不上，这是"全部错位"的主因之一。
