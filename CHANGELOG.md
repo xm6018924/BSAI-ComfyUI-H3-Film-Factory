@@ -4,6 +4,16 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.172 (2026-12-11) 音频端口类型前置校验 / clearer error for non-AUDIO on lip ports
+
+实况：IndexTTS 的 Loader / Synthesis 被 Ctrl+B 旁路后，`INDEX_TTS_MODEL` 沿 bypass 直通链路灌进 AUDIO 口，一路跑到切段处才抛 `TypeError: 'IndexTTSBridge' object is not subscriptable` —— 堆栈里既看不出是哪个端口，也没说怎么修。
+
+- `extend()` 入口对 `lip_audio` / `lip_voice` 做类型前置校验：非 dict 且没有 `waveform`/`sample_rate` 属性时，直接报出**端口名 + 对象类型 + 两种修法**；"长得像 AUDIO 的对象"自动转成标准 dict。
+- `_split_lip_audio_by_clips()` 增加同语义兜底，避免其它调用点再吃哑巴亏。
+- 无行为变更：正常传入 AUDIO dict 时链路完全不变。
+
+English: when the IndexTTS Loader/Synthesis nodes are bypassed (Ctrl+B), `INDEX_TTS_MODEL` propagates through the bypass link into an AUDIO port and only blows up deep inside the slicer. Both entry points now validate the type up front and report the port name, the offending object, and the two fixes; AUDIO-like objects (`.waveform` / `.sample_rate`) are adapted silently. No behavior change for valid AUDIO input.
+
 ### v2.171 (2026-12-11) 字幕与口型错位根治 / subtitle-vs-lip-sync misalignment fixed
 
 用户实测"字幕与口型完全没对上、全部错位"。用真实素材复算，定位到两个硬缺陷。

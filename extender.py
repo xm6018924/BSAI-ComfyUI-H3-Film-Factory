@@ -2721,6 +2721,18 @@ def _split_lip_audio_by_clips(lip_audio, clips, fps=24.0, context_frames=0,
     if lip_audio is None:
         return [None] * len(clips)
 
+    # v2.172: 兜底 —— 别处调用也可能拿到非 dict；报清楚而不是 not subscriptable
+    if not isinstance(lip_audio, dict):
+        if hasattr(lip_audio, "waveform") and hasattr(lip_audio, "sample_rate"):
+            lip_audio = {"waveform": lip_audio.waveform,
+                         "sample_rate": int(lip_audio.sample_rate)}
+        else:
+            raise TypeError(
+                "lip_audio 应为 AUDIO dict {waveform, sample_rate}，实际收到 "
+                f"{type(lip_audio).__name__} —— 通常是上游 IndexTTS 的 Loader/"
+                "Synthesis 被旁路把模型对象直通了，请恢复该节点或改接音频输出"
+            )
+
     waveform = lip_audio["waveform"]
     sr = int(lip_audio["sample_rate"])
     total_samples = int(waveform.shape[-1])
@@ -19594,6 +19606,33 @@ class BSAIH3FilmFactory:
         #   1) 取消模型自己生成音频  2) 直接用 lip_voice 外部音频驱动对口型。
         # 实现: lip_voice 非 None 时重赋值 lip_audio → 下方切段/AV latent注入/
         # 提示词净化/音频锁定/输出混音替换全链路自动复用, 无需复制代码。
+        _lip_voice = kwargs.get("lip_voice")
+        # ── v2.172 音频端口类型前置校验 ────────────────────────────────────
+        # 实况：IndexTTS 的 Loader / Synthesis 被 Ctrl+B 旁路后，INDEX_TTS_MODEL
+        # 会沿 bypass 直通链路灌进 AUDIO 口，一直跑到切段处才抛
+        # "TypeError: 'IndexTTSBridge' object is not subscriptable" —— 堆栈里
+        # 看不出是哪个端口、也没说怎么修。这里提前拦，报清楚端口名 + 对象类
+        # 型 + 修法；顺带兼容"长得像 AUDIO 的对象"（有 waveform/sample_rate 属性）。
+        for _k in ("lip_audio", "lip_voice"):
+            _v = kwargs.get(_k)
+            if _v is None or isinstance(_v, dict):
+                continue
+            if hasattr(_v, "waveform") and hasattr(_v, "sample_rate"):
+                kwargs[_k] = {"waveform": _v.waveform,
+                              "sample_rate": int(_v.sample_rate)}
+                print(f"[H3 LipSync] {_k} 收到 {type(_v).__name__}，"
+                      "已按 waveform/sample_rate 属性转换为 AUDIO")
+                continue
+            raise TypeError(
+                f"[H3 LipSync] {_k} 端口收到的是 {type(_v).__name__} 对象，"
+                "不是 ComfyUI AUDIO。最常见原因：上游 IndexTTS 的 Loader 或 "
+                "Synthesis 节点被 Ctrl+B 旁路了（节点变紫/灰），INDEX_TTS_MODEL "
+                f"沿 bypass 直通灌进了 {_k}。修法二选一：① 在 {_k} 上游那两个 "
+                "IndexTTS 节点上各按一次 Ctrl+B 恢复；② 把 "
+                f"{_k} 改接到已经合成好的音频（IndexTTS Synthesis 的 audio 输出 / "
+                "LoadAudio / SaveAudio 的 audio 输出）。"
+            )
+        lip_audio = kwargs.get("lip_audio")
         _lip_voice = kwargs.get("lip_voice")
         # ── v14.336 视频替换档: 外部音频驱动口型（lip_audio / lip_voice）与本档
         #    "锁定源视频原声"互斥，必须在这里（两个变量都已绑定、下方 LipSync
