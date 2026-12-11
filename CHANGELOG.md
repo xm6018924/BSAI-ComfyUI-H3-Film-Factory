@@ -4,6 +4,16 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.173 (2026-12-11) 崩溃日志归位 logs/ / crash log moved out of plugin root
+
+`__init__.py` 的 faulthandler 一直把 `_crash_faulthandler.log` 直接写在插件根目录。跑久了根目录会挂一个几十上百 KB 的运行日志；更麻烦的是它被运行中的进程独占，想删删不掉、想截断也截断不了（实测 `Remove-Item` 与 `WriteAllText` 双双被拒）。
+
+- 写入位置改为 `<插件>/logs/_crash_faulthandler.log`，目录自动创建。
+- 启动瞬间（旧进程已退出、句柄已释放）把根目录遗留文件的内容并入新日志，然后删除该遗留文件；删不掉时打印一行原因，不再静默。
+- 崩溃栈落盘能力不变，仍是进程崩溃时 Python 栈必落盘。
+
+English: the faulthandler log lived in the plugin root and was held exclusively by the running process, so it could be neither deleted nor truncated. It now goes to `<plugin>/logs/_crash_faulthandler.log`; on startup the legacy root file is merged into the new log and removed (with a printed reason if it still cannot be removed). Crash-stack capture is unchanged.
+
 ### v2.172 (2026-12-11) 音频端口类型前置校验 / clearer error for non-AUDIO on lip ports
 
 实况：IndexTTS 的 Loader / Synthesis 被 Ctrl+B 旁路后，`INDEX_TTS_MODEL` 沿 bypass 直通链路灌进 AUDIO 口，一路跑到切段处才抛 `TypeError: 'IndexTTSBridge' object is not subscriptable` —— 堆栈里既看不出是哪个端口，也没说怎么修。

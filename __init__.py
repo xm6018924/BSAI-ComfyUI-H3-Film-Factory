@@ -18,15 +18,38 @@ Film Factory nodes (new):
   - BSAI_VideoCombiner/AudioCombiner: Media combining
 """
 
-# === 崩溃栈自动落盘（v14.155 诊断）===
+# === 崩溃栈自动落盘（v14.155 诊断 / v2.173 归位 logs/）===
 # torch 2.13.0+cu130 原生层偶发 access violation（torch_cpu.dll read@0x0，
 # WER 记录同族崩溃 50+ 次）。控制台窗口易被误关导致 faulthandler 堆栈丢失，
-# 改为直接写插件目录日志文件：进程崩溃时 Python 栈必落盘，不再依赖控制台。
+# 改为直接写文件：进程崩溃时 Python 栈必落盘，不再依赖控制台。
+# v2.173: 原来直接写在插件根目录，跑久了根目录堆一个 _crash_faulthandler.log，
+# 而且文件被运行中的进程独占，想清理时既删不掉也截断不了。改到 logs/ 子目录；
+# 启动时把根目录遗留的那份内容并入新日志后删除（此刻旧进程已退出，句柄已释放）。
 try:
     import faulthandler as _fh, os as _os, datetime as _dt
-    _crash_log = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
-                               "_crash_faulthandler.log")
+    _root_dir = _os.path.dirname(_os.path.abspath(__file__))
+    _log_dir = _os.path.join(_root_dir, "logs")
+    _os.makedirs(_log_dir, exist_ok=True)
+    _crash_log = _os.path.join(_log_dir, "_crash_faulthandler.log")
+    _legacy_log = _os.path.join(_root_dir, "_crash_faulthandler.log")
+    _legacy_text = ""
+    if _os.path.isfile(_legacy_log) and _os.path.abspath(_legacy_log) != _os.path.abspath(_crash_log):
+        try:
+            with open(_legacy_log, "r", buffering=1, encoding="utf-8", errors="replace") as _lf:
+                _legacy_text = _lf.read()
+        except Exception:
+            _legacy_text = ""
     _crash_fp = open(_crash_log, "a", buffering=1, encoding="utf-8", errors="replace")
+    if _legacy_text.strip():
+        _crash_fp.write("\n===== 旧位置 _crash_faulthandler.log 并入开始 =====\n")
+        _crash_fp.write(_legacy_text)
+        _crash_fp.write("\n===== 旧位置内容结束 =====\n")
+    if _os.path.isfile(_legacy_log) and _os.path.abspath(_legacy_log) != _os.path.abspath(_crash_log):
+        try:
+            _os.remove(_legacy_log)
+            print("[H3 Film Factory] 已清理插件根目录遗留 _crash_faulthandler.log（内容并入 logs/）")
+        except Exception as _le:
+            print(f"[H3 Film Factory] 遗留 _crash_faulthandler.log 清理失败（仍被占用）: {_le}")
     _crash_fp.write(f"\n===== faulthandler armed {_dt.datetime.now():%Y-%m-%d %H:%M:%S} =====\n")
     if _fh.is_enabled():
         _fh.disable()
