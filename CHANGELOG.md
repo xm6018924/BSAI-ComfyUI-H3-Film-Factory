@@ -4,6 +4,21 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.170 (2026-12-11) 长句字幕超宽被裁 / long-line captions clipped on both sides
+
+真实渲染片（1088×1920，默认字号 24）抽帧发现：超过约 12 个全角字的一句字幕，文字宽度超过画面宽度。
+
+1. **根因**：`drawtext` 的 `x=(w-text_w)/2`，当 `text_w > w` 时算出负数，左右两侧同时被推到画外。默认字号 24 按 `/544` 基准在 1920 高上是 85px，16 个全角字 = 1360px > 1088，于是"可真正能落地的…"变成"真正能落地的…"，句号贴边。
+2. **改法**：新增 `_fit_lines()` / `_wrap_em()`，把"一句字幕"排进画面 90% 宽内：
+   - 先按原字号判能否单行；放不下依次按 2 行、3 行反算字号，**字号只缩不放**（2 行不低于原字号 72%；到 3 行不再设下限，宁可缩小也不堆成 5 行压住画面）。
+   - 折行优先断在标点后，标点不放到行首（允许悬挂 1 字宽）；断点用不满本行 80% 宽时改硬断，避免短行浪费；末行只剩一两个字时并回上一行。
+   - 最后按实际像素宽收敛（最多 3 轮），任何一行都不会超出画面。
+3. **覆盖全部四条烧录路径**：`burn_file`（整段静态字）、`burn_cues`（逐句 cue）、`burn_timeline` 的 cue 分支与静态分支，统一走 `_fit_lines`。
+4. **附带健壮性**：`_ff_color` 兼容 `#RRGGBB` / `#RRGGBBAA` / `(r,g,b)` 三种写法（手工改 `clips_json` 的颜色不会再让整段字幕抛异常）；异常日志补打印 traceback 末 3 行，便于现场定位。
+5. **实测**：1088×1920 黑底样片烧 5 条 cue（16 / 38 / 29 / 29 / 24 字），全部落在 2~3 行、实际行宽 ≤975px；抽帧确认"每年，几百个新模型在刷新想象。"两行居中完整、左右无裁切。
+
+English: `drawtext`'s centered `x=(w-text_w)/2` goes negative once a caption is wider than the frame, clipping both sides. Captions are now laid out by `_fit_lines()`: single line if it fits, otherwise 2–3 lines with the font scaled down (never up; 2-line floor is 72% of the configured size), breaking after punctuation, keeping punctuation off line starts, and folding a lone trailing character back. Applied to all four burn paths (static clip text, per-sentence cues, timeline cue/static). `_ff_color` also accepts `#RRGGBB` / `#RRGGBBAA` strings now.
+
 ### v2.169 (2026-12-11) 分流判据、吸附半径、末句长挂三处根治 / routing, snap radius and trailing-cue fixes
 
 用用户真实的 55s 口播（`55秒口播待测试.flac`）和 60s 带伴奏歌曲（周笔畅《走过世界每个角落》）做实测，发现 v2.164~v2.168 三处会让字幕"看起来没同步"的缺陷。

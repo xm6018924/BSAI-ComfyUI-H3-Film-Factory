@@ -24,6 +24,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import traceback
 from pathlib import Path
 
 _LOCK = threading.Lock()
@@ -90,8 +91,28 @@ def _hex_color(value, default=(255, 255, 255)):
 
 
 def _ff_color(rgb, alpha=None):
-    r, g, b = rgb
-    txt = "0x%02X%02X%02X" % (r, g, b)
+    # 兼容 "#RRGGBB"/"#RRGGBBAA"/"RRGGBB" 字符串（clips_json 手写颜色时不至于整段字幕崩掉）
+    if isinstance(rgb, str):
+        s = rgb.strip().lstrip("#")
+        if len(s) == 8:
+            try:
+                if alpha is None:
+                    alpha = int(s[6:8], 16) / 255.0
+            except Exception:
+                pass
+            s = s[:6]
+        if len(s) == 6:
+            try:
+                rgb = (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+            except Exception:
+                rgb = (255, 255, 255)
+        else:
+            rgb = (255, 255, 255)
+    try:
+        r, g, b = list(rgb)[:3]
+    except Exception:
+        r, g, b = 255, 255, 255
+    txt = "0x%02X%02X%02X" % (int(r), int(g), int(b))
     if alpha is not None:
         txt += "@%.3f" % float(alpha)
     return txt
@@ -323,6 +344,101 @@ def _px_size(cfg, height):
     return max(10, int(round(base * float(height) * scale)))
 
 
+def _em_width(ch):
+    o = ord(ch)
+    if 0x20 <= o <= 0x7E:
+        return 0.55
+    return 1.0
+
+
+def _text_em(text):
+    return sum(_em_width(c) for c in str(text or ""))
+
+
+_CUT_PUNCT = "，。！？、；：,.!?;:）」』】"
+
+
+def _wrap_em(text, limit):
+    """按 em 宽度折行：中文可任意断，优先断在标点后，标点不单独起行。"""
+    lines, cur, curw = [], "", 0.0
+    for ch in text:
+        w = _em_width(ch)
+        # 标点允许"悬挂"最多 1 个字宽，避免句号/逗号被挤到单独一行又强行早断
+        over = bool(cur) and (curw + w > limit + (1.0 if ch in _CUT_PUNCT else 0.0))
+        if over:
+            cut = -1
+            for k in range(len(cur) - 1, -1, -1):
+                if cur[k] in _CUT_PUNCT:
+                    cut = k + 1
+                    break
+            # 断点必须至少用掉本行 80% 宽度，否则改用硬断，避免"短行浪费"
+            if cut >= 2 and cut < len(cur) and _text_em(cur[:cut]) >= limit * 0.80:
+                lines.append(cur[:cut])
+                cur = cur[cut:]
+                curw = _text_em(cur)
+            else:
+                lines.append(cur)
+                cur, curw = "", 0.0
+        cur += ch
+        curw += w
+    if cur:
+        lines.append(cur)
+    # 末行只剩一两个字（"能。"）时并回上一行，避免孤行
+    if len(lines) >= 2 and _text_em(lines[-1]) < 3.0:
+        merged = _text_em(lines[-2]) + _text_em(lines[-1])
+        if merged <= limit * 1.08:
+            lines[-2] += lines[-1]
+            lines.pop()
+    return lines or [text]
+
+
+def _fit_lines(text, cfg, width, height):
+    """按画宽把一句字幕排成 1~3 行（v2.170），返回 (px, 折行后的文本)。
+
+    病根：drawtext 的 `x=(w-text_w)/2` 在 text_w > w 时算成负数，左右同时被画外
+    裁掉 —— 实测 1088 宽、字号 24（/544 基准 = 85px）时，16 个全角字 = 1360px，
+    开头一两个字直接被切（成片里"可真正能落地的…"变成了"真正能落地的…"）。
+    做法：先按原字号看能否单行；否则依次按 2 行、3 行反算字号（字号只缩不放），
+    取第一个能装下的行数；折完逐行校验，仍有过宽再微缩。任何文案都落在画面 90% 宽内。
+    """
+    text = str(text or "")
+    if not text.strip() or not width:
+        return _px_size(cfg, height), text
+    px0 = _px_size(cfg, height)
+    max_w = float(width) * 0.90
+    total = _text_em(text)
+    if total * px0 <= max_w:
+        return px0, text
+    px, lines = px0, _wrap_em(text, max_w / float(px0))
+    # 字号下限：2 行不低于 72%；到 3 行时不再设下限（宁缩小也别堆成 5 行压画面）
+    for rows, min_ratio in ((2, 0.72), (3, 0.0)):
+        need = total / float(rows)
+        # ×0.97 留出标点悬挂余量，避免"恰好卡在边界"多折一行
+        cand = max(10, int(max_w / need * 0.97)) if need > 0 else px0
+        cand = min(px0, cand)
+        if cand < px0 * min_ratio:
+            continue
+        # 均衡折行：每行目标宽度取"本行配额"，避免 11 字/5 字这种一头沉的排版
+        trial = _wrap_em(text, min(max_w / float(cand), need * 1.03))
+        if len(trial) > rows:
+            # 均衡配额装不下时不强求，退回按画宽贪心，取行数更少的那个
+            alt = _wrap_em(text, max_w / float(cand))
+            if len(alt) < len(trial):
+                trial = alt
+        px, lines = cand, trial
+        if len(trial) <= rows:
+            break
+    limit = max_w / float(px)
+    # 收敛：任何一行像素宽超出 max_w 就继续微缩字号并重折（最多 3 轮）
+    for _ in range(3):
+        longest = max(_text_em(l) for l in lines) if lines else 0.0
+        if not longest or longest * px <= max_w * 0.99:
+            break
+        px = max(8, int(max_w / longest))
+        lines = _wrap_em(text, max_w / float(px))
+    return px, "\n".join(lines)
+
+
 def _probe_size(ffmpeg, path):
     """返回 (w, h)；探测失败返回 (None, None)。ffprobe 缺失时用 ffmpeg -i 兜底。"""
     probe = str(Path(ffmpeg).with_name("ffprobe.exe")) if ffmpeg else "ffprobe"
@@ -380,7 +496,8 @@ def burn_file(ffmpeg, path, cfg, crf=16, preset="medium", keep_audio=True):
         print(f"[H3 Subtitle] 跳过字幕: 找不到字体 {cfg.get('font')}")
         return False
 
-    px = _px_size(cfg, h)
+    # v2.170: 先按画宽折行，避免 text_w > w 时 x 变负、左右被裁
+    px, fitted = _fit_lines(cfg["text"], cfg, w, h)
     margin = max(8, int(round(h * 0.05)))
     border = int(cfg.get("box_width") or 2)
     boxborder = max(6, int(round(px * 0.25 + border * 2)))
@@ -389,7 +506,7 @@ def burn_file(ffmpeg, path, cfg, crf=16, preset="medium", keep_audio=True):
     txt_file = tmp_dir / "sub.txt"
     try:
         # 纯 UTF-8 无 BOM；drawtext + expansion=none 下 % 按字面处理
-        txt_file.write_text(str(cfg["text"]), encoding="utf-8")
+        txt_file.write_text(fitted, encoding="utf-8")
         out_file = tmp_dir / ("out" + path.suffix)
         vf = (
             "drawtext=fontfile='{font}':textfile='sub.txt':expansion=none"
@@ -475,9 +592,10 @@ def burn_cues(ffmpeg, path, cues, cfg, crf=16, preset="medium", keep_audio=True)
             if end - start <= 0.02 or not text.strip():
                 continue
             txt_name = "cue_%03d.txt" % n
-            (tmp_dir / txt_name).write_text(text, encoding="utf-8")
+            px, fitted = _fit_lines(text, cfg, w, h)
+            (tmp_dir / txt_name).write_text(fitted, encoding="utf-8")
             parts.append(
-                _filter_for(cfg, h, txt_name)
+                _filter_for(cfg, h, txt_name, px)
                 + ":enable='between(t,%.3f,%.3f)'" % (max(0.0, start), max(0.0, end))
             )
         if not parts:
@@ -503,7 +621,8 @@ def burn_cues(ffmpeg, path, cues, cfg, crf=16, preset="medium", keep_audio=True)
         print(f"[H3 Subtitle] v2.163 口播字幕已烧 {path.name}: {len(parts)} 条 cue")
         return True
     except Exception as e:
-        print(f"[H3 Subtitle] 口播字幕异常 {path.name}: {type(e).__name__}: {e}")
+        tb = traceback.format_exc().strip().splitlines()[-3:]
+        print(f"[H3 Subtitle] 口播字幕异常 {path.name}: {type(e).__name__}: {e} | " + " / ".join(tb))
         return False
     finally:
         try:
@@ -539,8 +658,8 @@ def burn_sequence(ffmpeg, paths, indices=None, **kw):
     return n
 
 
-def _filter_for(cfg, h, txt_name):
-    px = _px_size(cfg, h)
+def _filter_for(cfg, h, txt_name, px=None):
+    px = int(px) if px else _px_size(cfg, h)
     margin = max(8, int(round(h * 0.05)))
     border = int(cfg.get("box_width") or 2)
     boxborder = max(6, int(round(px * 0.25 + border * 2)))
@@ -592,9 +711,10 @@ def burn_timeline(ffmpeg, path, spans, crf=16, preset="medium", keep_audio=True)
                 if not cfg:
                     continue
                 txt_name = "cue_%03d.txt" % n
-                (tmp_dir / txt_name).write_text(str(text), encoding="utf-8")
+                px, fitted = _fit_lines(text, cfg, w, h)
+                (tmp_dir / txt_name).write_text(fitted, encoding="utf-8")
                 parts.append(
-                    _filter_for(cfg, h, txt_name)
+                    _filter_for(cfg, h, txt_name, px)
                     + ":enable='between(t,%.3f,%.3f)'" % (max(0.0, start), max(0.0, end))
                 )
             if parts:
@@ -605,9 +725,10 @@ def burn_timeline(ffmpeg, path, spans, crf=16, preset="medium", keep_audio=True)
             if not cfg:
                 continue
             txt_name = "sub_%02d.txt" % n
-            (tmp_dir / txt_name).write_text(str(cfg["text"]), encoding="utf-8")
+            px, fitted = _fit_lines(cfg["text"], cfg, w, h)
+            (tmp_dir / txt_name).write_text(fitted, encoding="utf-8")
             parts.append(
-                _filter_for(cfg, h, txt_name)
+                _filter_for(cfg, h, txt_name, px)
                 + ":enable='between(t,%.3f,%.3f)'" % (max(0.0, start), max(0.0, end))
             )
         if not parts:
