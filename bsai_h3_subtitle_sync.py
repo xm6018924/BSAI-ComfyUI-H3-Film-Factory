@@ -36,7 +36,15 @@ C. 卡片没写、但「全局提示词」里有 `……上屏字幕：` / `字�
 BSAI_H3_SUBTITLE_SYNC 环境变量保底：设了就以它为准（1/0），不设则听节点开关。
 BSAI_H3_SUBTITLE_MIN_CUE 单条字幕最短显示秒数（默认 0.45）。
 BSAI_H3_SUBTITLE_SNAP=0 关掉句界吸附（回到 v2.163 纯比例口径）。
-BSAI_H3_SUBTITLE_SNAP_TOL 句界离停顿多远以内才允许吸附（默认 1.5s）。
+BSAI_H3_SUBTITLE_SNAP_TOL 句界离停顿多远以内才允许吸附。不设时按句长自适应
+  = max(1.5, 0.5 × 句均发声时长)（v2.169；8 句 / 55s → 约 3.0s，固定 1.5s
+  在长素材上只吸得上 1/7）。
+
+口播 vs 歌曲（v2.169）
+--------------------
+不再只看"发声覆盖率"（连续口播能到 0.88，会被误判成歌）。现在数"句子级
+停顿里到底有没有能量"：停顿区间包络均值 ÷ 有声段 75 分位能量 ≤0.02 才算
+真静音。真静音停顿够每个句界用 → 口播停顿路径；不够 → 歌曲呼吸点路径。
 """
 
 from __future__ import annotations
@@ -240,6 +248,46 @@ def _silence_gaps(spans):
 
 
 
+def _quiet_gap_count(spans, env, hop, thresh=0.02, min_gap=0.30):
+    """句子级停顿里"真静音"的个数（v2.169）。返回 -1 = 没有包络可用。
+
+    只看停顿长度区分不了口播和带伴奏歌曲：歌里的间奏/换气也有 0.3s 以上的
+    空隙，但空隙里全是伴奏能量。所以拿包络在停顿区间的均值 ÷ 全片有声段的
+    75 分位能量，低于 thresh 才算真静音。
+
+    阈值 0.02 是实测标定的（2026-12-11）：纯口播 55s 样本 7 个句子级停顿
+    ratio 全部 ≤0.017（真人停顿接近数字静音），带伴奏歌曲 60s 样本 10 个
+    停顿 ratio 0.021~0.134（伴奏底噪始终在）。0.02 正好把两类分开。
+    """
+    if np is None or env is None or not hop:
+        return -1
+    n = len(env)
+    if n <= 1:
+        return -1
+    voiced = []
+    for s, e in spans:
+        a = max(0, int(s / hop))
+        b = min(n, int(e / hop) + 1)
+        if b > a:
+            voiced.append(float(np.mean(env[a:b])))
+    if not voiced:
+        return -1
+    ref = float(np.percentile(voiced, 75))
+    if ref <= 1e-6:
+        return -1
+    cnt = 0
+    for gs, ge in _silence_gaps(spans):
+        if ge - gs < min_gap:
+            continue
+        a = max(0, int(gs / hop))
+        b = min(n, int(ge / hop) + 1)
+        if b <= a:
+            continue
+        if float(np.mean(env[a:b])) <= thresh * ref:
+            cnt += 1
+    return cnt
+
+
 def _rms_env(wav, sr, hop=0.02, win=0.04):
     """整条音频的短时 RMS 包络（v2.168，给歌曲"呼吸点"吸附用）。"""
     if np is None or wav is None or not sr:
@@ -404,7 +452,11 @@ def _dip_boundaries(cues, env, hop, tol, min_cue):
     else:
         med = D / N
     _avg = D / max(1.0, float(N))
-    med = min(max(float(med), 0.5 * _avg), 3.0 * _avg)   # 中位节距夹到合理区间
+    # v2.169: 节距先验改用"按字数分配的期望句长"(_avg)，不再用候选谷间距中位数。
+    # 谷是每 ~0.7s 一个的密度（60s 歌里 84 个），中位间距被压到 6.5s，比真实
+    # 句长短一半 → 节距项反过来把 5 个句界全挤到前 33s、末句吞掉 27s。
+    med = _avg
+    med = min(max(float(med), 0.5 * _avg), 3.0 * _avg)
 
     def _at(x):
         lo, hi = 0, len(ts)
@@ -446,8 +498,20 @@ def _dip_boundaries(cues, env, hop, tol, min_cue):
                 dp[i][g] = best
                 bk[i][g] = at
 
-    g = min(range(G), key=lambda k: dp[N - 1][k])
-    if dp[N - 1][g] >= INF:
+    # v2.169: 终止代价要连"最后一段"一起算。原实现只给 N-1 个句界计代价，
+    # 末句从最后一个边界一路吃到片尾都不受罚 → 6 句 60s 歌里 5 个边界全挤在
+    # 前 33s，末句挂了 27s。这里把末段占比偏离字数占比的偏差计入终止代价。
+    _last_share = share[-1]
+    _end = float(cues[-1][1])
+    g, _best = -1, INF
+    for k in range(G):
+        if dp[N - 1][k] >= INF:
+            continue
+        _tail = (_end - ts[k]) / D
+        _c = dp[N - 1][k] + W * abs(_tail - _last_share)
+        if _c < _best:
+            _best, g = _c, k
+    if g < 0:
         return 0
     picked = []
     for i in range(N - 1, -1, -1):
@@ -556,17 +620,39 @@ def align_lines(lines, spans, duration, min_cue=None, stats=None, env=None, env_
     _snap_on = str(os.environ.get("BSAI_H3_SUBTITLE_SNAP", "1")).strip().lower() \
         not in ("0", "false", "off", "no", "")
     if _snap_on:
-        try:
-            _tol = float(os.environ.get("BSAI_H3_SUBTITLE_SNAP_TOL", "1.5"))
-        except Exception:
-            _tol = 1.5
+        _tol_raw = str(os.environ.get("BSAI_H3_SUBTITLE_SNAP_TOL", "")).strip()
+        if _tol_raw:
+            try:
+                _tol = float(_tol_raw)
+            except Exception:
+                _tol = 1.5
+        else:
+            # v2.169: 吸附半径按句长自适应。固定 1.5s 在长素材上不够用 ——
+            # 55s/8 句实测真停顿与比例句界差到 4.7s，7 个停顿只吸上 1 个，
+            # 等于没吸。取句均发声时长的一半做半径（8 句 ≈3.0s），既够追上
+            # 漂移，又不会跨到邻句的停顿上（单调 DP 本身已防乱序）。
+            _tol = max(1.5, 0.5 * (float(total) / max(1, len(cues))))
         _tol = max(0.15, _tol)
         # v2.168: 歌曲/带伴奏素材 → VAD 基本没有静音(覆盖率≈100%)，
         # 改吸"呼吸点"(包络局部谷)，而不是等一段真正的静音。
         _cov = (sum(e - s for s, e in spans) / float(duration)) if duration else 1.0
         _n = 0
         _mode = "pause"
-        if env is not None and _cov >= 0.80:
+        # v2.169: 分流判据从"覆盖率"改成"句子级停顿够不够用"。
+        # 55s 连续口播实测覆盖率 0.88（换气也算发声），旧判据 _cov>=0.80 会把
+        # 纯口播误判成带伴奏歌曲 → 句界去吸"呼吸点"，而口播的换气点在句子中间，
+        # 一句话就被劈成两半。带伴奏的歌里 VAD 的句子级停顿本来就少（<句界数），
+        # 所以先数够不够，不够才进歌曲模式；够就老老实实吸真停顿。
+        _need = max(0, len(cues) - 1)
+        _quiet = _quiet_gap_count(spans, env, env_hop) if env is not None else -1
+        if _quiet < 0:
+            # 没有包络可比 → 退回 v2.168 的覆盖率口径
+            _dip_ok = env is not None and _cov >= 0.80
+            _why = "cov=%.2f" % _cov
+        else:
+            _dip_ok = env is not None and _quiet < _need
+            _why = "真静音停顿 %d/%d cov=%.2f" % (_quiet, _need, _cov)
+        if _dip_ok:
             _n = _dip_boundaries(cues, env, env_hop, _tol, min_cue)
             _mode = "dip"
             if stats is not None:
@@ -578,6 +664,7 @@ def align_lines(lines, spans, duration, min_cue=None, stats=None, env=None, env_
         if stats is not None:
             stats["snapped"] = stats.get("snapped", 0) + int(_n)
             stats["bounds"] = stats.get("bounds", 0) + max(0, len(cues) - 1)
+            stats["route"] = ("歌曲呼吸点" if _dip_ok else "口播停顿") + f" ({_why})"
     # 收尾：保证最短显示时长、不越过下一条、不越过片尾
     end_cap = float(duration or (cues[-1][1] + 1.0))
     for i, c in enumerate(cues):
@@ -586,6 +673,18 @@ def align_lines(lines, spans, duration, min_cue=None, stats=None, env=None, env_
         c[0] = max(0.0, min(c[0], end_cap - 0.2))
         if c[1] <= c[0]:
             c[1] = min(end_cap, c[0] + 0.2)
+    # v2.169: 片尾只剩静音时，把最后一句收在"全片最后一次发声"+0.25s 余韵上。
+    # 否则比例法会让末句一路挂到片尾（歌曲尾奏/口播收尾都是十几秒无声画面）。
+    # 只处理"cue 结束已越过最后一次发声"的情形，句中停顿一律不动 ——
+    # 句中长停顿处收字幕会让后半句没有字幕，比多挂一会儿更糟。
+    _last_v = 0.0
+    for _s, _e in spans:
+        if _e > _last_v:
+            _last_v = _e
+    if _last_v > 0.0:
+        for c in cues:
+            if c[1] >= _last_v - 0.05 and c[1] > _last_v + 0.30:
+                c[1] = round(_last_v + 0.25, 3)
     return [(round(a, 3), round(b, 3), t) for a, b, t in cues]
 
 
@@ -732,6 +831,7 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
         f"{total_cues} 条 cue 分发到 {sum(1 for c in cues if c)}/{len(cues)} 段"
         f" | 句界吸附{'呼吸点' if _stats.get('dips') is not None else '停顿'} "
         f"{_stats.get('snapped', 0)}/{_stats.get('bounds', 0)}"
+        + (f" | 分流 {_stats.get('route')}" if _stats.get("route") else "")
         + (f" (连续发声 {_stats.get('cov')} → 歌曲模式)" if _stats.get("dips") is not None else "")
     )
     return {"mode": mode, "source": source, "lines": len(lines),
