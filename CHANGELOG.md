@@ -2,6 +2,9 @@
 
 All notable changes, bilingual. 所有重要版本双语说明。
 
+> 🏁 **里程碑 M1 · 2026-12-11 · Tela 引擎 + 字幕自动上屏** —— 能力形态的改变记在 [MILESTONES.md](./MILESTONES.md)，本文件只记逐条改动。
+> Milestone M1 · 2026-12-11 · Native Tela two-pass + speech-timed subtitles. Capability-level shifts live in MILESTONES.md; this file stays a patch log.
+
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
 ### v2.173 (2026-12-11) 崩溃日志归位 logs/ / crash log moved out of plugin root

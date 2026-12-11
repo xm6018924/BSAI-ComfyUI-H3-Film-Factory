@@ -5,17 +5,20 @@
 
 > 中文说明见下方；English documentation follows each section.
 
+> 🏁 **里程碑 M1 · 2026-12-11 · Tela 引擎 + 字幕自动上屏** —— 出片自带 Tela 三步双采画质与跟口型的字幕，跑完即成品。档案见 **[MILESTONES.md](./MILESTONES.md)**
+> Milestone M1 · 2026-12-11 · Native Tela two-pass + speech-timed subtitles — a run now ends with a deliverable. See **[MILESTONES.md](./MILESTONES.md)**
+
 ---
 
-| 📖 介绍 | 🔥 最新修复（v2.159–v2.171） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
-|---|---|---|---|---|---|---|---|---|
-| [插件介绍](#插件介绍--introduction) | [最新修复与用法](#latest-fixes) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
+| 📖 介绍 | 🏁 **里程碑 M1** | 🔥 最新修复（v2.159–v2.173） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
+|---|---|---|---|---|---|---|---|---|---|
+| [插件介绍](#插件介绍--introduction) | **[Tela + 字幕上屏](./MILESTONES.md)** | [最新修复与用法](#latest-fixes) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
 
 
 
 <a id="latest-fixes"></a>
 
-## 🔥 最新修复与使用说明（v2.159 → v2.171）/ Latest Fixes & How To Use (v2.159 → v2.171)
+## 🔥 最新修复与使用说明（v2.159 → v2.173）/ Latest Fixes & How To Use (v2.159 → v2.173)
 
 > 本节覆盖 2026-12-10 ~ 12-11 这批改动：**现象 → 根因（通俗版）→ 你要怎么用 → 日志怎么核对 → 怎么回滚**。完整技术记录（根因链、取证数据、桩测）见 [CHANGELOG.md](./CHANGELOG.md)。
 > This section covers the 2026-12-10 ~ 12-11 batch: symptom → plain-language root cause → how to use it → how to verify in logs → how to roll back. Full technical detail lives in CHANGELOG.md.
@@ -24,6 +27,8 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.173** | 12-11 | 插件根目录挂着一个删不掉、截断不了的 `_crash_faulthandler.log` | 崩溃日志改写到 `logs/`，启动时把遗留文件并入后删除 |
+| **v2.172** | 12-11 | IndexTTS 节点被 Ctrl+B 旁路后报 `'IndexTTSBridge' object is not subscriptable` | lip_audio/lip_voice 入口先校验类型，直接说清哪个端口收到什么、怎么修 |
 | **v2.171** | 12-11 | 字幕与口型**完全没对上**（开头两句就差 1.5s、同句在相邻两段重复出现） | 句界改成真静音/间隙/包络谷混合候选 DP；每条 cue 只归属一段 |
 | **v2.170** | 12-11 | 长句字幕**左右被裁**（开头一两个字没了、句号贴边） | 按画面宽自动折行 1~3 行，2 行不小于原字号 72%，字号只缩不放 |
 | **v2.169** | 12-11 | 口播被当成歌曲处理（句界切在句中换气上）、长素材吸附半径不够、末句一路挂到片尾 | 用"停顿里到底有没有能量"分口播/歌曲；吸附半径按句长自适应；片尾只留到最后一次发声 |
@@ -591,7 +596,7 @@ The remaining 21 knobs stay inside the `u4k_engine_params` JSON field (unknown k
 #### 5. 三套现成组合 / Three ready-made presets
 
 | 场景 / Scenario | 引擎 / Engine | scale | auto_prefer | input_adaptive | detail | softness | temporal | face_restore | tile_pad |
-|---|---|---|---|---|---|---|---|---|---|
+|---|---|---|---|---|---|---|---|---|---|---|
 | 真人成片（默认） / Live action | RelayVSR / SeedVR2 | 0 | Quality | Auto | 0.50 | 0.10 | 0.20 | Off | 32 |
 | MV 特写多 / Many close-ups | SeedVR2 7B | 2.0 | Portrait | Auto | 0.60 | 0.15 | 0.20 | Small-Face | 64 |
 | 低成本批量 / Fast batch | realesr / auto | 0 | Speed | Off | 0.35 | 0.10 | 0.20 | GFPGANv1.4 | 32 |
