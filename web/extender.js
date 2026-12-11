@@ -7691,6 +7691,8 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     subBtn.style.cssText = "position:relative;overflow:hidden;font-size:9px;line-height:1.15;padding:2px 8px 3px 10px;border-radius:4px;cursor:pointer;display:flex;flex-direction:column;align-items:center;font-family:inherit;border:1px solid #2f5f6b;border-left:3px solid #3f8a99;transition:background .12s,border-color .12s,box-shadow .12s;flex-shrink:0;";
     const sLab = document.createElement("span");
     const sSub = document.createElement("span");
+    const sSubText = document.createElement("span");
+    sSub.append(sSubText);
     sLab.style.cssText = "font-weight:800;letter-spacing:.04em;color:#a8d6df;white-space:nowrap;";
     sSub.style.cssText = "font-size:7px;color:#8fb3bb;opacity:.7;white-space:nowrap;";
     subBtn.append(sLab, sSub);
@@ -7698,7 +7700,7 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     function refreshSub() {
         if (subW) subOn = Boolean(subW.value);
         sLab.textContent = subOn ? "SUB ON" : "SUB OFF";
-        sSub.textContent = subOn ? "speech timeline" : "no subtitle";
+        sSubText.textContent = subOn ? "speech timeline" : "no subtitle";
         subBtn.style.background = subOn ? "#12414c" : "#1d2b30";
         subBtn.style.border = "1px solid " + (subOn ? "#2fa3bd" : "#2f5f6b");
         subBtn.style.borderLeft = "3px solid " + (subOn ? "#38e0ff" : "#3f8a99");
@@ -7722,6 +7724,11 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
         refreshSub();
         try { node.setDirtyCanvas(true, true); } catch (e) {}
         try { render(node, runtime); } catch (e) {}
+        // v2.167: 开→顺手弹出全片样式面板；关→收起
+        try {
+            if (subOn) openSubMenu();
+            else closeSubMenu();
+        } catch (e) {}
     });
     if (subW && !subW.__h3SubHook) {
         subW.__h3SubHook = true;
@@ -7733,6 +7740,242 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     }
     refreshSub();
     quickBar.append(subBtn);
+
+    // ── v2.167 全片字幕样式下拉（点 SUB 按钮/右侧 ▾ 弹出）───────────────────
+    // 只改 clips_json 里每个分镜的 subtitle_* 字段（后端烧字幕就读这些字段），
+    // 不新增任何后端 widget、不动 render_pipeline 的档位列表。逐卡仍可单独微调。
+    const SUB_FONT_FALLBACK = [
+        { file: "msyh.ttc", label: "Microsoft YaHei" },
+        { file: "msyhbd.ttc", label: "Microsoft YaHei Bold" },
+        { file: "simhei.ttf", label: "SimHei" },
+        { file: "simsun.ttc", label: "SimSun" },
+        { file: "arial.ttf", label: "Arial" },
+    ];
+    const SUB_STYLE_DEFAULTS = { font: "msyh.ttc", size: 24, color: "#FFFFFF", box: false, boxColor: "#000000", boxWidth: 2 };
+    function subClips() {
+        const st = runtime && runtime.state;
+        return st && Array.isArray(st.clips) ? st.clips : [];
+    }
+    function subApply(patch) {
+        const clips = subClips();
+        if (!clips.length) return 0;
+        let n = 0;
+        for (const c of clips) {
+            if (!c || typeof c !== "object") continue;
+            if (patch.font !== undefined) c.subtitle_font = patch.font;
+            if (patch.size !== undefined) c.subtitle_font_size = patch.size;
+            if (patch.color !== undefined) c.subtitle_color = patch.color;
+            if (patch.box !== undefined) c.subtitle_box = Boolean(patch.box);
+            if (patch.boxColor !== undefined) c.subtitle_box_color = patch.boxColor;
+            if (patch.boxWidth !== undefined) c.subtitle_box_width = patch.boxWidth;
+            n++;
+        }
+        try { updateHidden(node, runtime); } catch (e) {}
+        try { node.setDirtyCanvas(true, true); } catch (e) {}
+        subScheduleRender();
+        return n;
+    }
+    // 卡片上那套逐卡样式控件是构建时读值的，统一改完要重画一次才不显示旧值；
+    // 用去抖合并连续改动，避免拖颜色时整块 UI 反复重建。
+    let subRenderT = null;
+    function subScheduleRender() {
+        clearTimeout(subRenderT);
+        subRenderT = setTimeout(() => {
+            try { render(node, runtime); } catch (e) {}
+        }, 260);
+    }
+    let subMenuEl = null;
+    function closeSubMenu() {
+        try { if (subMenuEl) subMenuEl.remove(); } catch (e) {}
+        subMenuEl = null;
+        if (_h3qkOpenMenu && _h3qkOpenMenu.__h3qkSubStyle) {
+            try { _h3qkOpenMenu.remove(); } catch (e) {}
+            _h3qkOpenMenu = null;
+        }
+    }
+    function openSubMenu() {
+        // 全局点击/滚轮会通过 _h3qkCloseMenu 把菜单摘掉(但不通知这里) → 用 isConnected 判活,
+        // 否则第二次点按钮会变成"先清残留"、要连点两下才弹出。
+        if (subMenuEl && subMenuEl.isConnected) { closeSubMenu(); return; }
+        subMenuEl = null;
+        _h3qkCloseMenu();
+        const clips = subClips();
+        const cur = clips.find((c) => c && (c.subtitle_font || c.subtitle_font_size || c.subtitle_color)) || {};
+        const st = {
+            font: String(cur.subtitle_font || SUB_STYLE_DEFAULTS.font),
+            size: parseInt(cur.subtitle_font_size || SUB_STYLE_DEFAULTS.size, 10) || SUB_STYLE_DEFAULTS.size,
+            color: String(cur.subtitle_color || SUB_STYLE_DEFAULTS.color),
+            box: Boolean(cur.subtitle_box),
+            boxColor: String(cur.subtitle_box_color || SUB_STYLE_DEFAULTS.boxColor),
+            boxWidth: parseInt(cur.subtitle_box_width || SUB_STYLE_DEFAULTS.boxWidth, 10) || SUB_STYLE_DEFAULTS.boxWidth,
+        };
+        const menu = document.createElement("div");
+        menu.__h3qkSubStyle = true;
+        menu.style.cssText = "position:fixed;z-index:99999;min-width:250px;background:rgba(15,23,42,.98);border:1px solid #2fa3bd;border-radius:5px;box-shadow:0 8px 22px rgba(0,0,0,.6);padding:7px 9px 8px;font-size:10px;color:#dbeafe;";
+        const head = document.createElement("div");
+        head.textContent = "全片字幕样式 / Film subtitle style";
+        head.style.cssText = "font-weight:700;color:#7ee8ff;margin-bottom:5px;letter-spacing:.02em;";
+        menu.append(head);
+        const mkRow = (labelText) => {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;gap:6px;margin:3px 0;";
+            const l = document.createElement("span");
+            l.textContent = labelText;
+            l.style.cssText = "width:46px;color:#94a3b8;flex-shrink:0;";
+            row.append(l);
+            menu.append(row);
+            return row;
+        };
+        const tip = document.createElement("div");
+        tip.style.cssText = "margin-top:6px;font-size:9px;line-height:1.4;color:#7f9cb3;";
+        tip.textContent = "改动立即写入全片分镜（逐卡仍可单独微调）";
+
+        // 字体
+        const fontRow = mkRow("字体");
+        const fontSel = document.createElement("select");
+        fontSel.style.cssText = "flex:1;min-width:0;background:#0f172a;color:#dbeafe;border:1px solid #334155;border-radius:3px;padding:1px 3px;font-size:10px;";
+        const fillFonts = (list) => {
+            const opts = (Array.isArray(list) && list.length) ? list : SUB_FONT_FALLBACK;
+            fontSel.innerHTML = "";
+            let has = false;
+            for (const f of opts) {
+                if (!f || !f.file) continue;
+                const o = document.createElement("option");
+                o.value = f.file; o.textContent = f.label || f.file;
+                if (String(f.file).toLowerCase() === st.font.toLowerCase()) has = true;
+                fontSel.appendChild(o);
+            }
+            if (!has) {
+                const o = document.createElement("option");
+                o.value = st.font; o.textContent = st.font + " (当前)";
+                fontSel.appendChild(o);
+            }
+            fontSel.value = st.font;
+        };
+        fillFonts(SUB_FONT_FALLBACK);
+        try {
+            if (!window.__bsaiH3FontsPromise) {
+                window.__bsaiH3FontsPromise = fetch("/h3_extender/fonts")
+                    .then((r) => r.json())
+                    .then((d) => (d && d.fonts) || null)
+                    .catch(() => null);
+            }
+            window.__bsaiH3FontsPromise.then((l) => { if (l && subMenuEl) fillFonts(l); }).catch(() => {});
+        } catch (e) {}
+        fontSel.addEventListener("change", (ev) => {
+            ev.stopPropagation();
+            st.font = fontSel.value;
+            subApply({ font: st.font });
+        });
+        fontRow.append(fontSel);
+
+        // 字号
+        const sizeRow = mkRow("字号");
+        const sizeIn = document.createElement("input");
+        sizeIn.type = "number"; sizeIn.min = "8"; sizeIn.max = "200"; sizeIn.value = st.size;
+        sizeIn.style.cssText = "width:56px;background:#0f172a;color:#dbeafe;border:1px solid #334155;border-radius:3px;padding:1px 3px;font-size:10px;";
+        sizeIn.addEventListener("click", (ev) => ev.stopPropagation());
+        sizeIn.addEventListener("change", () => {
+            st.size = Math.max(8, Math.min(200, parseInt(sizeIn.value, 10) || SUB_STYLE_DEFAULTS.size));
+            sizeIn.value = st.size;
+            subApply({ size: st.size });
+        });
+        const sizeHint = document.createElement("span");
+        sizeHint.textContent = "按 544 高标定，实际像素 = 字号×画高/544";
+        sizeHint.style.cssText = "font-size:8px;color:#64748b;";
+        sizeRow.append(sizeIn, sizeHint);
+
+        // 颜色
+        const colorRow = mkRow("颜色");
+        const colorIn = document.createElement("input");
+        colorIn.type = "color"; colorIn.value = st.color;
+        colorIn.style.cssText = "width:32px;height:18px;padding:0;border:1px solid #334155;border-radius:3px;background:#0f172a;cursor:pointer;";
+        const colorTxt = document.createElement("input");
+        colorTxt.type = "text"; colorTxt.value = st.color;
+        colorTxt.style.cssText = "width:70px;background:#0f172a;color:#dbeafe;border:1px solid #334155;border-radius:3px;padding:1px 3px;font-size:10px;";
+        const pushColor = (v) => {
+            const s = String(v || "").trim().toUpperCase();
+            if (!/^#[0-9A-F]{6}$/.test(s)) return;
+            st.color = s; colorIn.value = s; colorTxt.value = s;
+            subApply({ color: s });
+        };
+        colorIn.addEventListener("click", (ev) => ev.stopPropagation());
+        colorIn.addEventListener("change", () => pushColor(colorIn.value));
+        colorTxt.addEventListener("click", (ev) => ev.stopPropagation());
+        colorTxt.addEventListener("change", () => pushColor(colorTxt.value));
+        colorRow.append(colorIn, colorTxt);
+
+        // 底板
+        const boxRow = mkRow("底板");
+        const boxCk = document.createElement("input");
+        boxCk.type = "checkbox"; boxCk.checked = st.box;
+        boxCk.addEventListener("click", (ev) => ev.stopPropagation());
+        boxCk.addEventListener("change", () => { st.box = boxCk.checked; subApply({ box: st.box }); });
+        const boxLbl = document.createElement("span");
+        boxLbl.textContent = "半透明底";
+        boxLbl.style.cssText = "color:#94a3b8;font-size:9px;";
+        boxRow.append(boxCk, boxLbl);
+
+        const boxColorRow = mkRow("底板色");
+        const boxColorIn = document.createElement("input");
+        boxColorIn.type = "color"; boxColorIn.value = st.boxColor;
+        boxColorIn.style.cssText = colorIn.style.cssText;
+        boxColorIn.addEventListener("click", (ev) => ev.stopPropagation());
+        boxColorIn.addEventListener("change", () => {
+            st.boxColor = String(boxColorIn.value).toUpperCase();
+            subApply({ boxColor: st.boxColor });
+        });
+        boxColorRow.append(boxColorIn);
+
+        const boxWRow = mkRow("边框宽");
+        const boxWIn = document.createElement("input");
+        boxWIn.type = "number"; boxWIn.min = "0"; boxWIn.max = "20"; boxWIn.value = st.boxWidth;
+        boxWIn.style.cssText = sizeIn.style.cssText;
+        boxWIn.addEventListener("click", (ev) => ev.stopPropagation());
+        boxWIn.addEventListener("change", () => {
+            st.boxWidth = Math.max(0, Math.min(20, parseInt(boxWIn.value, 10) || 0));
+            boxWIn.value = st.boxWidth;
+            subApply({ boxWidth: st.boxWidth });
+        });
+        boxWRow.append(boxWIn);
+
+        menu.append(tip);
+
+        const resetBtn = document.createElement("button");
+        resetBtn.textContent = "恢复默认 (雅黑 24 白字无底板)";
+        resetBtn.style.cssText = "margin-top:6px;width:100%;font-size:9px;padding:3px 6px;border-radius:3px;cursor:pointer;background:#1d2b30;color:#a8d6df;border:1px solid #2f5f6b;font-family:inherit;";
+        resetBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            st.font = SUB_STYLE_DEFAULTS.font; st.size = SUB_STYLE_DEFAULTS.size;
+            st.color = SUB_STYLE_DEFAULTS.color; st.box = SUB_STYLE_DEFAULTS.box;
+            st.boxColor = SUB_STYLE_DEFAULTS.boxColor; st.boxWidth = SUB_STYLE_DEFAULTS.boxWidth;
+            fontSel.value = st.font; sizeIn.value = st.size;
+            colorIn.value = st.color; colorTxt.value = st.color;
+            boxCk.checked = st.box; boxColorIn.value = st.boxColor; boxWIn.value = st.boxWidth;
+            subApply({ font: st.font, size: st.size, color: st.color, box: st.box, boxColor: st.boxColor, boxWidth: st.boxWidth });
+        });
+        menu.append(resetBtn);
+        // 菜单内点击不触发全局关闭
+        menu.addEventListener("click", (ev) => ev.stopPropagation());
+
+        const r = subBtn.getBoundingClientRect();
+        const vh = window.innerHeight || 800;
+        const mh = Math.min(menu.offsetHeight || 250, vh - 8);
+        let top = (r.bottom + mh + 4 <= vh) ? r.bottom + 2 : Math.max(4, r.top - mh - 2);
+        menu.style.left = Math.max(4, Math.min(r.left, (window.innerWidth || 1200) - 270)) + "px";
+        menu.style.top = top + "px";
+        document.body.append(menu);
+        subMenuEl = menu;
+        _h3qkOpenMenu = menu;
+    }
+
+    // 右侧小三角：只开菜单，不切换开/关
+    const subCaret = document.createElement("span");
+    subCaret.textContent = "▾";
+    subCaret.style.cssText = "font-size:8px;color:#7ee8ff;opacity:.9;margin-left:4px;";
+    sSub.append(subCaret);
+    subCaret.addEventListener("click", (ev) => { ev.stopPropagation(); openSubMenu(); });
+    sSub.style.cursor = "pointer";
 
     // ── v14.422 渲染管线总开关（Master switch，放在快捷条最前）──────────────
     // 默认 OFF：render_pipeline 全部配方档（Pipeline 下拉 / 直播带货 / 视频替换 /

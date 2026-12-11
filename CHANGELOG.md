@@ -4,6 +4,19 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.167 (2026-12-11) SUB 按钮挂全片字幕样式面板 / SUB button now opens a film-wide style panel
+
+- 需求（用户）：点开 SUB 开关后能否弹下拉菜单，统一设置全片的字体、字号、颜色、样式。
+- 改法（纯前端 `web/extender.js`，不动后端、不动 `render_pipeline` 档位列表）：SUB 按钮右侧加 `▾`，点按钮开或点 `▾` 都会在按钮下方弹出面板（视口不够时向上翻、左右夹到屏内，复用 `_h3qkOpenMenu` 那套全局点外关闭）。面板含：
+  ① 字体下拉（优先拉后端 `/h3_extender/fonts` 全量清单，失败回落 msyh/msyhbd/simhei/simsun/arial 五项）；
+  ② 字号（8–200，按 544 高标定，界面上直接写明「实际像素 = 字号×画高/544」）；
+  ③ 颜色（取色器 + `#RRGGBB` 文本双向同步，非合法值忽略）；
+  ④ 底板开关 + 底板色 + 边框宽（对应 `subtitle_box` / `subtitle_box_color` / `subtitle_box_width`）；
+  ⑤ 恢复默认（雅黑 24 白字无底板）。
+- 写入方式：直接改 `clips_json` 里**每个分镜**的 `subtitle_*` 字段（后端烧字幕只读这几个字段），改完 `updateHidden` 落盘 + 260ms 去抖重绘一次卡片区，逐卡仍可再单独微调。不新增任何后端 widget，旧工作流零影响。
+- 注意：颜色/边框宽只在 `change`（取色器关闭、失焦/回车）时应用与重绘，避免拖色时整块 UI 反复重建。
+- 验证：`node --check web/extender.js` 通过；作用域核对（`_h3qkOpenMenu` 模块级、`runtime.state.clips` 由 `parseState` 产出并可被 `serializeState` 回写）通过。前端改动**刷新页面即生效**，不需要重启 ComfyUI（`subtitle_auto_sync` 那个后端 widget 仍需重启）。
+
 ### v2.166 (2026-12-11) 提示词字幕块按句切分 / prompt-block script is now split into sentences
 
 - 现象：全局提示词里一行写两句（如「每年，几百个新模型在刷新想象。可真正能落地的，永远是少数。」）时，整行被当成一条 cue —— 两句话挤在同一屏，后一句的时长也被前一屏吃掉，粒度和卡片路径（逐句）不一致。
