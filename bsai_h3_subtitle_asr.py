@@ -86,6 +86,45 @@ def srt_path(key):
     return subtitle_dir() / (safe + ".srt")
 
 
+def clips_path(key):
+    """v2.178: 按分镜拆好的提词草稿, 给前端「导入到卡片」按钮读。"""
+    safe = re.sub(r"[^\w\-\.]+", "_", str(key or "subtitle")).strip("_") or "subtitle"
+    return subtitle_dir() / (safe + ".clips.json")
+
+
+def write_clip_draft(key, segments, source="", srt=None):
+    """把每段的提词文本落一份 JSON, 前端一键回填到对应卡片的 Subtitle 框。
+
+    segments: [{"index": 0, "start": 0.2, "end": 19.9, "lines": ["句1", "句2"]}, ...]
+    写入失败不影响出片（草稿只是给前端用的）。
+    """
+    try:
+        import json as _json
+        p = clips_path(key)
+        payload = {
+            "key": str(key),
+            "source": str(source or ""),
+            "srt": str(srt) if srt else str(srt_path(key)),
+            "segments": [
+                {
+                    "index": int(s.get("index", 0)),
+                    "start": round(float(s.get("start", 0.0)), 3),
+                    "end": round(float(s.get("end", 0.0)), 3),
+                    "text": "\n".join(str(x).strip() for x in (s.get("lines") or []) if str(x).strip()),
+                    "lines": [str(x).strip() for x in (s.get("lines") or []) if str(x).strip()],
+                }
+                for s in (segments or [])
+            ],
+        }
+        p.write_text(_json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print("[H3 Subtitle ASR] 分镜提词草稿已落盘: %s (%d 段)" % (p, len(payload["segments"])))
+        return p
+    except Exception as e:
+        print("[H3 Subtitle ASR] 分镜提词草稿写入失败(不影响出片): %s: %s"
+              % (type(e).__name__, e))
+        return None
+
+
 # ── SRT 读写 ────────────────────────────────────────────────────────────
 
 def _fmt_ts(sec):

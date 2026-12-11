@@ -23160,6 +23160,33 @@ def _list_system_fonts(force=False):
 
 
 if getattr(PromptServer, "instance", None) is not None:
+    @PromptServer.instance.routes.get("/h3_extender/subtitle_draft")
+    async def h3_extender_subtitle_draft(request):
+        """v2.178: 读自动提词的分镜草稿（output/bsai_subtitles/<key>.clips.json）。
+
+        前端「导入提词到卡片」按钮用它一键回填各卡片的 Subtitle 框。
+        key 形如 extender_<节点号>，缺省时返回 404 让前端给出提示。
+        """
+        key = str(request.rel_url.query.get("key") or "").strip()
+        if not key:
+            return web.json_response({"error": "缺少 key"}, status=404)
+        try:
+            from . import bsai_h3_subtitle_asr as _asr
+        except Exception:
+            try:
+                import bsai_h3_subtitle_asr as _asr
+            except Exception as e:
+                return web.json_response({"error": "提词模块未加载: %s" % e}, status=404)
+        p = _asr.clips_path(key)
+        if not p.is_file():
+            return web.json_response(
+                {"error": "还没有提词草稿（先开着 SUB ON + SUB AUTO 跑一次渲染）",
+                 "path": str(p)}, status=404)
+        try:
+            return web.json_response(json.loads(p.read_text(encoding="utf-8")))
+        except Exception as e:
+            return web.json_response({"error": "%s: %s" % (type(e).__name__, e)}, status=500)
+
     @PromptServer.instance.routes.get("/h3_extender/fonts")
     async def h3_extender_fonts(request):
         """v2.141: 列出 C:\\Windows\\Fonts 可用字体（卡片 Font 下拉全量同步）。"""

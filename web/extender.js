@@ -8008,6 +8008,48 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
 
         menu.append(tip);
 
+        // v2.178: 自动提词的分镜草稿一键回填到各卡片的 Subtitle 框。
+        // 回填后这就是普通卡片文案: 直接改字、Ctrl+S 存工作流、再渲染就按卡片走,
+        // 不再跑 ASR（后端检到卡片有文案就不会进 asr 分支）。
+        const draftBtn = document.createElement("button");
+        draftBtn.textContent = "导入提词到卡片";
+        draftBtn.style.cssText = "margin-top:6px;width:100%;font-size:9px;padding:3px 6px;border-radius:3px;cursor:pointer;background:#241f30;color:#c9b3ff;border:1px solid #4a3f6b;font-family:inherit;";
+        draftBtn.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            const old = "导入提词到卡片";
+            draftBtn.textContent = "读取中…";
+            try {
+                const key = "extender_" + node.id;
+                const resp = await fetch("/h3_extender/subtitle_draft?key=" + encodeURIComponent(key));
+                const j = await resp.json().catch(() => ({}));
+                if (!resp.ok || j.error) {
+                    draftBtn.textContent = "没有草稿（先跑一次 SUB ON + SUB AUTO）";
+                    setTimeout(() => { draftBtn.textContent = old; }, 2600);
+                    return;
+                }
+                const clips = subClips();
+                const segs = Array.isArray(j.segments) ? j.segments : [];
+                let n = 0;
+                for (const s of segs) {
+                    const c = clips[Number(s.index)];
+                    if (!c || typeof c !== "object") continue;
+                    const txt = String(s.text || (Array.isArray(s.lines) ? s.lines.join("\n") : "")).trim();
+                    if (!txt) continue;
+                    c.subtitle = txt;          // 卡片 Subtitle 框 = clips[i].subtitle
+                    n++;
+                }
+                try { updateHidden(node, runtime); } catch (e) {}
+                try { node.setDirtyCanvas(true, true); } catch (e) {}
+                try { render(node, runtime); } catch (e) {}
+                draftBtn.textContent = n ? ("已导入 " + n + " 段 → 改完存盘再渲染") : "草稿为空";
+                setTimeout(() => { draftBtn.textContent = old; }, 2600);
+            } catch (e) {
+                draftBtn.textContent = "读取失败: " + (e && e.message ? e.message : e);
+                setTimeout(() => { draftBtn.textContent = old; }, 2600);
+            }
+        });
+        menu.append(draftBtn);
+
         const resetBtn = document.createElement("button");
         resetBtn.textContent = "恢复默认 (雅黑 24 白字无底板)";
         resetBtn.style.cssText = "margin-top:6px;width:100%;font-size:9px;padding:3px 6px;border-radius:3px;cursor:pointer;background:#1d2b30;color:#a8d6df;border:1px solid #2f5f6b;font-family:inherit;";

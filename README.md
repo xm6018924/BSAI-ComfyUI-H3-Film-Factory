@@ -27,6 +27,8 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.178** | 12-11 | 提词结果只在 SRT 里，卡片上看不见，改字得开记事本 | SUB 面板新增「导入提词到卡片」：按分镜回填各卡片 Subtitle 框，改完存盘再渲染走 per_clip，不再跑 ASR（0.03s） |
+| **v2.177** | 12-11 | SUB 两个参数行的长标签横向溢出到节点外 | 这两行已有快捷按钮，改用官方可见性 API 隐藏；双语标签缩成一句短中文兜底 |
 | **v2.176** | 12-11 | 自动提词只有环境变量能开，快捷条上找不到按钮 | 快捷条新增 `SUB AUTO` 按钮（默认开、随工作流保存）：SUB ON 打开且卡片/提示词都没写字幕时，自动从人声出 SRT 草稿再上屏；关掉则不出稿 |
 | **v2.175** | 12-11 | 脚本里没写字幕，但还想让字跟着歌/口播走；自动提取的字又没法改 | 没人写字幕时 demucs 分离人声 + whisper large-v3 自动提词，先落 `output/bsai_subtitles/extender_<节点号>.srt` 再上屏；改这份 SRT 重跑即生效，不再跑 ASR |
 | **v2.174** | 12-11 | `BSAI H3 Final Decode & Export` 出片要 **6:18.2s**，改一个字等一轮 | 新增 `merge_mode`，默认 `fast` 直接复用渲染阶段已拼好、已烧字幕的 `preview.mp4`，零重编码 copy 出片（实测 **0.059s**，与预览 MD5 一致）；校验不过自动回退 `quality` 重编码 |
@@ -144,6 +146,9 @@ The `SUB ON / OFF` button is the master switch, **default OFF = no subtitle trac
 
 **SUB AUTO：没写字幕就自动提词（v2.176，默认开）/ Auto-transcribe when there is no text**：紧挨 SUB ON 的第二个按钮。开 = 卡片 Subtitle 与全局提示词字幕块**都为空**时，从 `lip_audio` 人声跑 demucs + whisper large-v3，先落可手改的 `output/bsai_subtitles/extender_<节点号>.srt` 再上屏；关 = 没文案就什么都不出，也不跑 ASR。它只管"要不要提词"，上屏仍由 SUB ON 决定；env `BSAI_H3_SUBTITLE_ASR=0` 是更高优先级总闸。状态随工作流保存。
 `SUB AUTO` sits next to SUB ON. ON (default) = when both the card Subtitle boxes and the global-prompt subtitle block are empty, transcribe the `lip_audio` vocals (demucs + whisper large-v3) into an editable SRT draft and burn it; edit the SRT and re-render to use your own text with no ASR. OFF = no transcription. It only decides whether to draft; burning still needs SUB ON. `BSAI_H3_SUBTITLE_ASR=0` overrides everything.
+
+**导入提词到卡片（v2.178）/ Import the draft into the clip cards**：`SUB` 面板最下面那个按钮。点一下，把自动提词的结果按分镜写进每个卡片的 Subtitle 框（段内多句自动换行），卡片上立刻可见。之后就是普通卡片文案：**直接改字 → Ctrl+S 存工作流 → 再渲染按卡片上屏，不再跑 ASR（实测 0.03s）**。草稿本身在 `output/bsai_subtitles/extender_<节点号>.clips.json`，接口 `GET /h3_extender/subtitle_draft?key=extender_<节点号>`。
+The bottom button in the `SUB` panel writes the auto-transcription back into every clip card's Subtitle box (multiple sentences per segment become separate lines), so it shows up on the cards immediately. From then on it is ordinary card text: **edit the words, Ctrl+S, re-render — no ASR runs again (0.03s measured)**. Draft lives at `output/bsai_subtitles/extender_<node>.clips.json`, served by `GET /h3_extender/subtitle_draft?key=extender_<node>`.
 
 **样式和原有字幕一模一样 / Same look as the existing subtitles**：逐句 cue 与 v2.140 静态字幕共用同一条 drawtext 链 —— 字体 `subtitle_font`（默认 `msyh.ttc`）、字号 `subtitle_font_size`（默认 24）、颜色 `subtitle_color`（`#FFFFFF`）、底板 `subtitle_box` / `subtitle_box_color` / `subtitle_box_width`、水平居中 + 底部 5% 画高边距、行距 px×0.18。逐句上屏只是多挂了一个 `enable='between(t,a,b)'` 时间窗，没有新增任何样式参数。
 Cues share the exact same drawtext chain as the static subtitles; per-line timing only adds an `enable='between(t,a,b)'` window. No new style parameters.

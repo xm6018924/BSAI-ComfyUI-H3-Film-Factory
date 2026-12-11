@@ -990,6 +990,30 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None,
             f"{_avg:.1f}s —— 文案很可能不是这段音频念的内容, 字幕会整体错位, "
             f"请确认字幕块与配音文本一致"
         )
+    # v2.178: mode=asr 时把每段的提词按分镜拆开落一份 .clips.json,
+    # 前端「导入提词到卡片」按钮读它一键回填到对应卡片的 Subtitle 框。
+    # 只落草稿、不改工作流; 写失败不影响出片。
+    if mode == "asr" and asr_key:
+        try:
+            from . import bsai_h3_subtitle_asr as _asr_mod
+        except Exception:
+            try:
+                import bsai_h3_subtitle_asr as _asr_mod
+            except Exception:
+                _asr_mod = None
+        if _asr_mod is not None:
+            _segs = []
+            for i, seg in enumerate(cues):
+                if not seg:
+                    continue
+                _segs.append({
+                    "index": i,
+                    "start": min(a for (a, _b, _t) in seg),
+                    "end": max(b for (_a, b, _t) in seg),
+                    "lines": [t for (_a, _b, t) in seg],
+                })
+            _asr_mod.write_clip_draft(asr_key, _segs, source=source,
+                                      srt=_asr_mod.srt_path(asr_key))
     return {"mode": mode, "source": source, "lines": len(lines),
             "cues": cues, "film_cues": film_cues, "spans": len(spans),
             "snapped": _stats.get("snapped", 0), "bounds": _stats.get("bounds", 0),

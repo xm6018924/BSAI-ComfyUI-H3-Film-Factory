@@ -7,6 +7,22 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.178 (2026-12-11) 提词草稿一键回填到卡片 Subtitle 框，改完存盘即按卡片渲染
+
+v2.175/v2.176 的提词只落在 SRT 里，卡片上看不到。本版把 ASR 结果按分镜拆开，做成可一键回填的草稿。
+
+- 后端：`mode=asr` 时额外落一份 `output/bsai_subtitles/<key>.clips.json`（段索引 / 段内起止 / 段内多句），写失败不影响出片。
+- 后端：新增 `GET /h3_extender/subtitle_draft?key=extender_<节点号>`，无草稿返回 404 并带中文原因。
+- 前端：SUB 样式面板新增「导入提词到卡片」按钮 —— 拉取草稿，按段写入 `clips[i].subtitle`（段内多句换行），随即刷新卡片显示。
+- 回填后就是普通卡片文案：直接改字、Ctrl+S 存工作流、再渲染走 `mode=per_clip / 来源=各段卡片`，**不再跑 ASR**（实测 0.03s，手改文本原样上屏）。
+
+实测：两段 8s 音频 + 4 句 SRT 草稿 → 草稿按 2 段落盘（`第一段第一句\n第一段第二句` / `第二段第一句\n第二段第二句`）→ 回填并手改一句后再跑，`per_clip` 0.03s，4 条 cue 段内对齐、段界吸附 2/2。
+
+### v2.177 (2026-12-11) 隐藏 SUB 两个后端参数行，根治标签横向溢出节点
+
+- `subtitle_auto_sync` / `subtitle_auto_asr` 已有快捷按钮，原生参数行改用官方可见性 API 隐藏（`widget.hidden` / `options.hidden` → `suppression.byExtension`），行不占位、`widgets_values` 顺序不变、旧工作流零影响。
+- 双语标签表里这两条原本拼整段英文说明（`label = 键名 + 说明`），会顶到节点外面；改为一句短中文，兼作不支持 hidden 时的兜底。
+
 ### v2.176 (2026-12-11) 快捷条加 SUB AUTO 按钮：自动提词不再靠环境变量
 
 v2.175 的自动提词只有 env `BSAI_H3_SUBTITLE_ASR` 可切，快捷条上没有入口。本版补上按钮，与 SUB ON 并列：**SUB AUTO（默认开）**。
