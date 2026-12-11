@@ -7,7 +7,7 @@
 
 ---
 
-| 📖 介绍 | 🔥 最新修复（v2.159–v2.163） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
+| 📖 介绍 | 🔥 最新修复（v2.159–v2.164） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
 |---|---|---|---|---|---|---|---|---|
 | [插件介绍](#插件介绍--introduction) | [最新修复与用法](#latest-fixes) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
 
@@ -15,7 +15,7 @@
 
 <a id="latest-fixes"></a>
 
-## 🔥 最新修复与使用说明（v2.159 → v2.163）/ Latest Fixes & How To Use (v2.159 → v2.163)
+## 🔥 最新修复与使用说明（v2.159 → v2.164）/ Latest Fixes & How To Use (v2.159 → v2.164)
 
 > 本节覆盖 2026-12-10 ~ 12-11 这批改动：**现象 → 根因（通俗版）→ 你要怎么用 → 日志怎么核对 → 怎么回滚**。完整技术记录（根因链、取证数据、桩测）见 [CHANGELOG.md](./CHANGELOG.md)。
 > This section covers the 2026-12-10 ~ 12-11 batch: symptom → plain-language root cause → how to use it → how to verify in logs → how to roll back. Full technical detail lives in CHANGELOG.md.
@@ -24,6 +24,7 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.164** | 12-11 | 字幕**越往后越抢拍**，句子说到一半就换字 | 句界吸附到 VAD 实测停顿（单调 DP 匹配），逗号停顿不参与 |
 | **v2.163** | 12-11 | 字幕是**整段一张静态字**，和口播语音没有时间关系 | 用 lip_voice 的发声时间轴逐句上屏（VAD + 字符加权对齐） |
 | **v2.162** | 12-11 | 口播成片**后半段整段没声音**（约 5.95s 起静音到片尾） | 视频段长锁定音频段长，落在 H3 的 17 帧网格上；渲完不污染分镜模板 |
 | **v2.161** | 12-11 | Tela 档出片**声音是对的、口型全不对** | 一采改用 `--audio forced` 强制喂 lip_voice，不再让引擎自造对白音轨 |
@@ -116,6 +117,7 @@
 **它会怎么排 / How it behaves**：
 
 - 句子时长 ∝ 有效字符数（CJK/字母/数字计 1，标点空白不计），总时长严格等于有效语音总长，不漏字、不提前收尾；
+- **v2.164 起句界吸附实测停顿**：比例法只当先验，真正的句界由「句界 → 停顿」单调 DP 匹配决定，句子说完（语音停下）字幕立刻收、下一句等重新开口再上；逗号级短停顿不参与吸附，所以不会把一句话劈成两半。语速不均匀（拼读字母、念数字、重音拖长）时尤其明显 —— 实测句界误差从 0.52s 均值降到 0.06s，且不再出现「说到一半换字」；
 - 一句话正好跨段时会**在前后两段各自上屏**，接缝处不断字；
 - 单条最短显示 0.45s，且绝不越过下一条的起点；
 - 字幕样式（字体/字号/颜色/描边/底色）沿用卡片里原有的 `subtitle_*` 设置，不需要新增参数。
@@ -123,11 +125,13 @@
 **日志核对 / Check the log**：
 
 ```
-[H3 Subtitle] v2.163 口播字幕轴同步: 文案 8 句 (来源: 全局提示词字幕块, 模式: global), 语音段 7, 有效语音 26.84s / 全长 30.00s → 10 条 cue 分发到 3/3 段
+[H3 Subtitle] v2.163 口播字幕轴同步: 文案 8 句 (来源: 全局提示词字幕块, 模式: global), 语音段 7, 有效语音 26.84s / 全长 30.00s → 10 条 cue 分发到 3/3 段 | 句界吸附停顿 7/7
 [H3 Subtitle] v2.163 口播字幕已烧 h3_clip_2242_1_xxxx.mp4: 4 条 cue
 ```
 
-**开关 / Switches**：`BSAI_H3_SUBTITLE_SYNC=0` 回到 v2.140 整段静态字幕；`BSAI_H3_SUBTITLE_MIN_CUE` 调单条最短显示秒数（默认 0.45）。
+`句界吸附停顿 A/B` 里 A 是成功吸到停顿上的句界数、B 是句界总数；A 明显小于 B 通常说明这条音轨停顿很少（连读多），此时会退回纯比例口径，属正常。
+
+**开关 / Switches**：`BSAI_H3_SUBTITLE_SYNC=0` 回到 v2.140 整段静态字幕；`BSAI_H3_SUBTITLE_MIN_CUE` 调单条最短显示秒数（默认 0.45）；`BSAI_H3_SUBTITLE_SNAP=0` 关掉句界吸附（回到 v2.163 纯比例）；`BSAI_H3_SUBTITLE_SNAP_TOL`（默认 1.5s）调「句界离停顿多远还允许吸」。
 
 ### 八、重启与验收清单 / Restart & acceptance checklist
 
@@ -256,6 +260,8 @@
 |---|---|---|
 | `BSAI_H3_LIP_SYNC_VIDEO` | `1` | `0` = 回滚 v2.162（只切音频不改段长，会出现段尾补零静音） |
 | `BSAI_H3_SUBTITLE_SYNC` | `1` | `0` = 回滚 v2.163（字幕回到「整段一张静态字」，不再跟语音时间轴） |
+| `BSAI_H3_SUBTITLE_SNAP` | `1` | `0` = 关掉句界吸附停顿（回到 v2.163 纯比例口径） |
+| `BSAI_H3_SUBTITLE_SNAP_TOL` | `1.5` | 句界离停顿多少秒以内才允许吸附（调小更保守） |
 | `BSAI_TELA_FORCE_LIP_AUDIO` | `1` | `0` = 回滚 v2.161（Tela 一采回到 `generate`，口型重新对不上） |
 | `BSAI_H3_HEAD_LOCK_SRC` | `2x` | `off` = 回滚 v2.160（二采段头用回 1x 放大块，预设 1 的 clip2+ 段首会再劣化） |
 | `TEMPORAL_CHUNK_DISABLED`（`bsai_feature_guard.py`） | `True` | 时间分块总闸，改 `False` 并同步 `BSAI_TEMPORAL_CHUNK_OFF=false` 后重启才恢复 |
@@ -702,7 +708,7 @@ output/H3_transparent_video/<时间戳>_h3_transparent/
 >
 > All version notes (v2.67 → v1.0, bilingual) live on the dedicated changelog page.
 >
-> **当前版本 / Current: v2.163**（口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向五项根治，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
+> **当前版本 / Current: v2.164**（口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向五项根治，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
 
 ---
 

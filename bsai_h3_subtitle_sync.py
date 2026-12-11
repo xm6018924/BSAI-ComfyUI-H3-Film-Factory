@@ -211,7 +211,112 @@ def _speech_map(spans):
     return f, total
 
 
-def align_lines(lines, spans, duration, min_cue=None):
+def _silence_gaps(spans):
+    """相邻发声段之间的静音区间 [(end_prev, start_next), ...]。"""
+    out = []
+    for k in range(len(spans) - 1):
+        ge = float(spans[k][1])
+        gs = float(spans[k + 1][0])
+        if gs - ge > 0.05:
+            out.append((ge, gs))
+    return out
+
+
+
+def _snap_boundaries(cues, spans, tol, min_cue):
+    """v2.164: 句界 → 停顿的单调 DP 匹配（每个停顿最多用一次）。
+
+    为什么需要：v2.163 的句界完全由「有效字符比例」在**发声时间**上推算，
+    而发声时间已经剔除了停顿。说话人每停顿一次，后面所有句界就整体前移一点，
+    30~60s 口播累积下来就是"越往后抢拍越多"。
+    口播里一句话讲完几乎必有停顿（逗号短、句号长），VAD 的静音区间就是这些
+    停顿的实测位置。把句界吸到停顿上，误差就从"累积漂移"变成"落在静音里"。
+
+    做法：N-1 个句界与 G 个停顿做**单调匹配**（停顿索引严格递增），
+    代价 = |停顿中点 - 比例法句界| - 0.25×停顿长度（长度封顶 0.8s，句号比
+    逗号更像句界）；"不吸附"记固定代价 0.32 —— 附近没有像样停顿（连读）时
+    自然不吸，绝不硬凑。DP 复杂度 O(N×G)，几百句 × 上千停顿仍是毫秒级。
+    """
+    gaps = _silence_gaps(spans)
+    n = len(cues)
+    if not gaps or n < 2:
+        return 0
+    # 只认"句子级"长停顿：短于 55%×最长停顿(地板 0.30s)的多半是逗号停顿，
+    # 拿它当句界会把一句话劈成两半，比不吸附更糟。
+    lens = sorted(ge - gs for gs, ge in gaps)
+    p90 = lens[min(len(lens) - 1, int(0.9 * len(lens)))]
+    floor = max(0.30, 0.55 * p90)
+    gaps = [g for g in gaps if (g[1] - g[0]) >= floor]
+    if not gaps:
+        return 0
+    N = n - 1
+    G = len(gaps)
+    NO = G                      # 第 G 列 = 该句界"不吸附"
+    base = [float(cues[i + 1][0]) for i in range(N)]
+    INF = 1e18
+    NO_COST = max(0.5, 0.8 * tol)
+
+    cost = [[INF] * (G + 1) for _ in range(N)]
+    for i in range(N):
+        for g in range(G):
+            gs, ge = gaps[g]
+            d = abs(0.5 * (gs + ge) - base[i])
+            if d > tol:
+                continue
+            cost[i][g] = d - 0.25 * min(ge - gs, 0.8)
+        cost[i][NO] = NO_COST
+
+    dp = [[INF] * (G + 1) for _ in range(N)]
+    bk = [[-1] * (G + 1) for _ in range(N)]
+    for g in range(G + 1):
+        dp[0][g] = cost[0][g]
+        bk[0][g] = -1
+
+    for i in range(1, N):
+        run_min, run_at = INF, -1
+        for g in range(G):
+            # 吸附到停顿 g：前一个句界只能用 g' < g，或干脆不吸附
+            best, at = dp[i - 1][NO], NO
+            if run_min < best:
+                best, at = run_min, run_at
+            if best < INF and cost[i][g] < INF:
+                dp[i][g] = best + cost[i][g]
+                bk[i][g] = at
+            if dp[i - 1][g] < run_min:
+                run_min, run_at = dp[i - 1][g], g
+        # 不吸附：前一个句界用任意列
+        best_all = min(dp[i - 1])
+        if best_all < INF:
+            dp[i][NO] = best_all + cost[i][NO]
+            bk[i][NO] = dp[i - 1].index(best_all)
+
+    best_g = min(range(G + 1), key=lambda g: dp[N - 1][g])
+    if dp[N - 1][best_g] >= INF:
+        return 0
+
+    picked = []
+    g = best_g
+    for i in range(N - 1, -1, -1):
+        if g < 0:
+            break
+        if g != NO:
+            picked.append((i, g))
+        g = bk[i][g]
+    picked.reverse()
+
+    snapped = 0
+    for i, g in picked:
+        gs, ge = gaps[g]
+        if gs < cues[i][0] + min_cue:
+            continue
+        if i + 2 < n and ge > cues[i + 2][0] - min_cue:
+            continue
+        cues[i][1] = gs          # 上一句在语音停下时就收
+        cues[i + 1][0] = ge      # 下一句等重新开口再上
+        snapped += 1
+    return snapped
+
+def align_lines(lines, spans, duration, min_cue=None, stats=None):
     """把句子按语音时间轴排成 (start, end, text) 列表（绝对时间）。"""
     lines = [l for l in (lines or []) if str(l).strip()]
     if not lines:
@@ -239,6 +344,19 @@ def align_lines(lines, spans, duration, min_cue=None):
         b = f(acc + d)
         acc += d
         cues.append([a, b, line])
+    # v2.164：比例法先给出句界，再用单调 DP 把它们吸到实测停顿上
+    # （开关 BSAI_H3_SUBTITLE_SNAP=0 关掉，回到 v2.163 的纯比例口径）
+    _snap_on = str(os.environ.get("BSAI_H3_SUBTITLE_SNAP", "1")).strip().lower() \
+        not in ("0", "false", "off", "no", "")
+    if _snap_on:
+        try:
+            _tol = float(os.environ.get("BSAI_H3_SUBTITLE_SNAP_TOL", "1.5"))
+        except Exception:
+            _tol = 1.5
+        _n = _snap_boundaries(cues, spans, max(0.15, _tol), min_cue)
+        if stats is not None:
+            stats["snapped"] = stats.get("snapped", 0) + int(_n)
+            stats["bounds"] = stats.get("bounds", 0) + max(0, len(cues) - 1)
     # 收尾：保证最短显示时长、不越过下一条、不越过片尾
     end_cap = float(duration or (cues[-1][1] + 1.0))
     for i, c in enumerate(cues):
@@ -340,9 +458,10 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0):
 
     cues = [[] for _ in range(len(wins))]
     film_cues = []
+    _stats = {}
 
     if mode == "global":
-        g = align_lines(lines, spans, film_dur)
+        g = align_lines(lines, spans, film_dur, stats=_stats)
         for (a, b, t) in g:
             for i, (w0, wd) in enumerate(wins):
                 s = max(a, w0)
@@ -364,7 +483,7 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0):
             local_spans = [(s, e) for (s, e) in local_spans if e - s > 0.05]
             if not local_spans:
                 continue
-            for (a, b, t) in align_lines(my, local_spans, wd):
+            for (a, b, t) in align_lines(my, local_spans, wd, stats=_stats):
                 cues[i].append((a, b, t))
                 film_cues.append((i, round(a + w0, 3), round(b + w0, 3), t))
 
@@ -376,6 +495,8 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0):
         f"模式: {mode}), 语音段 {len(spans)}, 有效语音 "
         f"{sum(e - s for s, e in spans):.2f}s / 全长 {film_dur:.2f}s → "
         f"{total_cues} 条 cue 分发到 {sum(1 for c in cues if c)}/{len(cues)} 段"
+        f" | 句界吸附停顿 {_stats.get('snapped', 0)}/{_stats.get('bounds', 0)}"
     )
     return {"mode": mode, "source": source, "lines": len(lines),
-            "cues": cues, "film_cues": film_cues, "spans": len(spans)}
+            "cues": cues, "film_cues": film_cues, "spans": len(spans),
+            "snapped": _stats.get("snapped", 0), "bounds": _stats.get("bounds", 0)}
