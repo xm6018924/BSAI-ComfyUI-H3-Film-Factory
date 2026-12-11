@@ -7,7 +7,7 @@
 
 ---
 
-| 📖 介绍 | 🔥 最新修复（v2.159–v2.164） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
+| 📖 介绍 | 🔥 最新修复（v2.159–v2.165） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
 |---|---|---|---|---|---|---|---|---|
 | [插件介绍](#插件介绍--introduction) | [最新修复与用法](#latest-fixes) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
 
@@ -15,7 +15,7 @@
 
 <a id="latest-fixes"></a>
 
-## 🔥 最新修复与使用说明（v2.159 → v2.164）/ Latest Fixes & How To Use (v2.159 → v2.164)
+## 🔥 最新修复与使用说明（v2.159 → v2.165）/ Latest Fixes & How To Use (v2.159 → v2.165)
 
 > 本节覆盖 2026-12-10 ~ 12-11 这批改动：**现象 → 根因（通俗版）→ 你要怎么用 → 日志怎么核对 → 怎么回滚**。完整技术记录（根因链、取证数据、桩测）见 [CHANGELOG.md](./CHANGELOG.md)。
 > This section covers the 2026-12-10 ~ 12-11 batch: symptom → plain-language root cause → how to use it → how to verify in logs → how to roll back. Full technical detail lives in CHANGELOG.md.
@@ -24,6 +24,7 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.165** | 12-11 | 字幕轴要靠改 bat 才能开关 | 快捷条新增 `SUB ON/OFF` 按钮，默认关、随工作流保存 |
 | **v2.164** | 12-11 | 字幕**越往后越抢拍**，句子说到一半就换字 | 句界吸附到 VAD 实测停顿（单调 DP 匹配），逗号停顿不参与 |
 | **v2.163** | 12-11 | 字幕是**整段一张静态字**，和口播语音没有时间关系 | 用 lip_voice 的发声时间轴逐句上屏（VAD + 字符加权对齐） |
 | **v2.162** | 12-11 | 口播成片**后半段整段没声音**（约 5.95s 起静音到片尾） | 视频段长锁定音频段长，落在 H3 的 17 帧网格上；渲完不污染分镜模板 |
@@ -131,7 +132,9 @@
 
 `句界吸附停顿 A/B` 里 A 是成功吸到停顿上的句界数、B 是句界总数；A 明显小于 B 通常说明这条音轨停顿很少（连读多），此时会退回纯比例口径，属正常。
 
-**开关 / Switches**：`BSAI_H3_SUBTITLE_SYNC=0` 回到 v2.140 整段静态字幕；`BSAI_H3_SUBTITLE_MIN_CUE` 调单条最短显示秒数（默认 0.45）；`BSAI_H3_SUBTITLE_SNAP=0` 关掉句界吸附（回到 v2.163 纯比例）；`BSAI_H3_SUBTITLE_SNAP_TOL`（默认 1.5s）调「句界离停顿多远还允许吸」。
+**开关 / Switches**：快捷条上的 `SUB ON / SUB OFF` 按钮（v2.165）——**默认 SUB OFF = 完全不叠加字幕轨**，成片画面保持原样；点成 ON 才按发声时间逐句上屏，状态随工作流保存。字幕是开是关只看这个按钮，不用改 bat。环境变量仍是保底：设了 `BSAI_H3_SUBTITLE_SYNC=1/0` 就以它为准（批量固化用），不设就听按钮。另有 `BSAI_H3_SUBTITLE_MIN_CUE`（单条最短显示，默认 0.45）、`BSAI_H3_SUBTITLE_SNAP=0`（关掉句界吸附，回到纯比例）、`BSAI_H3_SUBTITLE_SNAP_TOL`（默认 1.5s，吸附半径）。
+
+**外观和原来的字幕一模一样 / Same look as the existing subtitles**：逐句 cue 和 v2.140 静态字幕共用同一条 drawtext 链——字体 `subtitle_font`（默认 `msyh.ttc`）、字号 `subtitle_font_size`（默认 24，实际像素 = size×画高/544）、颜色 `subtitle_color`（默认 `#FFFFFF`）、底板 `subtitle_box` / `subtitle_box_color` / `subtitle_box_width`、水平居中 + 底部 5% 画高边距、行距 px×0.18。逐句上屏只是多挂了一个 `enable='between(t,a,b)'` 时间窗，没有新增任何样式参数，卡片里原来怎么调，现在还是怎么调。
 
 ### 八、重启与验收清单 / Restart & acceptance checklist
 
@@ -139,7 +142,7 @@
 2. 重渲一条对口型/口播片，先在日志里找齐上面各条 `v2.162` / `v2.161` / `v14.240` / `v2.159` 标记。
 3. 成片用 `silencedetect` 查后半段静音，用逐帧口部运动能量对音频包络做互相关查口型（`ncc@0` 应在 0.3 以上；只有 0.0x 说明压根没被音频驱动）。
 4. 竖向工作流顺手确认成片分辨率与工作流选择的宽高比一致（9:16 就应是 1088×1920，而不是 1920×1088）。
-5. 口播片检查字幕是否**逐句**跟随：日志里要有 `v2.163 口播字幕轴同步: 文案 N 句 … → M 条 cue`，逐段烧录时有 `v2.163 口播字幕已烧 …: K 条 cue`；成片应「说到哪句、出哪句」，停顿处字幕消失。
+5. 口播片检查字幕是否**逐句**跟随：日志里要有 `v2.163 口播字幕轴同步: 文案 N 句 … → M 条 cue`，逐段烧录时有 `v2.163 口播字幕已烧 …: K 条 cue`；成片应「说到哪句、出哪句」，停顿处字幕消失。若快捷条是 `SUB OFF`，日志只会有 `v14.445 口播字幕轴同步: 开关关闭 → 不叠加任何字幕` 一行，成片不该有任何字幕——先确认按钮状态再看日志。
 
 ---
 
@@ -259,7 +262,8 @@
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
 | `BSAI_H3_LIP_SYNC_VIDEO` | `1` | `0` = 回滚 v2.162（只切音频不改段长，会出现段尾补零静音） |
-| `BSAI_H3_SUBTITLE_SYNC` | `1` | `0` = 回滚 v2.163（字幕回到「整段一张静态字」，不再跟语音时间轴） |
+| `BSAI_H3_SUBTITLE_SYNC` | 未设（听按钮） | 设 `1`/`0` 强制开/关口播字幕轴，覆盖快捷条 `SUB ON/OFF` 按钮；不设就只看按钮 |
+| `BSAI_H3_SUBTITLE_MIN_CUE` | `0.45` | 单条字幕最短显示秒数 |
 | `BSAI_H3_SUBTITLE_SNAP` | `1` | `0` = 关掉句界吸附停顿（回到 v2.163 纯比例口径） |
 | `BSAI_H3_SUBTITLE_SNAP_TOL` | `1.5` | 句界离停顿多少秒以内才允许吸附（调小更保守） |
 | `BSAI_TELA_FORCE_LIP_AUDIO` | `1` | `0` = 回滚 v2.161（Tela 一采回到 `generate`，口型重新对不上） |
@@ -708,7 +712,7 @@ output/H3_transparent_video/<时间戳>_h3_transparent/
 >
 > All version notes (v2.67 → v1.0, bilingual) live on the dedicated changelog page.
 >
-> **当前版本 / Current: v2.164**（口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向五项根治，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
+> **当前版本 / Current: v2.165**（口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向五项根治，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
 
 ---
 

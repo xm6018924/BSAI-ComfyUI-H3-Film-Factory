@@ -4,6 +4,15 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.165 (2026-12-11) 口播字幕轴做成按钮开关：默认关、随工作流保存 / subtitle sync is now a quick-bar toggle (default OFF)
+
+- 需求（用户）：之前的字幕轴同步只能靠环境变量 `BSAI_H3_SUBTITLE_SYNC` 控制，要改得动 bat 还要重启；要求「做成插件功能、给一个按钮，开就加、关就不加，默认关」。
+- 改法：新增后端布尔 widget `subtitle_auto_sync`（v14.445，默认 `False`，追加在 `optional` 最末尾，不位移任何既有 widget index），快捷条预设档之后新增 `SUB ON / SUB OFF` 按钮，样式跟 PIPE 总开关同款：ON 青色高亮 `speech timeline`，OFF 灰底 `no subtitle`，状态写进 widget 随工作流保存，点一下立刻生效。
+- 后端裁决：`subtitle_sync.resolve_enable(widget)` —— 环境变量设了（非空）就以它为准，方便 bat 里批量固化；没设就听按钮。`plan(enable=...)` 显式接收开关值，关掉时直接返回 `None`，**不产生任何 cue、不叠任何字幕轨**，成片画面回到完全原样。
+- 字幕样式未改动：逐句 cue 与原来的 v2.140 静态字幕共用同一个 `_filter_for()` drawtext 链（字体 `subtitle_font`、字号 `subtitle_font_size` 按 H/544 换算、颜色 `subtitle_color`、底板 `subtitle_box/box_color/box_width`、水平居中 + 底部 H×5% 边距、行距 px×0.18），唯一区别是多挂 `enable='between(t,a,b)'`。
+- 注意：这不是 `render_pipeline` 档位，不参与 cycle / cycleLabels / 旧值兼容表 / DEFAULTS；后端 widget 属 Python 侧，装好要重启 ComfyUI 才会出现（前端按钮在 widget 缺失时只做本地预览并在 tooltip 里提示）。
+- 验证：`py_compile` 三个模块 + `node --check` 前端全过。探针全 PASS：默认关时 `sync_enabled()=False`；`resolve_enable` 三态（widget F/T、env 0/1/空串）全对；`plan(enable=False)` 返回 `None`，`plan(enable=True)` 正常出 3 句 3 条 cue；`_filter_for()` 对 cue 与静态输出**逐字相同**，960 高与 1920 高的字号按比例缩放；卡片未写 `subtitle_*` 时默认 `msyh.ttc / 24 / #FFFFFF`，与静态路径一致。
+
 ### v2.164 (2026-12-11) 字幕句界吸附到实测停顿：单调 DP 匹配 / sentence edges snapped onto measured pauses
 
 - 背景：v2.163 的句界只由「有效字符比例」在发声时间上推算 —— 每句语速不可能完全一样（拼读字母、念数字、重音拖长都会更慢），一句估偏，后面所有句界就跟着整体漂；句界还可能落在某个字中间，观众看到的是「上一句说到一半就换字」。

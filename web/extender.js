@@ -1273,6 +1273,7 @@ const BSAI_BILINGUAL_LABELS = {
     "render_pipeline": "Render pipeline (all model recipes are selected here, v14.184): Sol-H3 Self-Lift dual-pass (default) -> FastH3-Trim (8+4) -> FastH3 4-step VSA (4+2) -> Turbo-v4 (6+4, shift 12/3) -> DMAD 4-step (4+2, lcm) -> action combo (8+4, euler) -> 4K direct secret sauce (self-lift 6+3, latent x2.0 -> DLSS5 pixel upscale to 4K) -> FastH3 Omni 8-step single-pass (skips refine; switch the loader to the Omni model + VSA) -> dual-pass 2K (8+4, latent not upscaled + HyperVAE 2x decode -> 2x pixels -> 2K, audio refine inherits w33 0.7) -> live commerce fully automatic (12+4 one-click tier: audio_context_length=0 + context off from clip2; manual parameters are ignored) -> H25 Hybrid 8-Step Multi-Ref (v14.223, BV1dygg6EE6W: H25 Hybrid = base FL2VA + overlay Ref2VA, Block Range Additive 25-49, + LightX2V 8-step FL2V accel LoRA; 8-step single-pass euler/simple shift 12/3 denoise 1.0, refine skipped; Loader=minimax_h3_hybrid_fl2va_ref2va_b25-49-int8, accel-LoRA=minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16). ACC 8-step 8+4 (v14.387): the 8-step acceleration LoRA under H3加速\ACC (Ref2VA variant MiniMax-H3-Ref2VA-Acc-8Step_comfyui_pdd-T8 / FL2VA variant MiniMax-H3-FL2VA-Acc-8Step_comfy), strength 1.0 + euler/simple + shift 12/3, 8 first-pass steps + 4 refine steps (the refine is pure super-resolution since v14.384), never stack a second acceleration LoRA.",
     "render_pipeline_enable": "Render pipeline master switch (v14.422, default OFF): OFF = all recipe tiers locked, only the manual 1st/2nd-pass parameter rows render; ON = unlocks the Pipeline quick button and every one-click recipe tier (Live Commerce / Video Recast / Viggle)",
     "manual_override_enable": "Manual override expand (v14.423, default OFF): ON = expand the full manual panel and bypass the recipe chain (expanded values win); independent of the PIPE switch. LoRA mounting / model loader / CFG / VSA-SegAttention stay external to this node",
+    "subtitle_auto_sync": "Lip-audio subtitle sync (v14.445, default OFF): ON = burn subtitles on the lip_voice speech timeline (VAD + per-character weighting + sentence edges snapped onto measured pauses), each sentence shows while spoken and clears on the pause. Text: any clip card's Subtitle box (multi-line = whole film) / one line per card = per-clip / the '…上屏字幕：' block in the global prompt. OFF = nothing is added. Toggle from the SUB ON/OFF quick button.",
     "refine_wholeframe": "Whole-frame",
     "first_pass_pipeline": "1st pass pipeline (Follow = obey render_pipeline; otherwise this 1st pass is paired with any 2nd pass below)",
     "second_pass_pipeline": "2nd pass pipeline (Follow = obey render_pipeline; Off = 1st pass only / direct single-pass output)",
@@ -7679,6 +7680,59 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
         quickBar.append(btn);
     }
     refreshPresets();
+
+    // ── v14.445 口播字幕轴开关（独立于 PIPE，放在预设档之后）──────────────────
+    // 默认 OFF：完全不叠加字幕轨，成片保持原样。ON：按 lip_voice 的真实发声区间
+    // 逐句上屏（VAD + 字符加权 + 句界吸附停顿）。状态写入后端布尔 widget
+    // subtitle_auto_sync，随工作流保存；旧前端/未重启场景 widget 缺失时仅本地预览。
+    // 注意：这不是 render_pipeline 档位，不参与 cycle / cycleLabels / 旧值兼容表 / DEFAULTS。
+    const subW = node.widgets && node.widgets.find((x) => x && x.name === "subtitle_auto_sync");
+    const subBtn = document.createElement("button");
+    subBtn.style.cssText = "position:relative;overflow:hidden;font-size:9px;line-height:1.15;padding:2px 8px 3px 10px;border-radius:4px;cursor:pointer;display:flex;flex-direction:column;align-items:center;font-family:inherit;border:1px solid #2f5f6b;border-left:3px solid #3f8a99;transition:background .12s,border-color .12s,box-shadow .12s;flex-shrink:0;";
+    const sLab = document.createElement("span");
+    const sSub = document.createElement("span");
+    sLab.style.cssText = "font-weight:800;letter-spacing:.04em;color:#a8d6df;white-space:nowrap;";
+    sSub.style.cssText = "font-size:7px;color:#8fb3bb;opacity:.7;white-space:nowrap;";
+    subBtn.append(sLab, sSub);
+    let subOn = subW ? Boolean(subW.value) : false;
+    function refreshSub() {
+        if (subW) subOn = Boolean(subW.value);
+        sLab.textContent = subOn ? "SUB ON" : "SUB OFF";
+        sSub.textContent = subOn ? "speech timeline" : "no subtitle";
+        subBtn.style.background = subOn ? "#12414c" : "#1d2b30";
+        subBtn.style.border = "1px solid " + (subOn ? "#2fa3bd" : "#2f5f6b");
+        subBtn.style.borderLeft = "3px solid " + (subOn ? "#38e0ff" : "#3f8a99");
+        subBtn.style.boxShadow = subOn ? "0 0 0 1px #2fa3bd, 0 0 8px #38e0ff55" : "none";
+        sLab.style.color = subOn ? "#e8fdff" : "#a8d6df";
+        sSub.style.color = subOn ? "#7ee8ff" : "#8fb3bb";
+        subBtn.title = "Lip-audio subtitle sync (v14.445, default OFF).\\n"
+            + (subOn
+                ? "ON — every sentence is burned on the lip_voice speech timeline (VAD + per-character weight + sentence edges snapped onto measured pauses)."
+                : "OFF — nothing is added; the film keeps its original picture with no subtitle track.")
+            + "\\n文案来源: 任意卡片 Subtitle 框（多行=全片）/ 每段各一句=逐段对齐 / 全局提示词「…上屏字幕：」块。"
+            + (subW ? "" : "\\n⚠️ Backend widget missing — restart ComfyUI so subtitle_auto_sync loads; state is preview-only.");
+    }
+    subBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        subOn = !subOn;
+        if (subW) {
+            subW.value = subOn;
+            if (typeof subW.callback === "function") { try { subW.callback(subOn); } catch (e) {} }
+        }
+        refreshSub();
+        try { node.setDirtyCanvas(true, true); } catch (e) {}
+        try { render(node, runtime); } catch (e) {}
+    });
+    if (subW && !subW.__h3SubHook) {
+        subW.__h3SubHook = true;
+        const _sc = subW.callback;
+        subW.callback = function () {
+            try { refreshSub(); } catch (e) {}
+            if (typeof _sc === "function") _sc.apply(this, arguments);
+        };
+    }
+    refreshSub();
+    quickBar.append(subBtn);
 
     // ── v14.422 渲染管线总开关（Master switch，放在快捷条最前）──────────────
     // 默认 OFF：render_pipeline 全部配方档（Pipeline 下拉 / 直播带货 / 视频替换 /

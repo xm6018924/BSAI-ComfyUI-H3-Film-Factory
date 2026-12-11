@@ -15337,6 +15337,18 @@ class BSAIH3FilmFactory:
                 "tooltip": "GLOBALLY DISABLED since 2026-12-10 (user instruction): the backend forces this switch OFF in every render pipeline regardless of its value (workflow / quick bar / tier recipe / env). v14.444 Temporal chunking master switch. OFF = every temporal chunk path in the pipeline is disabled: temporal_chunk_tokens is ignored, and v14.228/v14.270 token-budget auto-chunking and v14.390 redraw override are suppressed; the 2nd pass runs the whole segment at once. ON = restore all original temporal chunking logic. Old workflows without this key default to OFF.",
             },
         )
+        # v14.445 (2026-12-11): 口播字幕轴同步开关(默认关)。追加在 optional 最末尾,
+        # 不挤占/不移位任何既有 widget index(旧工作流缺该键 -> 默认 False, 即不烧字幕轴)。
+        # ON = 用 lip_voice 的真实发声区间做时基, 把文案按句对齐后逐句上屏
+        #      (VAD + 字符加权 + 句界吸附停顿); OFF = 完全不加, 字幕回到 v2.140 静态路径,
+        #      不给成片叠任何字幕轨。状态随工作流保存。
+        optional["subtitle_auto_sync"] = (
+            "BOOLEAN",
+            {
+                "default": False,
+                "tooltip": "v14.445 Lip-audio subtitle sync (default OFF). ON = burn subtitles on the lip_voice speech timeline (VAD + per-character weighting + sentence edges snapped onto measured pauses), so each sentence appears when it is actually spoken and disappears on the pause. Text source: any clip card's Subtitle box (multi-line = whole film) / one line per card = per-clip alignment / otherwise the '…上屏字幕：' block in the global prompt. OFF = nothing is added and the subtitle track stays exactly as before (v2.140 static behaviour). Saved with the workflow.",
+            },
+        )
         # v14.360: 换脸工序**不再追加 widget** —— 追加会改变电影工厂的既有参数位置，
         # 让旧版工作流(71 项)载入时尾部错位/NaN。改为"档位化"：
         #   下拉「Viggle Remake 视频改写 (6步 换人/增删改)」     = 纯 Viggle 出片，不换脸(默认)
@@ -19838,13 +19850,22 @@ class BSAIH3FilmFactory:
             #           → 全局提示词里的「…上屏字幕：」块。
             try:
                 if subtitle_sync is not None:
-                    _sub_plan = subtitle_sync.plan(
-                        clips=clips,
-                        lip_audio=lip_audio,
-                        segments=lip_audio_segments,
-                        global_prompt=global_prompt,
-                        fps=float(FPS),
-                    )
+                    # v14.445: 由工作流里的布尔开关 subtitle_auto_sync 决定是否加字幕轴
+                    # (默认关 = 完全不加, 成片不带任何字幕轨); env BSAI_H3_SUBTITLE_SYNC
+                    # 仍可强制开/关, 便于 bat 里批量固化。
+                    _sub_widget_on = bool(kwargs.get("subtitle_auto_sync", False))
+                    _sub_plan = None
+                    if subtitle_sync.resolve_enable(_sub_widget_on):
+                        _sub_plan = subtitle_sync.plan(
+                            clips=clips,
+                            lip_audio=lip_audio,
+                            segments=lip_audio_segments,
+                            global_prompt=global_prompt,
+                            fps=float(FPS),
+                            enable=True,
+                        )
+                    else:
+                        print("[H3 Subtitle] v14.445 口播字幕轴同步: 开关关闭 → 不叠加任何字幕")
                     if _sub_plan:
                         _n_cue = subtitle_burn.set_cues(
                             _sub_plan.get("cues"), _sub_plan.get("film_cues")

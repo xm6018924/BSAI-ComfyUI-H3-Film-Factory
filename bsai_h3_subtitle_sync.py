@@ -31,8 +31,12 @@ C. 卡片没写、但「全局提示词」里有 `……上屏字幕：` / `字�
 
 开关
 ----
-BSAI_H3_SUBTITLE_SYNC=0 关闭本功能（回到 v2.140 整段静态字幕）。
+节点开关 subtitle_auto_sync（v14.445，快捷条「SUB ON/OFF」按钮，默认关）。
+  开 = 逐句烧字幕轴；关 = 完全不加，成片不带任何字幕轨。
+BSAI_H3_SUBTITLE_SYNC 环境变量保底：设了就以它为准（1/0），不设则听节点开关。
 BSAI_H3_SUBTITLE_MIN_CUE 单条字幕最短显示秒数（默认 0.45）。
+BSAI_H3_SUBTITLE_SNAP=0 关掉句界吸附（回到 v2.163 纯比例口径）。
+BSAI_H3_SUBTITLE_SNAP_TOL 句界离停顿多远以内才允许吸附（默认 1.5s）。
 """
 
 from __future__ import annotations
@@ -63,8 +67,21 @@ _SECTION_BREAK = re.compile(r"^\s*[\[【]\s*(?:分镜|镜头|clip|shot)", re.I)
 # ── 开关 ────────────────────────────────────────────────────────────────
 
 def sync_enabled() -> bool:
-    v = str(os.environ.get(_SYNC_ENV, "1")).strip().lower()
+    """v14.445 起默认关：没设环境变量就按"不烧"处理，由节点开关决定。"""
+    v = str(os.environ.get(_SYNC_ENV, "0")).strip().lower()
     return v not in ("0", "false", "off", "no", "")
+
+
+def resolve_enable(widget_value: bool = False) -> bool:
+    """节点开关 + 环境变量的最终裁决。
+
+    环境变量设了（非空）就以它为准，方便在 bat 里批量固化；
+    没设就听工作流里那个布尔开关（默认 False = 不加字幕）。
+    """
+    raw = str(os.environ.get(_SYNC_ENV, "")).strip().lower()
+    if raw == "":
+        return bool(widget_value)
+    return raw not in ("0", "false", "off", "no")
 
 
 def _min_cue() -> float:
@@ -404,13 +421,15 @@ def _mono(seg):
 
 # ── 主入口 ──────────────────────────────────────────────────────────────
 
-def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0):
+def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
     """构建字幕 cue 计划。
 
+    enable=None 时按环境变量裁决（旧调用）；extender 现在显式传开关值。
     返回 dict 或 None：
       {"mode", "lines", "cues": [[(s,e,text)]...], "film_cues": [(idx,s,e,text)]}
     """
-    if not sync_enabled() or np is None:
+    _on = sync_enabled() if enable is None else bool(enable)
+    if not _on or np is None:
         return None
     if not segments:
         return None
