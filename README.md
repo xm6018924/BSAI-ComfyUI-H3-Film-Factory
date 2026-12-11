@@ -44,6 +44,14 @@
 | **v2.159** | 12-10 | 竖版 9:16 工作流**出片被扳成 1920×1088 横版** | 显式目标尺寸与用户画布朝向冲突时转置，面积不变、倍率仍 2.000 |
 | **时间分块** | 12-10 | 任何档位都可能被时间分块切段 | 全局屏蔽，唯一闸门 `bsai_feature_guard.TEMPORAL_CHUNK_DISABLED` |
 
+### 〇、两条配套改动：端口校验与日志归位（v2.172–v2.173）/ Two supporting fixes
+
+**音频端口的类型前置校验（v2.172）/ Up-front type check on the audio ports**：IndexTTS 的 Loader / Synthesis 被 Ctrl+B 旁路后，`INDEX_TTS_MODEL` 会沿着 bypass 直通链路灌进 AUDIO 口，以前要一路跑到切段处才抛 `TypeError: 'IndexTTSBridge' object is not subscriptable`，堆栈里既看不出是哪个端口，也没说怎么修。现在 `extend()` 入口先校验 `lip_audio` / `lip_voice`：不是 AUDIO 就直接报出**端口名 + 实际对象类型 + 两种修法**；带 `waveform`/`sample_rate` 属性的对象会自动转成标准 AUDIO。正常音频链路行为完全不变。
+When the IndexTTS Loader/Synthesis nodes are bypassed, `INDEX_TTS_MODEL` propagates into an AUDIO port and used to blow up deep inside the slicer. Both lip ports are now validated up front and report the port, the offending object and the two fixes; AUDIO-like objects are adapted silently. Valid AUDIO input behaves exactly as before.
+
+**崩溃日志归位 `logs/`（v2.173）/ Crash log moved out of the plugin root**：faulthandler 原本把 `_crash_faulthandler.log` 直接写在插件根目录，跑久了根目录会积一个运行日志；更麻烦的是它被运行中的进程独占，想删删不掉、想截断也截断不了（`Remove-Item` 与 `WriteAllText` 双双被拒）。现在写入 `<插件>/logs/_crash_faulthandler.log`，启动瞬间把根目录遗留文件的内容并入新日志再删除，删不掉会打印原因。崩溃栈落盘能力不变。
+The faulthandler log now lives in `<plugin>/logs/`; on startup any legacy root file is merged into the new log and removed. Crash-stack capture is unchanged.
+
 ### 一、口播成片后半段静音（v2.162）/ Second half of the film goes silent
 
 **现象 / Symptom**：一条 10s 的 clip，前半有人声、后半安静。实测 `silencedetect` 给出 `silence_start: 5.954625`，与「音频段 5.95s、画面 10s」严丝合缝。
@@ -114,56 +122,94 @@
 
 **预设 1–4 快捷按钮**：**故意不进门控**（v14.545 设计）—— PIPE OFF 时点它仍会一键写入配方并把 PIPE 自动切回 ON。也就是说「预设按钮」= 想用配方；「PIPE OFF + 手动参数」= 完全自己配。
 
-### 七、口播字幕轴同步（v2.163）/ Lip-audio-synced subtitle cues
+### 七、口播字幕自动上屏（v2.163 → v2.173）/ Speech-timed subtitle burn-in
 
-**以前 / Before**：字幕是「一段一张静态字」，整段从第 0 帧挂到段尾，和口播语音没有任何时间关系 —— 一条 30~60s 的口播稿被切成 3~5 段时，长文案只能整段糊着。
+**一句话 / In one line**：把稿子写进提示词，按一下 `SUB`，出片时字幕自己按口播音频的真实时间轴逐句上屏——不用对时间码，不用二次剪辑。
+Write the script into the prompt, hit `SUB`, and every line burns in on the real speech timeline at render time — no timecode work, no second pass in an editor.
 
-**现在 / Now**：用 `lip_voice` 的**真实发声区间**做时基（10ms/20ms 短时能量 VAD），把文案按句切分后按**有效字符加权**铺到发声区间上，句子边界落在开口处、停顿处字幕自动消失。
+**三种写稿方式（任选一种）/ Three ways to feed the script**：
 
-**三种用法（任选一种）/ Three ways to feed the script**：
+1. **全片文案贴一张卡**：把口播稿按句换行，整段贴进**任意一张**分镜卡片的 Subtitle 框（多行 = 全片文案），后端按整条音频对齐后再分发到各段。
+   Dump the whole script, one line per sentence, into any single clip's Subtitle box; the backend aligns against the full track and distributes per segment.
+2. **每段各写一句**：每张卡片写自己那句，逐段独立对齐，精度最高，推荐。
+   One line per clip card, aligned per segment — highest precision, recommended.
+3. **什么都不贴**：在全局提示词里留一个引导行，例如 `全片上屏字幕：` 或 `主播讲话内容的上屏字幕：`，后面逐行写稿，遇到 `[分镜1]：` 自动停止抽取。
+   Leave it out of the cards and put a lead-in line in the global prompt (`全片上屏字幕：`), one line per sentence; extraction stops at the next `[分镜N]：`.
 
-1. **全片文案贴一张卡**：把口播稿按句换行，整段贴进**任意一张**分镜卡片的 Subtitle 框（多行 = 全片文案）。后端按整条 `lip_voice` 对齐，再按时间交集分发到各段。
-2. **每段各写一句**：每张卡片写自己那句，**逐段独立对齐** —— 只在本段自己的发声区间里排布，精度最高，推荐。
-3. **什么都不贴**：在全局提示词里留一个引导行，例如 `主播讲话内容的上屏字幕：`，后面逐行写稿，遇到 `[分镜1]：` 自动停止抽取。
+**开关 / Switches**：快捷条上的 `SUB ON / SUB OFF`（v2.165）是总开关，**默认 OFF = 完全不叠加字幕轨**，成片画面保持原样，状态随工作流保存。环境变量是保底：设了 `BSAI_H3_SUBTITLE_SYNC=1/0` 就以它为准（批量固化用），不设就听按钮。
+The `SUB ON / OFF` button is the master switch, **default OFF = no subtitle track at all** and the setting travels with the workflow. `BSAI_H3_SUBTITLE_SYNC=1/0` overrides the button when set (for batch runs).
 
-**它会怎么排 / How it behaves**：
+**样式和原有字幕一模一样 / Same look as the existing subtitles**：逐句 cue 与 v2.140 静态字幕共用同一条 drawtext 链 —— 字体 `subtitle_font`（默认 `msyh.ttc`）、字号 `subtitle_font_size`（默认 24）、颜色 `subtitle_color`（`#FFFFFF`）、底板 `subtitle_box` / `subtitle_box_color` / `subtitle_box_width`、水平居中 + 底部 5% 画高边距、行距 px×0.18。逐句上屏只是多挂了一个 `enable='between(t,a,b)'` 时间窗，没有新增任何样式参数。
+Cues share the exact same drawtext chain as the static subtitles; per-line timing only adds an `enable='between(t,a,b)'` window. No new style parameters.
 
-- 句子时长 ∝ 有效字符数（CJK/字母/数字计 1，标点空白不计），总时长严格等于有效语音总长，不漏字、不提前收尾；
-- **v2.164 起句界吸附实测停顿**：比例法只当先验，真正的句界由「句界 → 停顿」单调 DP 匹配决定，句子说完（语音停下）字幕立刻收、下一句等重新开口再上；逗号级短停顿不参与吸附，所以不会把一句话劈成两半。语速不均匀（拼读字母、念数字、重音拖长）时尤其明显 —— 实测句界误差从 0.52s 均值降到 0.06s，且不再出现「说到一半换字」；
-- 一句话正好跨段时会**在前后两段各自上屏**，接缝处不断字；
-- 单条最短显示 0.45s，且绝不越过下一条的起点；
-- 字幕样式（字体/字号/颜色/描边/底色）沿用卡片里原有的 `subtitle_*` 设置，不需要新增参数。
+**点 `SUB` 弹面板，一次设完全片（v2.167）/ Film-wide style panel**：字体下拉（读后端 `/h3_extender/fonts` 全量清单）、字号（8–200，按 544 高标定）、颜色（取色器 + `#RRGGBB`）、底板开关 / 底板色 / 边框宽，另有「恢复默认（雅黑 24 白字无底板）」。改的是 `clips_json` 里每个分镜的 `subtitle_*` 字段，逐卡仍可再单独微调；纯前端，**刷新页面即生效，不用重启**。
+
+**字号随画幅自动缩放 / Font size follows the frame**：实际像素 = `subtitle_font_size × 画面高 ÷ 544`，也就是恒定占屏高约 4.4%，横竖版视觉大小一致，差别只在窄画幅必须折行。下表是默认 24 的实测值（`BSAI_H3_SUBTITLE_SCALE` 可覆盖系数）：
+
+| 画幅 / Frame | 字号 / px | 占屏高 / % of H | 短句 / Short | 长句 / Long |
+|---|---|---|---|---|
+| 1088×1920（9:16） | 85 | 4.43% | 2 行 | 3 行 |
+| 1920×1088（16:9） | 48 | 4.41% | 1 行 | 1 行 |
+| 1920×1080（16:9） | 48 | 4.44% | 1 行 | 1 行 |
+| 1080×1920（9:16） | 85 | 4.43% | 2 行 | 3 行 |
+| 1024×1024（1:1） | 45 | 4.39% | 1 行 | 2 行 |
+| 720×1280（9:16） | 56 | 4.38% | 2 行 | 3 行 |
+
+竖版长句觉得压画面就把字号调到 20（竖版约 71px），想更醒目调到 28（约 99px，长句会更早折行）。
+On portrait, drop `subtitle_font_size` to 20 (~71px) if three lines feel heavy, or raise to 28 (~99px) for more presence.
+
+**时间轴怎么定 / How the timeline is decided**：三步，全部基于真实音频，不靠猜。
+Three steps, all driven by the actual audio.
+
+1. **VAD 找发声区间**：10ms/20ms 短时能量切语音段，得到每段起止、有效语音总长。
+2. **句界落点**：把三类候选放进**同一个单调 DP**——真静音停顿（基础代价 0）、VAD 间隙（0.25）、包络谷（0.9）；距离项按吸附半径归一化后只占 0.6，另外对 ≤0.30s 的短间隙按缺口长度加罚（句中换气）。含义很直白：**"这里是不是真的停下来了"压过"离按字数算的比例点有多近"**。
+3. **归属与收口**：每条 cue 按**句中点**归属唯一一段（跨段句子不再在相邻两段各烧一遍）；片尾若越过最后一次发声，收在最后一次发声 +0.25s；单条最短 0.45s，且不越过下一条起点。
+
+English: VAD gives speech spans; boundaries come from one monotone DP whose candidates are true silences (base cost 0), VAD gaps (0.25) and envelope dips (0.9), with a normalized distance term weighted 0.6 so **evidence of a real stop beats closeness to the character-count estimate**. Each cue belongs to exactly one segment by its midpoint, so a cross-segment line is never burned twice; the tail is clipped to the last voiced frame +0.25s.
+
+**为什么上一版会全错 / Why the previous build was off**：旧路由是二选一——真静音停顿够就用停顿，不够就整条切到"包络呼吸点"。连读的 TTS 常常只够一半（32s 素材：4 个真停顿 vs 7 个句界），于是句界被丢到字与字之间的谷上，开头两句就差 1.5s。
+The old router was all-or-nothing: enough true pauses meant pause snapping, otherwise the whole track fell back to envelope dips that sit between characters.
+
+**长句自动折行（v2.170）/ Long captions wrap**：一句话超过画面能放下的宽度时，`drawtext` 的居中算式会算出负偏移，左右一起被裁（1088 宽 + 85px 只放得下约 11 个全角字）。现在烧录前先排版：能一行就一行；放不下就按 2 行、3 行反算字号（**字号只缩不放**，2 行不低于 72%，到 3 行不设下限），断行优先落在标点后、标点不进行首、末行孤字并回上一行，最终宽度恒定在画面 90% 以内。
+Captions are laid out before burning: one line if it fits, otherwise 2–3 lines with the font scaled **down only** (2-line floor 72%), breaking after punctuation, width always within 90% of the frame.
+
+**歌曲 / 唱歌（`lip_audio`）也走这套字幕（v2.168）/ Songs are covered too**：`lip_audio` 是最高优先级驱动音轨，`lip_voice` 有值时直接接管，两者任一存在就生成逐句 cue。区别只在候选构成：带伴奏的歌从头到尾都有能量，VAD 静音少、包络谷多，DP 自然多选"谷"当乐句边界；清唱或间奏真空的地方照样能吃到真停顿。日志会写清本次实际用了哪几类候选。
+`lip_audio` is the top-priority driver; either port produces cues. Accompanied songs simply end up with more dip candidates and fewer true silences, and the DP picks accordingly — you no longer have to tell it "this is a song".
 
 **日志核对 / Check the log**：
 
 ```
-[H3 Subtitle] v2.163 口播字幕轴同步: 文案 8 句 (来源: 全局提示词字幕块, 模式: global), 语音段 7, 有效语音 26.84s / 全长 30.00s → 10 条 cue 分发到 3/3 段 | 句界吸附停顿 7/7
-[H3 Subtitle] v2.163 口播字幕已烧 h3_clip_2242_1_xxxx.mp4: 4 条 cue
+[H3 Subtitle] v2.171 口播字幕轴同步: 文案 14 句 (全局提示词字幕块, global),
+  语音段 16, 有效语音 28.28s / 全长 31.37s → 14 条 cue 分发到 4/4 段
+  | 句界吸附 11/13 | 候选 混合候选 真静音 4 / 间隙 7 / 包络谷 0 | cov=0.9
+[H3 Subtitle]   seg2   0.64-  2.30 (1.66s) 把最前沿的模型，
+[H3 Subtitle]   seg2   2.32-  3.98 (1.66s) 变成今天就能上手的工作流。
+[H3 Subtitle] v2.171 口播字幕已烧 h3_clip_2242_1_xxxx.mp4: 14 条 cue
 ```
 
-`句界吸附停顿 A/B` 里 A 是成功吸到停顿上的句界数、B 是句界总数；A 明显小于 B 通常说明这条音轨停顿很少（连读多），此时会退回纯比例口径，属正常。
+- `句界吸附 A/B`：A 是落在真停顿或间隙上的句界数，B 是句界总数。
+- `候选 真静音 / 间隙 / 包络谷`：本次实际选中的三类各多少。**口播片里"包络谷"越接近 0 越可靠**；如果口播片大量落到包络谷，多半是底噪偏大（停顿里能量不低），要么降底噪重录，要么手动收紧 `BSAI_H3_SUBTITLE_SNAP_TOL`。
+- 逐条 cue 表就是最终烧录的时间码，错位排查直接对着它看。
+- English: `句界吸附 A/B` counts boundaries snapped onto a real pause or gap; the candidate split shows which kind was used — for speech, **envelope dips near 0 means solid alignment**. The per-cue table is the exact burn timeline.
 
-**开关 / Switches**：快捷条上的 `SUB ON / SUB OFF` 按钮（v2.165）——**默认 SUB OFF = 完全不叠加字幕轨**，成片画面保持原样；点成 ON 才按发声时间逐句上屏，状态随工作流保存。字幕是开是关只看这个按钮，不用改 bat。环境变量仍是保底：设了 `BSAI_H3_SUBTITLE_SYNC=1/0` 就以它为准（批量固化用），不设就听按钮。另有 `BSAI_H3_SUBTITLE_MIN_CUE`（单条最短显示，默认 0.45）、`BSAI_H3_SUBTITLE_SNAP=0`（关掉句界吸附，回到纯比例）、`BSAI_H3_SUBTITLE_SNAP_TOL`（默认 1.5s，吸附半径）。
+**常见问题 / Troubleshooting**：
 
-**外观和原来的字幕一模一样 / Same look as the existing subtitles**：逐句 cue 和 v2.140 静态字幕共用同一条 drawtext 链——字体 `subtitle_font`（默认 `msyh.ttc`）、字号 `subtitle_font_size`（默认 24，实际像素 = size×画高/544）、颜色 `subtitle_color`（默认 `#FFFFFF`）、底板 `subtitle_box` / `subtitle_box_color` / `subtitle_box_width`、水平居中 + 底部 5% 画高边距、行距 px×0.18。逐句上屏只是多挂了一个 `enable='between(t,a,b)'` 时间窗，没有新增任何样式参数，卡片里原来怎么调，现在还是怎么调。
+- **完全没有字幕**：先看快捷条是不是 `SUB OFF`，日志只会有一行 `开关关闭 → 不叠加任何字幕`。
+- **字幕整体偏移**：看 `文案 N 句` 是否和音频内容对得上；句数差太多会打印"文案与音频不匹配"告警——那说明字幕块不是这条音频的稿子，任何对齐算法都救不了。
+- **某句重复出现**：v2.171 起已按句中点唯一归属，若仍重复，升级后重启进程再看 cue 表。
+- **报 `'IndexTTSBridge' object is not subscriptable`**：上游 IndexTTS 的 Loader / Synthesis 被 Ctrl+B 旁路了，`INDEX_TTS_MODEL` 直通进了音频口。v2.172 起会直接报出端口名和两种修法；修法就是在该节点上按 Ctrl+B 恢复，或把 `lip_voice` 改接已合成好的音频。
 
-**句界只落在"真的停下来"的地方（v2.171）/ Boundaries only where speech actually stops**：以前的句界路由是二选一 —— 真静音停顿够就用停顿吸附，不够就整条切到"包络呼吸点"。连读的 TTS 配音常常只够一半（32s 素材：4 个真停顿 vs 7 个句界），于是句界被丢到字与字之间的包络谷上，开头两句就差 1.5s，看起来就是"字幕完全没跟上口型"。现在三类候选一起进同一个 DP：**真静音停顿**（基础代价 0）、**VAD 间隙**（0.25）、**包络谷**（0.9），距离项按吸附半径归一化后只占 0.6 —— 是不是真停顿，压过离比例先验多近。同一个素材实测 7 个句界全部落在语音真正停下的位置。另外每条 cue 只归属一段（按句中点），跨段的句子不会在相邻两段各烧一遍。日志会打印逐条 cue 时间表，方便一眼核对。
+**回退 / Rollback**：
 
-English: the old router was all-or-nothing — enough true pauses meant pause snapping, otherwise the whole track fell back to RMS "breath" dips, which sit between characters and put the first two lines 1.5s off. All three candidate kinds now share one monotone DP (base cost 0 / 0.25 / 0.9, normalized distance weighted 0.6), so pause evidence beats proximity. Each cue also belongs to exactly one segment (by midpoint), so cross-segment lines are no longer burned twice. Per-cue timing is logged.
-
-**长句自动折行，不再左右裁字（v2.170）/ Long captions wrap instead of being clipped**：一句话超过画面能放下的宽度时，`drawtext` 的居中算式会算出负偏移，把左右两边一起推到画外 —— 竖屏 1088×1920、默认字号 24（=85px）只放得下约 11 个全角字，16 字的句子开头两个字就没了。现在烧录前先排版：能一行就一行；放不下按 2 行、3 行反算字号（**字号只缩不放**，2 行不低于原字号 72%，到 3 行不再设下限，宁可缩小也不堆成 5 行压住画面），断行优先落在标点后、标点不进行首、末行孤字并回上一行。字幕最终宽度恒定在画面 90% 以内，样式参数（字体/字号/颜色/底板/边距）都不用改。1 句 1 行太长的极端情况下（比如一整段文案塞进一条 cue），最好的办法还是在提示词里按句拆行 —— `SUB` 会自动把每行当独立 cue。
-
-English: when a caption is wider than the frame, `drawtext`'s centered `x` goes negative and both ends get clipped (1088-wide portrait + size 24 = 85px fits only ~11 full-width chars). Captions are now laid out before burning: one line if it fits, otherwise 2–3 lines with the font scaled **down only** (2-line floor 72% of the configured size), breaking after punctuation, never starting a line with punctuation, folding a lone trailing character back. Final width always stays within 90% of the frame; no style parameter changes.
-
-**全片统一样式 / Film-wide style panel（v2.167）**：点 `SUB` 按钮（或按钮里那个 `▾`）会在下方弹出面板，一次设完全片：字体下拉（读后端 `/h3_extender/fonts` 全量清单）、字号（8–200，按 544 高标定）、颜色（取色器 + `#RRGGBB` 文本）、底板开关 / 底板色 / 边框宽，另有「恢复默认（雅黑 24 白字无底板）」。面板改的是 `clips_json` 里每个分镜的 `subtitle_*` 字段，所以逐卡仍可再单独微调；这一项是纯前端，**刷新页面即生效，不用重启**。
-
-**歌曲 / 唱歌（`lip_audio`）也走这套字幕（v2.168）/ Songs and singing are covered too**：歌词字幕和口播共用同一条链路 —— `lip_audio` 是最高优先级的驱动音轨，`lip_voice` 有值时直接接管，两者任一存在就会生成逐句 cue，`SUB ON` 一开就按发声时间上屏。区别只在句界怎么定：带伴奏的歌曲从头到尾都有能量，VAD 找不到静音（覆盖率≈100%），按停顿吸附必然落空。这时自动切「歌曲模式」——从 RMS 包络里找**换气点**（乐句之间的局部谷），再用「每句实际时长 / 全曲时长 ≈ 该句字数 / 总字数」＋「每段间隔 ≈ 按字数分配的期望句长」＋「谷越深越像换气」做一次**有序子集 DP**，从整首歌的候选谷里挑出 N-1 个当句界（v2.169 起，节距先验不再取候选谷间距中位数 —— 谷密度每 0.7s 一个，中位间距只有真实句长的一半，会把边界全挤到前段、末句吞掉整段尾巴）。之所以不在先验附近找最近低点：歌里每句的时长和字数本来就不成正比（拖音、快唱、间奏），先验常偏 2s 以上，窗口再大也会踩空。日志会写成 `句界吸附呼吸点 A/B (连续发声 0.98 → 歌曲模式)`。
-
-**口播和歌曲怎么区分（v2.169）/ Telling speech from song**：以前只看"发声覆盖率"——超过 0.80 就当歌曲。但连续口播（换气也算发声）实测能到 0.88，会被误判成歌，于是句界去吸句中换气点，一句话被劈两半。现在改成看**停顿里到底有没有能量**：句子级停顿（≥0.30s）区间的包络均值 ÷ 全片有声段 75 分位能量，比值 ≤0.02 才算"真的没声音"。真静音停顿够每个句界用 → 走口播停顿路径；不够 → 才进歌曲呼吸点路径。日志会直接写清楚：`分流 口播停顿 (真静音停顿 7/7 cov=0.88)` 或 `分流 歌曲呼吸点 (真静音停顿 0/5 cov=0.82)`。
-
-**吸附半径按句长自适应（v2.169）**：`BSAI_H3_SUBTITLE_SNAP_TOL` 不设时不再固定 1.5s，而是 `max(1.5, 0.5 × 句均发声时长)`（8 句 / 55s → 约 3.0s）。固定 1.5s 在长素材上实测 7 个停顿只吸上 1 个，等于白吸；放宽后 5/7，句界落在真停顿上。想手动指定仍然直接设这个环境变量。
-
-**末句不再挂到片尾（v2.169）**：比例法会把最后一句拖到片尾（口播多挂 6s 无声画面、歌曲尾奏更久）。现在若某条 cue 的结束越过"全片最后一次发声"，就收在最后一次发声 +0.25s。只处理片尾，句中停顿不动。
+| 环境变量 | 作用 / Effect |
+|---|---|
+| `BSAI_H3_SUBTITLE_SYNC=1/0` | 强制开/关，胜过按钮 / override the button |
+| `BSAI_H3_SUBTITLE_BURN=0` | 全局关烧录 / disable burning entirely |
+| `BSAI_H3_SUBTITLE_SNAP=0` | 关掉全部吸附，回纯比例口径 / pure proportional layout |
+| `BSAI_H3_SUBTITLE_SNAP_TOL` | 吸附半径（不设则 `max(1.5, 0.5×句均发声)`） / snap radius |
+| `BSAI_H3_SUBTITLE_MIN_CUE` | 单条最短显示，默认 0.45s / minimum cue length |
+| `BSAI_H3_SUBTITLE_SCALE` | 字号系数，默认 1/544 / font scale factor |
+| `BSAI_H3_SUBTITLE_ROUTE=legacy` | 退回 v2.169 的"停顿/呼吸点二选一"路由 / legacy router |
 
 ### 八、重启与验收清单 / Restart & acceptance checklist
 
@@ -171,10 +217,14 @@ English: when a caption is wider than the frame, `drawtext`'s centered `x` goes 
 2. 重渲一条对口型/口播片，先在日志里找齐上面各条 `v2.162` / `v2.161` / `v14.240` / `v2.159` 标记。
 3. 成片用 `silencedetect` 查后半段静音，用逐帧口部运动能量对音频包络做互相关查口型（`ncc@0` 应在 0.3 以上；只有 0.0x 说明压根没被音频驱动）。
 4. 竖向工作流顺手确认成片分辨率与工作流选择的宽高比一致（9:16 就应是 1088×1920，而不是 1920×1088）。
-5. 口播片检查字幕是否**逐句**跟随：日志里要有 `v2.163 口播字幕轴同步: 文案 N 句 … → M 条 cue`，逐段烧录时有 `v2.163 口播字幕已烧 …: K 条 cue`；成片应「说到哪句、出哪句」，停顿处字幕消失。若快捷条是 `SUB OFF`，日志只会有 `v14.445 口播字幕轴同步: 开关关闭 → 不叠加任何字幕` 一行，成片不该有任何字幕——先确认按钮状态再看日志。
-6. MV / 唱歌片（`lip_audio`）开 `SUB ON` 后，日志应出现 `→ 歌曲模式`，且 `句界吸附呼吸点 A/B` 的 A 至少接近 B（不含间奏的长歌可能略少）；成片应当「唱到哪句、出哪句」，副歌不出现整屏糊着的长句。
-7. 先看 `分流` 字段确认走对了路：口播应写 `分流 口播停顿 (真静音停顿 7/7 …)`，带伴奏的歌应写 `分流 歌曲呼吸点 (真静音停顿 0/5 …)`。若口播被写成"歌曲呼吸点"，说明录音底噪偏大（停顿里比值 >0.02），字幕会切在句中换气上 —— 要么降底噪重录，要么 `BSAI_H3_SUBTITLE_SNAP_TOL` 手动调半径；若歌曲被写成"口播停顿"，多半是清唱或间奏真的没伴奏，此时按停顿上屏反而更准。
-8. 末句核对：成片最后一句不该在人物已经停止说话的画面上继续挂着。若要临时关掉全部吸附回到纯比例，设 `BSAI_H3_SUBTITLE_SNAP=0`。
+5. 口播片检查字幕是否**逐句**跟随：日志里要有 `口播字幕轴同步: 文案 N 句 … → M 条 cue`，逐段烧录时有 `口播字幕已烧 …: K 条 cue`；成片应「说到哪句、出哪句」，停顿处字幕消失。若快捷条是 `SUB OFF`，日志只有 `开关关闭 → 不叠加任何字幕` 一行，成片不该有任何字幕——先确认按钮状态再看日志。
+   For speech clips, look for `文案 N 句 … → M 条 cue` and `口播字幕已烧 …: K 条 cue`; the film should reveal each line as it is spoken and go clean during pauses. With `SUB OFF` the log holds a single `开关关闭` line and the film must be subtitle-free.
+6. MV / 唱歌片（`lip_audio`）开 `SUB ON` 后，日志的 `候选 混合候选` 里「包络谷」占比会明显上升（伴奏让整条音轨都有能量），`句界吸附 A/B` 的 A 应接近 B；成片应当「唱到哪句、出哪句」，副歌不出现整屏糊着的长句。
+   For songs on `lip_audio`, expect more `包络谷` candidates (the backing track keeps energy everywhere) and A close to B in `句界吸附 A/B`; the chorus must not collapse into one long caption.
+7. 对齐质量就看两个字段：`句界吸附 11/13` 与 `候选 混合候选 真静音 x / 间隙 y / 包络谷 z`。**口播片 z 越接近 0 越可靠**；z 很大通常是底噪偏大（停顿里还有能量），要么降底噪重录，要么手动收紧 `BSAI_H3_SUBTITLE_SNAP_TOL`；若同时提示「文案与音频不匹配」，那是稿子本身不对，别调参数。
+   Judge alignment from two fields: snapped boundaries `A/B` and the candidate split. **For speech, dips near 0 means solid alignment.** A large dip count usually means noisy floor — denoise the take or tighten `BSAI_H3_SUBTITLE_SNAP_TOL`; if the "text does not match this audio" warning also appears, the script itself is wrong, not the parameters.
+8. 逐条核对：日志新增的 cue 表（`seg2  0.64- 2.30 (1.66s) …`）就是最终烧录时间码，任取中间两句在成片的对应时间点抽帧，字幕内容与时机应完全一致。末句不该在人物停止说话的画面后继续挂着；要临时关掉全部吸附回到纯比例，设 `BSAI_H3_SUBTITLE_SNAP=0`。
+   The per-cue table in the log is the final burn timeline — sample the film at those timestamps and the text must match. The last line must not hang past the final voiced frame; `BSAI_H3_SUBTITLE_SNAP=0` falls back to pure proportional layout.
 
 ---
 
@@ -182,6 +232,30 @@ English: when a caption is wider than the frame, `drawtext`'s centered `x` goes 
 
 > 本节为 v14.311 新增，帮助你在 30 个渲染管道档位中快速选到**最佳画质**或**最佳速度**的搭配。
 > This section (added v14.311) helps you pick the best-quality or best-speed recipe among the 30 render-pipeline tiers.
+
+### 〇、Tela 原生双采档怎么用 / Native Tela two-pass
+
+**选档**：`render_pipeline` 选 `BSAI Tela 3-step Dual-Pass (Tela engine)`（日志里写作 `BSAI Tela 三步双采`）。这一档的采样**不经过 ComfyUI** —— 在 tela 子进程里完成，工厂仍然负责分镜、参考图、磁盘缓存与拼接。
+Pick `BSAI Tela 3-step Dual-Pass (Tela engine)`. Sampling runs inside the tela subprocess rather than ComfyUI; the factory still owns storyboard, reference images, disk cache and stitching.
+
+**引擎来源**：内嵌在 `pro_v44\tela_runtime`（v0.5.18-cu134），**不依赖 Mie-Tela 插件**，删掉外部插件不影响出片。
+The engine ships inside `pro_v44\tela_runtime` (v0.5.18-cu134) and does **not** depend on the Mie-Tela plugin.
+
+**三步结构**：
+
+| 步 | 做什么 | 关键参数 |
+|---|---|---|
+| 1 采 | Tela Ref2VA int4 + nvfp4 TE，草稿出片 | lcm/Pika 6 步，shift 12/3，草稿分辨率见日志（如 544×960） |
+| 转场 | latent 3D 卷积放大 x2.000 | `minimax_h3_latent_upscaler_3d_conv_v1_bf16`，fp16，T 轴 overlap=5 |
+| 2 采 | Tela refine 原生直出成片分辨率 | euler 3 步，denoise 0.20 + TaoMate 0.75 |
+
+**口型**：一采用 `--audio forced` 强制喂 `lip_voice`，不再让引擎自造对白音轨（v2.161）。日志核对：`[H3 Tela] 1采强制音频 = lip_voice (8.00s @ forced, 覆盖 192 帧 ≈ 8.00s)`。
+Pass 1 is forced to use `lip_voice` via `--audio forced`; the engine no longer invents its own dialogue track (v2.161).
+
+**边界 / Boundaries**：Tela 没有 keyframe/mask 接口，该档**不参与**一镜到底的 motion context 链路；时间分块在本档同样被全局屏蔽（`TEMPORAL_CHUNK_DISABLED`）。竖版只按标量倍率放大，不会被扳成横版。
+Tela exposes no keyframe/mask interface, so the motion-context chain is not used in this tier; temporal chunking stays globally disabled. Portrait frames are only scaled, never reoriented.
+
+**回滚**：`BSAI_TELA_FORCE_LIP_AUDIO=0` 让一采回到 `--audio generate`（口型会重新对不上，只用于对照排查）。
 
 ### 一、先选模式：分镜剪辑 vs 一镜到底 / Pick the mode first
 
@@ -744,7 +818,7 @@ output/H3_transparent_video/<时间戳>_h3_transparent/
 >
 > All version notes (v2.67 → v1.0, bilingual) live on the dedicated changelog page.
 >
-> **当前版本 / Current: v2.171**（字幕句界改为混合候选 DP、跨段不再重复，根治与口型错位；长句按画宽折行不裁字；加口播/歌曲分流判据、吸附半径自适应、末句长挂三项根治，加歌曲字幕呼吸点对齐、口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向七项，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
+> **当前版本 / Current: v2.173**（字幕句界改为混合候选 DP、跨段不再重复，根治与口型错位；长句按画宽折行不裁字；字号随画幅等比缩放；音频端口类型前置校验；崩溃日志归位 logs/。此前 v2.169 的口播/歌曲分流判据、吸附半径自适应、末句长挂三项根治，加歌曲字幕呼吸点对齐、口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向七项，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
 
 ---
 
