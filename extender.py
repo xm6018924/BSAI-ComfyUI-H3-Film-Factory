@@ -2659,6 +2659,39 @@ def _ls_auto_clip_durations_by_audio(clips, lip_audio, fps=24.0):
     return new_clips, modified
 
 
+def _lip_even_frames(total_duration: float, clips, ctx_frames: int, fps: float = 24.0):
+    """v2.162: 把音频总时长按 H3 帧网格**均分**成每段净帧数。
+
+    渲染端对净帧数有硬约束: clip1 必须 %17==5, 开 context 的 clip2+ 净帧数
+    必须 %17==0(因为 目标+22 再 align 到 %17==5, 22≡5 mod 17)。旧实现直接
+    clip_durations = total/N(例 29.98/5=5.95s)是"非网格"值, 渲染端会 align 拉长
+    到 6.58s, 音频段却仍只有 5.95s → 每段尾部补零静音。
+    """
+    n = max(1, len(clips))
+    total_frames = max(1, int(round(float(total_duration) * float(fps))))
+    ctx = max(0, int(ctx_frames or 0))
+    ctx_flags = []
+    for i, c in enumerate(clips):
+        _on = bool(c.get("context_enabled", True)) if isinstance(c, dict) else True
+        ctx_flags.append(bool(ctx and i > 0 and _on))
+    if n == 1:
+        k = int(round((total_frames - (0 if ctx_flags[0] else 5)) / 17.0))
+        k = max(0, k)
+        return [max(17, 17 * k if ctx_flags[0] else 5 + 17 * k)]
+    # total ≈ 5(首段余数) + 17 * K
+    K = max(n - 1, int(round((total_frames - 5) / 17.0)))
+    base = K // n
+    rem = K - base * n
+    frames = []
+    for i in range(n):
+        k = base + (rem if i == n - 1 else 0)
+        if i == 0 or not ctx_flags[i]:
+            frames.append(5 + 17 * k)
+        else:
+            frames.append(17 * k)
+    return frames
+
+
 def _split_lip_audio_by_clips(lip_audio, clips, fps=24.0, context_frames=0,
                               explicit_clip_durations=None):
     """Split a full lip-sync audio into per-clip segments based on clip durations.
@@ -2787,11 +2820,34 @@ def _split_lip_audio_by_clips(lip_audio, clips, fps=24.0, context_frames=0,
     if sum_clip_dur > total_duration + 0.01:
         _ratio = sum_clip_dur / total_duration
         if _ratio > 1.3:
-            _per_seg = total_duration / len(clip_durations)
-            clip_durations = [_per_seg] * len(clip_durations)
-            print(f"[H3 LipSync] CLIP总时长({sum_clip_dur:.1f}s) > 音频总时长({total_duration:.1f}s)，"
-                  f"差异 {_ratio:.2f}x > 1.3x, clips duration 口径可能不准, "
-                  f"等分到 {len(clip_durations)} 段 (每段 {_per_seg:.2f}s)")
+            # v2.162 (2026-12-11): 均分必须落在 H3 帧网格上, 并把段长写回 clips。
+            # 旧实现 clip_durations = total/N (实测 29.98s/5 = 5.95s) 不是网格值,
+            # 渲染端再 align 成 6.58s, 而音频段只有 5.95s → 每段尾部补零;
+            # 更糟的是被 v14.251 关掉的 clip 仍占着 10s 时长, 让 CLIP 总时长虚高到
+            # 52.6s, 于是 29.98s 音频被均分给 5 段(其中 2 段根本不渲染) → 真正出片的
+            # 每段只剩 5.95s 音频配 10s 画面, 成片从 5.95s 起全程静音
+            # (用户实测 h3_clip_2242_1_1796957414.mp4: silence_start 5.954s)。
+            _sync_video = str(os.environ.get("BSAI_H3_LIP_SYNC_VIDEO", "1")).strip().lower() \
+                not in ("0", "false", "off", "no", "")
+            if _sync_video:
+                _frames_list = _lip_even_frames(total_duration, clips, _ctx_frames, fps)
+                clip_durations = [float(f) / float(fps) for f in _frames_list]
+                _re_enabled = 0
+                for _c in clips:
+                    if isinstance(_c, dict) and not _c.get("render_enabled", True):
+                        _c["render_enabled"] = True
+                        _re_enabled += 1
+                print(f"[H3 LipSync] v2.162 CLIP总时长({sum_clip_dur:.1f}s) > 音频总时长"
+                      f"({total_duration:.1f}s), 差异 {_ratio:.2f}x > 1.3x → 按 17 帧网格均分到 "
+                      f"{len(clip_durations)} 段 ("
+                      + "/".join(f"{d:.2f}s" for d in clip_durations) + "), 视频段长锁定为音频段长"
+                      + (f", 重新启用被自动关闭的 {_re_enabled} 段" if _re_enabled else ""))
+            else:
+                _per_seg = total_duration / len(clip_durations)
+                clip_durations = [_per_seg] * len(clip_durations)
+                print(f"[H3 LipSync] CLIP总时长({sum_clip_dur:.1f}s) > 音频总时长({total_duration:.1f}s)，"
+                      f"差异 {_ratio:.2f}x > 1.3x, clips duration 口径可能不准, "
+                      f"等分到 {len(clip_durations)} 段 (每段 {_per_seg:.2f}s)")
         else:
             # v14.253 (fix): 不再按比例缩放每一段。
             # 旧实现按 total/sum 等比缩小所有段(实测 26.264s 音频 / 26.625s 视频
@@ -2871,6 +2927,31 @@ def _split_lip_audio_by_clips(lip_audio, clips, fps=24.0, context_frames=0,
             print(f"  clip[{i+1}]: {d:.2f}s ({int(seg['waveform'].shape[-1])} samples, 头部重叠 {_ov_d:.2f}s)")
     if len(segments) > 5:
         print(f"  ... 共 {len(segments)} 段")
+
+    # v2.162 (2026-12-11): 把最终生效的段时长写回 clips。
+    # 渲染端帧数是从 cfg["duration"] 反推的, 不写回就必然出现"音频 5.95s / 画面 10s"
+    # 这种错配, 段尾只能补零 → 成片后半段静音。写回后视频帧数与音频段严格等长。
+    _sync_video = str(os.environ.get("BSAI_H3_LIP_SYNC_VIDEO", "1")).strip().lower() \
+        not in ("0", "false", "off", "no", "")
+    if _sync_video:
+        _synced = []
+        for _i, _d in enumerate(clip_durations):
+            if _i >= len(clips) or not isinstance(clips[_i], dict):
+                break
+            try:
+                _old = float(clips[_i].get("duration", 0.0))
+            except (TypeError, ValueError):
+                _old = 0.0
+            if abs(float(_d) - _old) > (1.0 / float(fps)):
+                # 记下用户原始 duration: 渲染结束后在 _state_json 之前还原,
+                # 免得音频驱动的临时段长把用户分镜模板永久改小(下次换更长的
+                # 音频时模板上限变小 → 台词被丢弃)。
+                clips[_i].setdefault("_lip_orig_duration", _old)
+                clips[_i]["duration"] = float(_d)
+                _synced.append(f"{_i + 1}:{_old:.2f}->{float(_d):.2f}s")
+        if _synced:
+            print(f"[H3 LipSync] v2.162 段时长已写回 clips ({len(_synced)} 段): "
+                  + ", ".join(_synced) + " → 视频帧数与音频段等长, 段尾不再补零")
 
     return segments
 
@@ -22324,6 +22405,11 @@ class BSAIH3FilmFactory:
             else:
                 break
 
+        # v2.162: 还原被音频驱动临时改写的段时长, 再把状态写回前端。
+        # 否则用户的分镜模板会被"上一次音频"的段长覆盖, 换更长台词时被截断。
+        for _c in clips:
+            if isinstance(_c, dict) and "_lip_orig_duration" in _c:
+                _c["duration"] = _c.pop("_lip_orig_duration")
         normalized_json = _state_json(clips, active_prompt_pack_signature)
         if resolution.get("mode") == "auto_from_ref" and resolution.get("guide_ref") is not None:
             resolution_text = (

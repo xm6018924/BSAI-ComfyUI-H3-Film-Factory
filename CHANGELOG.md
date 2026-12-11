@@ -4,6 +4,16 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.162 (2026-12-11) 口播成片后半段静音根治：视频段长锁定音频段长 / clip duration now follows the lip segment
+
+- 现象（用户）：工作流 `BSAI_H3_Film_Factory电影工厂-声音克隆口播直播专用1088X1920.json` 出片 `h3_clip_2242_1_1796957414.mp4`（10.13s / 243 帧 / 1088x1920 / 32k 立体声）**从 5.95s 起整段没声音**到片尾。`silencedetect(-45dB,0.3s)` 实测 `silence_start: 5.954625`，前半 mean −15.2dB、后半 mean −23.2dB。
+- 根因（口径错配，链式三处叠加）：① 上游 IndexTTS 只给 29.98s 台词，工作流却是 5 分镜 × `duration=10`（50s）；② `_ls_auto_clip_durations_by_audio` 把 5 段改成 10/10/9.98 并把 clip4/5 置 `render_enabled=False`，但 `_split_lip_audio_by_clips` 构建 `clip_durations` 时**没有跳过 disabled 段**，`sum_clip_dur` 虚高到 52.6s → 命中 `52.6/29.8 = 1.77x > 1.3x` 的「等分」兜底，音频被切成 5×5.95s（clip2-5 各 6.87s 含 0.92s 头部重叠）；③ 渲染端帧数仍按 `cfg["duration"]=10` 反推 243/277 帧 → 每段音频只覆盖 5.95s，剩下 4.05~4.17s 由 `torch.zeros` 补零 → 每段后半静音，成片段尾 4.19s 全静音。
+- 改法（让视频跟着音频走，而不是把音频拉长；v14.252 起已明确禁用 atempo 拉长 lip_voice）：新增 `_lip_even_frames(total_duration, clips, ctx_frames, fps)`，把总帧数按渲染端真实网格切分——首段净帧 `%17==5`、开 context 的 clip2+ 净帧 `%17==0`，余数给末段；1.3x 兜底分支改用它算出每段净帧数并换算段时长，同时把被自动关闭的段重新 `render_enabled=True`（保住全部 5 个分镜）；最后在返回前**把生效段时长写回 `clips[i]["duration"]`**（渲染端 `_duration_to_frames` / `目标+context` 两条帧数推导都与该网格严格幂等，故音画逐段等长）。
+- 模板保护：写回时用 `_lip_orig_duration` 记下用户原始时长，渲染结束在 `_state_json` 之前还原并抹掉该键——避免「上一次音频」的段长把用户分镜模板永久改小，导致下次换更长台词时被截断。
+- 开关：`BSAI_H3_LIP_SYNC_VIDEO=0` 回滚到旧口径（只切音频、不改段长）。
+- 影响面：只改 `_split_lip_audio_by_clips` 的段时长决策与写回，音频切分样本口径、重叠、断点剔除、AV latent 注入、二采 refine 全部不变；非 lip_voice 档（纯歌曲/无对口型）不进入该分支。
+- 验证：`py_compile` + AST OK（23513 行）。AST 抽出真实函数桩测（29.77s / 5 段 / ctx=22 / 24fps）：段长写回 `5.875 / 5.667 / 5.667 / 5.667 / 7.083`，逐段「视频净帧 vs 音频净样本」差 **全部 +0.000s**（修复前 clip1 差 4.05s 静音）；5 段全部重新启用；模板还原回 10.0s 且无残留键。对照组：3 段 ×10s 正常口径不误伤（前两段差 0.000s，末段 −0.185s 落在片尾）；`BSAI_H3_LIP_SYNC_VIDEO=0` 时不写回。真机需重渲一次验收。
+
 ### v2.161 (2026-12-11) Tela 口型根治：一采改用 `--audio forced` 强制喂 lip_voice / Tela 1st pass now forces the lip track
 
 - 现象（用户）：Tela 三步双采档三段出片（`h3_clip_2242_1/2/3`）**声音是对的（就是 lip_voice），但人物口型全部对不上**。量化取证：按口部带（y 0.36–0.64 / x 0.28–0.72）逐帧运动能量 vs 音频 RMS 包络做互相关，clip1/2/3 的 `ncc@0` 仅 +0.144 / +0.048 / +0.038，最佳滞后也只是 ±0.13~0.27 的噪声级 —— 不是「整体偏移」而是「压根没被音频驱动」。
