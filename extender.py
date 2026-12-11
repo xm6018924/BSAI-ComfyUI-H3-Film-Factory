@@ -15377,6 +15377,17 @@ class BSAIH3FilmFactory:
                 "tooltip": "v2.176 SUB AUTO (default ON). When neither the clip cards nor the global prompt carry subtitle text, transcribe the lip_audio vocals (demucs vocal separation + whisper large-v3) into an editable SRT draft at output/bsai_subtitles/extender_<node>.srt, then burn it. Edit that SRT and re-render to use your text without running ASR again. OFF = no transcription; nothing is burned when no text was written. Env BSAI_H3_SUBTITLE_ASR=0 overrides everything.",
             },
         )
+        # v2.179 (2026-12-11): Tela 档口型优先（默认关，只影响 Tela 三步双采档）。
+        # 生效方式：2采 refine denoise 0.20->0.10、步数 3->4、TaoMate LoRA 0.75->0.45，
+        # 让二采少改写脸/嘴，把一采 (audio_mode=forced) 已经对上的口型保留下来。
+        # 代价：二采修细节能力下降（发丝/皮肤略糙），只在口型优先时开。
+        optional["tela_lip_priority"] = (
+            "BOOLEAN",
+            {
+                "default": False,
+                "tooltip": "v2.179 Tela lip-sync priority (default OFF, only affects the 'BSAI Tela 3-step Dual-Pass' tier). ON = 2nd pass refine denoise 0.20 -> 0.10, steps 3 -> 4, TaoMate LoRA 0.75 -> 0.45, so the refine pass rewrites less of the face and keeps the mouth shape the 1st pass already locked onto the lip_audio. Trade-off: slightly softer fine detail (hair/skin). Nearest-path tip: lip-sync is only readable on medium/close shots facing camera.",
+            },
+        )
         # v14.360: 换脸工序**不再追加 widget** —— 追加会改变电影工厂的既有参数位置，
         # 让旧版工作流(71 项)载入时尾部错位/NaN。改为"档位化"：
         #   下拉「Viggle Remake 视频改写 (6步 换人/增删改)」     = 纯 Viggle 出片，不换脸(默认)
@@ -16279,6 +16290,19 @@ class BSAIH3FilmFactory:
                 print(f"[H3 Extender] v2.153 Tela 超分开关配置失败, 保持原样: {_e_ug}", flush=True)
             globals()["_BSAI_TELA_ACTIVE"] = True
             globals()["_BSAI_TELA_CFG"] = _tela_cfg
+            # v2.179: 口型优先 —— 只动 Tela 档的二采强度，不碰其他档位配方。
+            # 二采 denoise 0.20 会把一采已经锁在 lip_audio 上的嘴型再重画一遍，
+            # 降到 0.10 + 4 步 + TaoMate 0.45，二采基本只修细节不重造五官。
+            if bool(kwargs.get("tela_lip_priority", False)):
+                _tela_cfg["refine_denoise"] = 0.10
+                _tela_cfg["refine_steps"] = 4
+                _tela_cfg["taomate_strength"] = 0.45
+                globals()["_BSAI_TELA_CFG"] = _tela_cfg
+                refine_steps, refine_denoise = 4, 0.10
+                refine_upscale_factor, refine_align_to = 2.0, 32
+                print("[H3 Extender] 👄 v2.179 Tela 口型优先: 2采 denoise 0.20->0.10, "
+                      "步数 3->4, TaoMate 0.75->0.45 (二采少改写脸, 保留一采口型; "
+                      "细发/皮肤细节会略软)", flush=True)
             print("[H3 Extender] 🐑 v2.153 BSAI Tela 三步双采 (Tela 原生引擎): "
                   "1采 = Tela Ref2VA int4 + nvfp4 TE + lcm/Pika 6步固定结 (shift 12/3, 草稿 960x544); "
                   "latent 3D 卷积放大 x2.0 -> 2采 = Tela refine euler 3步 denoise 0.20 + TaoMate 0.75 (1920x1088 原生直出); "

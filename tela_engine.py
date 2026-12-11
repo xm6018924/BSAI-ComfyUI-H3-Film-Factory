@@ -291,7 +291,10 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
 
     LoRA = native["LoRA"]
     pika_lora = LoRA(resolve_path("loras", conf["pika_lora"]), 1.0)
-    taomate_lora = LoRA(resolve_path("loras", conf["taomate_lora"]), 0.75)
+    # v2.179: TaoMate 强度可配（默认 0.75）。口型优先时工厂传 0.45 —— 这颗 3 步
+    # LoRA 会重造五官细节，压得太狠会把一采已经对上音频的嘴型抹掉。
+    _taomate_w = float(conf.get("taomate_strength", 0.75) or 0.75)
+    taomate_lora = LoRA(resolve_path("loras", conf["taomate_lora"]), _taomate_w)
 
     # ---- v2.161 (2026-12-11): 一采必须拿 lip_voice 当「强制音频」 ----
     # 旧实现一采 reference_audio=None 且 audio_mode 缺省 "generate": 引擎按
@@ -399,7 +402,7 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
     video_out = refined["samples"]
     log(f"[H3 Tela] 2采完成: video latent {tuple(video_out.shape)} "
         f"(euler {int(conf['refine_steps'])} 步, denoise {float(conf['refine_denoise']):.2f}, "
-        f"TaoMate {0.75})")
+        f"TaoMate {_taomate_w:.2f})")
 
     if audio_latent is None:
         audio_latent = torch.zeros((1, 32, 2, native["h3_audio_steps"](frames)), dtype=video_out.dtype)

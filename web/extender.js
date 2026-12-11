@@ -1275,6 +1275,7 @@ const BSAI_BILINGUAL_LABELS = {
     "manual_override_enable": "Manual override expand (v14.423, default OFF): ON = expand the full manual panel and bypass the recipe chain (expanded values win); independent of the PIPE switch. LoRA mounting / model loader / CFG / VSA-SegAttention stay external to this node",
     "subtitle_auto_sync": "口播字幕轴（见 SUB 按钮）",
     "subtitle_auto_asr": "自动提词（见 SUB AUTO 按钮）",
+    "tela_lip_priority": "Tela 口型优先（默认关）",
     "refine_wholeframe": "Whole-frame",
     "first_pass_pipeline": "1st pass pipeline (Follow = obey render_pipeline; otherwise this 1st pass is paired with any 2nd pass below)",
     "second_pass_pipeline": "2nd pass pipeline (Follow = obey render_pipeline; Off = 1st pass only / direct single-pass output)",
