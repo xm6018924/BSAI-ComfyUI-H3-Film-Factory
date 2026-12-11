@@ -27,9 +27,11 @@ import threading
 from pathlib import Path
 
 _LOCK = threading.Lock()
-_STATE = {"clips": [], "sig": ""}
+_STATE = {"clips": [], "sig": "", "cues": [], "film_cues": [], "style": None}
 # 幂等：同一文件 + 同一字幕签名只烧一次（防同一 clip 被两条出片路径重复烧）
 _BURNED = {}
+# v2.163: 逐句 cue 的幂等表（key = 文件 + cue 摘要）
+_BURNED_CUES = {}
 
 
 def _env_num(name, default):
@@ -132,28 +134,134 @@ def _normalize(clips):
     return out
 
 
+def _style_from_clip(clip):
+    """v2.163: 只看样式字段（不看文本），给"文案来自提示词/别的卡片"的 cue 用。"""
+    if not isinstance(clip, dict):
+        return None
+    keys = [k for k in clip.keys() if str(k).startswith("subtitle_") and k != "subtitle"]
+    if not keys and not clip.get("subtitle_font"):
+        return None
+    return {
+        "text": "",
+        "font": str(clip.get("subtitle_font") or "msyh.ttc"),
+        "size": int(clip.get("subtitle_font_size") or 24),
+        "color": _hex_color(clip.get("subtitle_color")),
+        "box": bool(clip.get("subtitle_box")),
+        "box_color": _hex_color(clip.get("subtitle_box_color"), (0, 0, 0)),
+        "box_width": int(clip.get("subtitle_box_width") or 2),
+    }
+
+
 def set_clips(clips):
     """extender 解析完 clips_json 后调用一次。返回字幕签名。"""
     cfgs = _normalize(clips)
     sig_src = json.dumps(cfgs, ensure_ascii=False, sort_keys=True)
     sig = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
+    style = None
+    for c in list(clips or []):
+        style = _style_from_clip(c)
+        if style:
+            break
     with _LOCK:
         _STATE["clips"] = cfgs
         _STATE["sig"] = sig
+        _STATE["style"] = style
     n = sum(1 for c in cfgs if c)
     if n:
         print(f"[H3 Subtitle] v2.140 字幕已登记: {n}/{len(cfgs)} 段有文本, 签名={sig}")
     return sig
 
 
-def set_cfgs(cfgs):
-    """直接登记已经归一化的字幕配置（从链缓存 manifest 恢复用）。"""
+# ── v2.163 口播字幕轴（逐句 cue）─────────────────────────────────────────
+
+def _norm_cues(cues):
+    out = []
+    for item in list(cues or []):
+        seg = []
+        for c in list(item or []):
+            try:
+                a, b, t = float(c[0]), float(c[1]), str(c[2])
+            except Exception:
+                continue
+            if b - a > 0.02 and t.strip():
+                seg.append([round(a, 3), round(b, 3), t])
+        out.append(seg)
+    return out
+
+
+def set_cues(cues, film_cues=None):
+    """登记逐句 cue：cues[clip] = [(start, end, text)]（段内本地时间）。"""
+    cues = _norm_cues(cues)
+    film = []
+    for item in list(film_cues or []):
+        try:
+            film.append([int(item[0]), float(item[1]), float(item[2]), str(item[3])])
+        except Exception:
+            continue
+    with _LOCK:
+        _STATE["cues"] = cues
+        _STATE["film_cues"] = film
+    return sum(len(c) for c in cues)
+
+
+def clear_cues():
+    with _LOCK:
+        _STATE["cues"] = []
+        _STATE["film_cues"] = []
+
+
+def cues_for(index):
+    try:
+        i = int(index)
+    except Exception:
+        return []
+    with _LOCK:
+        cues = _STATE["cues"]
+    if 0 <= i < len(cues):
+        return list(cues[i])
+    return []
+
+
+def film_cues():
+    with _LOCK:
+        return list(_STATE["film_cues"])
+
+
+def has_cues():
+    with _LOCK:
+        return any(bool(c) for c in _STATE["cues"])
+
+
+def _style_for(index):
+    cfg = cfg_for(index)
+    if cfg:
+        return cfg
+    with _LOCK:
+        style = _STATE["style"]
+    return dict(style) if style else None
+
+
+def set_cfgs(cfgs, cues=None, film=None, style=None):
+    """直接登记已经归一化的字幕配置（从链缓存 manifest 恢复用），
+    v2.163 起同时恢复逐句 cue。"""
     cfgs = [c if isinstance(c, dict) else None for c in list(cfgs or [])]
     sig_src = json.dumps(cfgs, ensure_ascii=False, sort_keys=True)
     sig = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:12]
     with _LOCK:
         _STATE["clips"] = cfgs
         _STATE["sig"] = sig
+        if cues is not None:
+            _STATE["cues"] = _norm_cues(cues)
+        if film is not None:
+            film_n = []
+            for item in list(film):
+                try:
+                    film_n.append([int(item[0]), float(item[1]), float(item[2]), str(item[3])])
+                except Exception:
+                    continue
+            _STATE["film_cues"] = film_n
+        if style is not None:
+            _STATE["style"] = style
     return sig
 
 
@@ -163,9 +271,15 @@ def get_cfgs():
 
 
 def state_for_manifest():
-    """供链缓存持久化：{sig, clips}（Next Re-queue 时 FinalDecode 可恢复）。"""
+    """供链缓存持久化：{sig, clips, cues, film_cues, style}。"""
     with _LOCK:
-        return {"sig": _STATE["sig"], "clips": list(_STATE["clips"])}
+        return {
+            "sig": _STATE["sig"],
+            "clips": list(_STATE["clips"]),
+            "cues": [list(c) for c in _STATE["cues"]],
+            "film_cues": list(_STATE["film_cues"]),
+            "style": _STATE["style"],
+        }
 
 
 def signature():
@@ -187,7 +301,9 @@ def cfg_for(index):
 
 def enabled():
     with _LOCK:
-        return any(bool(c) for c in _STATE["clips"])
+        return any(bool(c) for c in _STATE["clips"]) or any(
+            bool(c) for c in _STATE["cues"]
+        )
 
 
 def _burn_disabled():
@@ -323,8 +439,89 @@ def burn_file(ffmpeg, path, cfg, crf=16, preset="medium", keep_audio=True):
             pass
 
 
+def burn_cues(ffmpeg, path, cues, cfg, crf=16, preset="medium", keep_audio=True):
+    """v2.163: 把逐句 cue 烧进单个 clip（每条 cue 一个 drawtext + enable 时间窗）。
+
+    cues: [(start, end, text), ...]，时间为该文件本地时间（秒）。
+    """
+    if _burn_disabled() or not cues or not cfg:
+        return False
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size <= 0:
+        return False
+    crf, preset = _enc_opts(crf, preset)
+    if ffmpeg is None or not Path(ffmpeg).is_file():
+        return False
+    w, h = _probe_size(ffmpeg, path)
+    if not h:
+        return False
+    font_path = resolve_font(cfg.get("font"))
+    if not font_path:
+        print(f"[H3 Subtitle] 跳过字幕: 找不到字体 {cfg.get('font')}")
+        return False
+
+    _ck = hashlib.md5(
+        ("%d|%s" % (path.stat().st_size, json.dumps(cues, ensure_ascii=False))).encode("utf-8")
+    ).hexdigest()[:12]
+    _key = (str(path).lower(), _ck)
+    if _BURNED_CUES.get(_key):
+        return False
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="bsai_subc_"))
+    try:
+        parts = []
+        for n, item in enumerate(cues):
+            start, end, text = float(item[0]), float(item[1]), str(item[2])
+            if end - start <= 0.02 or not text.strip():
+                continue
+            txt_name = "cue_%03d.txt" % n
+            (tmp_dir / txt_name).write_text(text, encoding="utf-8")
+            parts.append(
+                _filter_for(cfg, h, txt_name)
+                + ":enable='between(t,%.3f,%.3f)'" % (max(0.0, start), max(0.0, end))
+            )
+        if not parts:
+            return False
+        out_file = tmp_dir / ("out" + path.suffix)
+        cmd = [
+            str(ffmpeg), "-y", "-v", "error",
+            "-i", str(path),
+            "-vf", ",".join(parts),
+            "-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)),
+            "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        ]
+        cmd += (["-c:a", "copy"] if keep_audio else ["-an"])
+        cmd += [str(out_file)]
+        p = subprocess.run(cmd, cwd=str(tmp_dir), capture_output=True, timeout=3600)
+        if p.returncode != 0 or not out_file.is_file() or out_file.stat().st_size <= 0:
+            err = (p.stderr or b"").decode("utf-8", "replace")[-500:]
+            print(f"[H3 Subtitle] 口播字幕烧录失败 {path.name}: rc={p.returncode} {err}")
+            return False
+        os.replace(str(out_file), str(path))
+        _BURNED_CUES[_key] = True
+        print(f"[H3 Subtitle] v2.163 口播字幕已烧 {path.name}: {len(parts)} 条 cue")
+        return True
+    except Exception as e:
+        print(f"[H3 Subtitle] 口播字幕异常 {path.name}: {type(e).__name__}: {e}")
+        return False
+    finally:
+        try:
+            for f in tmp_dir.iterdir():
+                f.unlink()
+            tmp_dir.rmdir()
+        except Exception:
+            pass
+
+
 def burn_for_index(ffmpeg, path, index, **kw):
-    """按 clip 索引烧字幕；该段没文本则直接返回 False。"""
+    """按 clip 索引烧字幕。
+
+    v2.163：该段有逐句 cue 时按时间轴烧，否则退回 v2.140 的整段静态字幕。
+    """
+    cues = cues_for(index)
+    if cues:
+        return burn_cues(ffmpeg, path, cues, _style_for(index), **kw)
     return burn_file(ffmpeg, path, cfg_for(index), **kw)
 
 
@@ -385,7 +582,24 @@ def burn_timeline(ffmpeg, path, spans, crf=16, preset="medium", keep_audio=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="bsai_subtl_"))
     try:
         parts = []
-        for n, item in enumerate(spans):
+        # v2.163: 逐句 cue 优先（口播字幕轴同步），没有才回到逐段静态文本
+        _fcues = film_cues()
+        if _fcues:
+            for n, (idx, start, end, text) in enumerate(_fcues):
+                if float(end) - float(start) <= 0.02 or not str(text).strip():
+                    continue
+                cfg = _style_for(idx)
+                if not cfg:
+                    continue
+                txt_name = "cue_%03d.txt" % n
+                (tmp_dir / txt_name).write_text(str(text), encoding="utf-8")
+                parts.append(
+                    _filter_for(cfg, h, txt_name)
+                    + ":enable='between(t,%.3f,%.3f)'" % (max(0.0, start), max(0.0, end))
+                )
+            if parts:
+                print(f"[H3 Subtitle] v2.163 整片按口播字幕轴烧录: {len(parts)} 条 cue")
+        for n, item in enumerate(spans if not parts else []):
             idx, start, end = item[0], float(item[1]), float(item[2])
             cfg = cfg_for(idx)
             if not cfg:

@@ -4212,8 +4212,14 @@ def _seed_subtitles_from_manifest(manifest):
             return
         st = manifest.get("subtitles") if isinstance(manifest, dict) else None
         if isinstance(st, dict) and isinstance(st.get("clips"), list):
-            subtitle_burn.set_cfgs(st["clips"])
-            if any(st["clips"]):
+            # v2.163: 同时恢复逐句 cue（口播字幕轴同步结果）
+            subtitle_burn.set_cfgs(
+                st["clips"],
+                cues=st.get("cues"),
+                film=st.get("film_cues"),
+                style=st.get("style"),
+            )
+            if any(st["clips"]) or st.get("cues"):
                 print(f"[H3 Subtitle] 从链缓存恢复字幕配置 (sig={st.get('sig')})")
     except Exception as _e:
         print(f"[H3 Subtitle] 恢复字幕配置失败: {_e}")

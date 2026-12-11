@@ -119,6 +119,11 @@ from .patch_h3_audio_row_order import (
 )
 # v2.140: 字幕烧录（clips_json 的 subtitle 字段 → ffmpeg drawtext 上屏）
 from . import bsai_h3_subtitle_burn as subtitle_burn
+# v2.163: 口播字幕轴同步（用 lip_voice 的真实发声时间轴排字幕）
+try:
+    from . import bsai_h3_subtitle_sync as subtitle_sync
+except Exception:  # 缺 numpy 等极端情况不影响出片
+    subtitle_sync = None
 
 # ===== 2026-12-10 用户指令: 全管线时间分块硬屏蔽 =========================
 # 指令: “屏蔽所有的时间分块功能, 直到明确下达打开指令; 不管用户选择哪种
@@ -18677,6 +18682,9 @@ class BSAIH3FilmFactory:
         # 看不到 clips_json，所以必须在这里注入一次）。
         try:
             subtitle_burn.set_clips(clips)
+            # v2.163: 上一次运行的逐句 cue 属于上一条音频, 先清空, 由下面的
+            # 口播字幕轴同步重新生成（没有 lip_voice 时也就不会有 cue）。
+            subtitle_burn.clear_cues()
         except Exception as _sub_err:
             print(f"[H3 Extender] 字幕登记失败(不影响出片): {_sub_err}")
 
@@ -19822,6 +19830,30 @@ class BSAIH3FilmFactory:
                 explicit_clip_durations=locals().get("_auto_clip_durs"))
             print(f"[H3 LipSync] ✅ 已启用对口型模式，{len(lip_audio_segments)} 段音频已就绪 "
                   f"(context={_ctx_frames}帧, ctx_on 段按净时长推进)")
+            # ── v2.163 口播字幕轴同步 ──
+            # v2.140 的字幕是"整段静态文字", 和口播语音没有时间关系。这里用
+            # lip_voice 的真实发声区间做时基, 把文案按句对齐后生成逐句 cue,
+            # 交给字幕层用 drawtext enable=between(t,a,b) 逐句上屏。
+            # 文案来源: 卡片 Subtitle（多行=全片文案 / 每段各一句=逐段对齐）
+            #           → 全局提示词里的「…上屏字幕：」块。
+            try:
+                if subtitle_sync is not None:
+                    _sub_plan = subtitle_sync.plan(
+                        clips=clips,
+                        lip_audio=lip_audio,
+                        segments=lip_audio_segments,
+                        global_prompt=global_prompt,
+                        fps=float(FPS),
+                    )
+                    if _sub_plan:
+                        _n_cue = subtitle_burn.set_cues(
+                            _sub_plan.get("cues"), _sub_plan.get("film_cues")
+                        )
+                        print(f"[H3 Subtitle] v2.163 cue 已登记: {_n_cue} 条 "
+                              f"({_sub_plan.get('mode')} / {_sub_plan.get('source')})")
+            except Exception as _subsync_e:
+                print(f"[H3 Subtitle] v2.163 口播字幕轴同步跳过(不影响出片): "
+                      f"{type(_subsync_e).__name__}: {_subsync_e}")
             # ── 声音参考共存模式（v2.121）──
             # lip_audio 注入 AV latent 锁定口型；ref_audio 保留为音色/风格参考（ref_block）。
             # 两者各司其职：lip_audio 驱动嘴型，ref_audio 告诉模型"这个人的声音应该什么样"。

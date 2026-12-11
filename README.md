@@ -7,7 +7,7 @@
 
 ---
 
-| 📖 介绍 | 🔥 最新修复（v2.159–v2.162） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
+| 📖 介绍 | 🔥 最新修复（v2.159–v2.163） | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
 |---|---|---|---|---|---|---|---|---|
 | [插件介绍](#插件介绍--introduction) | [最新修复与用法](#latest-fixes) | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
 
@@ -15,7 +15,7 @@
 
 <a id="latest-fixes"></a>
 
-## 🔥 最新修复与使用说明（v2.159 → v2.162）/ Latest Fixes & How To Use (v2.159 → v2.162)
+## 🔥 最新修复与使用说明（v2.159 → v2.163）/ Latest Fixes & How To Use (v2.159 → v2.163)
 
 > 本节覆盖 2026-12-10 ~ 12-11 这批改动：**现象 → 根因（通俗版）→ 你要怎么用 → 日志怎么核对 → 怎么回滚**。完整技术记录（根因链、取证数据、桩测）见 [CHANGELOG.md](./CHANGELOG.md)。
 > This section covers the 2026-12-10 ~ 12-11 batch: symptom → plain-language root cause → how to use it → how to verify in logs → how to roll back. Full technical detail lives in CHANGELOG.md.
@@ -24,6 +24,7 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.163** | 12-11 | 字幕是**整段一张静态字**，和口播语音没有时间关系 | 用 lip_voice 的发声时间轴逐句上屏（VAD + 字符加权对齐） |
 | **v2.162** | 12-11 | 口播成片**后半段整段没声音**（约 5.95s 起静音到片尾） | 视频段长锁定音频段长，落在 H3 的 17 帧网格上；渲完不污染分镜模板 |
 | **v2.161** | 12-11 | Tela 档出片**声音是对的、口型全不对** | 一采改用 `--audio forced` 强制喂 lip_voice，不再让引擎自造对白音轨 |
 | **v2.160** | 12-10 | 预设 1（6+2）**clip2 起每段段首掉画质** | 二采段头锁行内容从 1x 放大块换成上一段真实 2x 尾 latent |
@@ -100,12 +101,41 @@
 
 **预设 1–4 快捷按钮**：**故意不进门控**（v14.545 设计）—— PIPE OFF 时点它仍会一键写入配方并把 PIPE 自动切回 ON。也就是说「预设按钮」= 想用配方；「PIPE OFF + 手动参数」= 完全自己配。
 
-### 七、重启与验收清单 / Restart & acceptance checklist
+### 七、口播字幕轴同步（v2.163）/ Lip-audio-synced subtitle cues
+
+**以前 / Before**：字幕是「一段一张静态字」，整段从第 0 帧挂到段尾，和口播语音没有任何时间关系 —— 一条 30~60s 的口播稿被切成 3~5 段时，长文案只能整段糊着。
+
+**现在 / Now**：用 `lip_voice` 的**真实发声区间**做时基（10ms/20ms 短时能量 VAD），把文案按句切分后按**有效字符加权**铺到发声区间上，句子边界落在开口处、停顿处字幕自动消失。
+
+**三种用法（任选一种）/ Three ways to feed the script**：
+
+1. **全片文案贴一张卡**：把口播稿按句换行，整段贴进**任意一张**分镜卡片的 Subtitle 框（多行 = 全片文案）。后端按整条 `lip_voice` 对齐，再按时间交集分发到各段。
+2. **每段各写一句**：每张卡片写自己那句，**逐段独立对齐** —— 只在本段自己的发声区间里排布，精度最高，推荐。
+3. **什么都不贴**：在全局提示词里留一个引导行，例如 `主播讲话内容的上屏字幕：`，后面逐行写稿，遇到 `[分镜1]：` 自动停止抽取。
+
+**它会怎么排 / How it behaves**：
+
+- 句子时长 ∝ 有效字符数（CJK/字母/数字计 1，标点空白不计），总时长严格等于有效语音总长，不漏字、不提前收尾；
+- 一句话正好跨段时会**在前后两段各自上屏**，接缝处不断字；
+- 单条最短显示 0.45s，且绝不越过下一条的起点；
+- 字幕样式（字体/字号/颜色/描边/底色）沿用卡片里原有的 `subtitle_*` 设置，不需要新增参数。
+
+**日志核对 / Check the log**：
+
+```
+[H3 Subtitle] v2.163 口播字幕轴同步: 文案 8 句 (来源: 全局提示词字幕块, 模式: global), 语音段 7, 有效语音 26.84s / 全长 30.00s → 10 条 cue 分发到 3/3 段
+[H3 Subtitle] v2.163 口播字幕已烧 h3_clip_2242_1_xxxx.mp4: 4 条 cue
+```
+
+**开关 / Switches**：`BSAI_H3_SUBTITLE_SYNC=0` 回到 v2.140 整段静态字幕；`BSAI_H3_SUBTITLE_MIN_CUE` 调单条最短显示秒数（默认 0.45）。
+
+### 八、重启与验收清单 / Restart & acceptance checklist
 
 1. 这批改动都在 Python 侧（`extender.py` / `tela_engine.py` / `bsai_feature_guard.py`），**必须重启 ComfyUI 进程**才生效；只有 `web/*.js` 可以只刷新页面。重启前确认其它端口没有正在跑的渲染。
 2. 重渲一条对口型/口播片，先在日志里找齐上面各条 `v2.162` / `v2.161` / `v14.240` / `v2.159` 标记。
 3. 成片用 `silencedetect` 查后半段静音，用逐帧口部运动能量对音频包络做互相关查口型（`ncc@0` 应在 0.3 以上；只有 0.0x 说明压根没被音频驱动）。
 4. 竖向工作流顺手确认成片分辨率与工作流选择的宽高比一致（9:16 就应是 1088×1920，而不是 1920×1088）。
+5. 口播片检查字幕是否**逐句**跟随：日志里要有 `v2.163 口播字幕轴同步: 文案 N 句 … → M 条 cue`，逐段烧录时有 `v2.163 口播字幕已烧 …: K 条 cue`；成片应「说到哪句、出哪句」，停顿处字幕消失。
 
 ---
 
@@ -225,6 +255,7 @@
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
 | `BSAI_H3_LIP_SYNC_VIDEO` | `1` | `0` = 回滚 v2.162（只切音频不改段长，会出现段尾补零静音） |
+| `BSAI_H3_SUBTITLE_SYNC` | `1` | `0` = 回滚 v2.163（字幕回到「整段一张静态字」，不再跟语音时间轴） |
 | `BSAI_TELA_FORCE_LIP_AUDIO` | `1` | `0` = 回滚 v2.161（Tela 一采回到 `generate`，口型重新对不上） |
 | `BSAI_H3_HEAD_LOCK_SRC` | `2x` | `off` = 回滚 v2.160（二采段头用回 1x 放大块，预设 1 的 clip2+ 段首会再劣化） |
 | `TEMPORAL_CHUNK_DISABLED`（`bsai_feature_guard.py`） | `True` | 时间分块总闸，改 `False` 并同步 `BSAI_TEMPORAL_CHUNK_OFF=false` 后重启才恢复 |
@@ -671,7 +702,7 @@ output/H3_transparent_video/<时间戳>_h3_transparent/
 >
 > All version notes (v2.67 → v1.0, bilingual) live on the dedicated changelog page.
 >
-> **当前版本 / Current: v2.162**（口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向四项根治，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
+> **当前版本 / Current: v2.163**（口播字幕轴同步、口播后半段静音、Tela 口型、预设 1 段首劣化、竖版朝向五项根治，用法见页首 [最新修复与使用说明](#latest-fixes) / see the "Latest Fixes" section at the top of this page）
 
 ---
 
