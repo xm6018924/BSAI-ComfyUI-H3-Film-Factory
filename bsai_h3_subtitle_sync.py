@@ -467,7 +467,9 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
         source = "各段卡片"
         lines = [l for i in has_text for l in per_clip[i]]
     else:
-        lines = script_from_prompt(global_prompt)
+        # v2.166: 提示词块也要按句切 —— 一行里写两句（句号相连）时若整行当一条 cue，
+        # 会出现"两句话挤在同一屏、下一句又等太久"，和卡片路径的粒度不一致。
+        lines = [s for _l in script_from_prompt(global_prompt) for s in split_sentences(_l)]
         if lines:
             mode = "global"
             source = "全局提示词字幕块"

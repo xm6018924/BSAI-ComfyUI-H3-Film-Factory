@@ -4,6 +4,13 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.166 (2026-12-11) 提示词字幕块按句切分 / prompt-block script is now split into sentences
+
+- 现象：全局提示词里一行写两句（如「每年，几百个新模型在刷新想象。可真正能落地的，永远是少数。」）时，整行被当成一条 cue —— 两句话挤在同一屏，后一句的时长也被前一屏吃掉，粒度和卡片路径（逐句）不一致。
+- 根因：`plan()` 的提示词分支直接 `lines = script_from_prompt(...)`，只做引导块抽取，没有经过 `split_sentences()`；而卡片分支走的是 `split_sentences(text)`，两条路径粒度不同。
+- 改法：提示词分支改为 `[s for l in script_from_prompt(...) for s in split_sentences(l)]`，先抽块、再逐行按 。！？； 切句（逗号不切）。
+- 验证（用户真实提示词原文）：引导行「全片上屏字幕：」被识别（`_SUB_HEADER` 含 `上屏字幕` 关键字），引导块 6 行 → 切句 8 句，逐句字符数 13/12/8/26/11/26/25/26；未混入 `[分镜N]` 正文；`py_compile` 通过。
+
 ### v2.165 (2026-12-11) 口播字幕轴做成按钮开关：默认关、随工作流保存 / subtitle sync is now a quick-bar toggle (default OFF)
 
 - 需求（用户）：之前的字幕轴同步只能靠环境变量 `BSAI_H3_SUBTITLE_SYNC` 控制，要改得动 bat 还要重启；要求「做成插件功能、给一个按钮，开就加、关就不加，默认关」。
