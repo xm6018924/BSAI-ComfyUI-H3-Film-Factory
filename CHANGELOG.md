@@ -7,6 +7,16 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.176 (2026-12-11) 快捷条加 SUB AUTO 按钮：自动提词不再靠环境变量
+
+v2.175 的自动提词只有 env `BSAI_H3_SUBTITLE_ASR` 可切，快捷条上没有入口。本版补上按钮，与 SUB ON 并列：**SUB AUTO（默认开）**。
+
+- 新增后端布尔 widget `subtitle_auto_asr`（追加在 optional 最末尾，既有 widget 位置/类型零变化，旧工作流缺该键按默认 True）。
+- `subtitle_sync.plan()` 新增 `asr_enable` 参数：关掉时若卡片与提示词都没文案，只打印「SUB AUTO 关闭 → 没文案时不自动提词」并返回 None，不跑 demucs/whisper。
+- 快捷条 `SUB AUTO / auto transcribe`（开，紫色高亮）↔ `SUB AUTO OFF / no auto text`，状态随工作流保存。
+- 职责分离：SUB AUTO 只决定"没文案时要不要提词"，真正上屏仍由 SUB ON 决定；env `BSAI_H3_SUBTITLE_ASR=0` 仍是更高优先级总闸。
+- 自检：`asr_enable=False` → 返回 None 且不跑 ASR；`asr_enable=True` + 已有 SRT → `mode=asr`、`source=SRT 草稿(可手改)`、0.01s，手改文本按原时间上屏。
+
 ### v2.175 (2026-12-11) 自动提词：没文案时从人声出字幕草稿（SRT 可手改）
 
 用户诉求：分镜脚本没写字幕时，能不能直接从歌曲/口播的人声里把字提出来上屏；而且**提出来要能手动改**。

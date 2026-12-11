@@ -150,7 +150,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -15365,6 +15365,18 @@ class BSAIH3FilmFactory:
                 "tooltip": "v14.445 Lip-audio subtitle sync (default OFF). ON = burn subtitles on the lip_voice speech timeline (VAD + per-character weighting + sentence edges snapped onto measured pauses), so each sentence appears when it is actually spoken and disappears on the pause. Text source: any clip card's Subtitle box (multi-line = whole film) / one line per card = per-clip alignment / otherwise the '…上屏字幕：' block in the global prompt. OFF = nothing is added and the subtitle track stays exactly as before (v2.140 static behaviour). Saved with the workflow.",
             },
         )
+        # v2.176 (2026-12-11): SUB AUTO —— 没写字幕时自动提词(默认开)。
+        # 同样追加在 optional 最末尾, 保持既有 widget index 不变。
+        # ON = 卡片/提示词都没文案时, 从 lip_audio 人声跑 demucs+whisper 出 SRT 草稿
+        #      (output/bsai_subtitles/extender_<节点号>.srt), 改这份 SRT 重跑即按它上屏;
+        # OFF = 没文案就保持原样(不跑 ASR)。env BSAI_H3_SUBTITLE_ASR=0 仍是总闸。
+        optional["subtitle_auto_asr"] = (
+            "BOOLEAN",
+            {
+                "default": True,
+                "tooltip": "v2.176 SUB AUTO (default ON). When neither the clip cards nor the global prompt carry subtitle text, transcribe the lip_audio vocals (demucs vocal separation + whisper large-v3) into an editable SRT draft at output/bsai_subtitles/extender_<node>.srt, then burn it. Edit that SRT and re-render to use your text without running ASR again. OFF = no transcription; nothing is burned when no text was written. Env BSAI_H3_SUBTITLE_ASR=0 overrides everything.",
+            },
+        )
         # v14.360: 换脸工序**不再追加 widget** —— 追加会改变电影工厂的既有参数位置，
         # 让旧版工作流(71 项)载入时尾部错位/NaN。改为"档位化"：
         #   下拉「Viggle Remake 视频改写 (6步 换人/增删改)」     = 纯 Viggle 出片，不换脸(默认)
@@ -19909,6 +19921,8 @@ class BSAIH3FilmFactory:
                             # v2.175: 没文案时的自动提词草稿按这个 key 定位
                             # output/bsai_subtitles/extender_<owner>.srt
                             asr_key="extender_%s" % owner,
+                            # v2.176: SUB AUTO 按钮 (后端 widget subtitle_auto_asr, 默认开)
+                            asr_enable=bool(kwargs.get("subtitle_auto_asr", True)),
                         )
                     else:
                         print("[H3 Subtitle] v14.445 口播字幕轴同步: 开关关闭 → 不叠加任何字幕")

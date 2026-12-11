@@ -1274,6 +1274,7 @@ const BSAI_BILINGUAL_LABELS = {
     "render_pipeline_enable": "Render pipeline master switch (v14.422, default OFF): OFF = all recipe tiers locked, only the manual 1st/2nd-pass parameter rows render; ON = unlocks the Pipeline quick button and every one-click recipe tier (Live Commerce / Video Recast / Viggle)",
     "manual_override_enable": "Manual override expand (v14.423, default OFF): ON = expand the full manual panel and bypass the recipe chain (expanded values win); independent of the PIPE switch. LoRA mounting / model loader / CFG / VSA-SegAttention stay external to this node",
     "subtitle_auto_sync": "Lip-audio subtitle sync (v14.445, default OFF): ON = burn subtitles on the lip_voice speech timeline (VAD + per-character weighting + sentence edges snapped onto measured pauses), each sentence shows while spoken and clears on the pause. Text: any clip card's Subtitle box (multi-line = whole film) / one line per card = per-clip / the '…上屏字幕：' block in the global prompt. OFF = nothing is added. Toggle from the SUB ON/OFF quick button.",
+    "subtitle_auto_asr": "SUB AUTO (v2.176, default ON): auto-transcribe when no subtitle text was written. Cards and global prompt both empty -> demucs vocal separation + whisper large-v3 produce an editable SRT draft at output/bsai_subtitles/extender_<node>.srt, which is then burned; edit that SRT and re-render to use your own text without running ASR again. OFF = no transcription. Needs SUB ON to show on screen; env BSAI_H3_SUBTITLE_ASR=0 disables it globally. Toggle from the SUB AUTO quick button.",
     "refine_wholeframe": "Whole-frame",
     "first_pass_pipeline": "1st pass pipeline (Follow = obey render_pipeline; otherwise this 1st pass is paired with any 2nd pass below)",
     "second_pass_pipeline": "2nd pass pipeline (Follow = obey render_pipeline; Off = 1st pass only / direct single-pass output)",
@@ -7740,6 +7741,61 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     }
     refreshSub();
     quickBar.append(subBtn);
+
+    // ── v2.176 SUB AUTO：没写字幕时自动提词（默认开）────────────────────────
+    // 只管"没文案要不要跑 demucs+whisper 出 SRT 草稿"；真正上屏仍由上面的
+    // SUB ON 决定。状态写后端布尔 widget subtitle_auto_asr，随工作流保存。
+    // 同样不是 render_pipeline 档位，不参与 cycle / cycleLabels / 旧值兼容表 / DEFAULTS。
+    const autoW = node.widgets && node.widgets.find((x) => x && x.name === "subtitle_auto_asr");
+    const autoBtn = document.createElement("button");
+    autoBtn.style.cssText = "position:relative;overflow:hidden;font-size:9px;line-height:1.15;padding:2px 8px 3px 10px;border-radius:4px;cursor:pointer;display:flex;flex-direction:column;align-items:center;font-family:inherit;border:1px solid #4a3f6b;border-left:3px solid #7a6aa8;transition:background .12s,border-color .12s,box-shadow .12s;flex-shrink:0;";
+    const aLab = document.createElement("span");
+    const aSub = document.createElement("span");
+    const aSubText = document.createElement("span");
+    aSub.append(aSubText);
+    aLab.style.cssText = "font-weight:800;letter-spacing:.04em;color:#c9bcf0;white-space:nowrap;";
+    aSub.style.cssText = "font-size:7px;color:#a294c4;opacity:.7;white-space:nowrap;";
+    autoBtn.append(aLab, aSub);
+    let autoOn = autoW ? Boolean(autoW.value) : true;
+    function refreshAuto() {
+        if (autoW) autoOn = Boolean(autoW.value);
+        aLab.textContent = autoOn ? "SUB AUTO" : "SUB AUTO OFF";
+        aSubText.textContent = autoOn ? "auto transcribe" : "no auto text";
+        autoBtn.style.background = autoOn ? "#31284a" : "#241f30";
+        autoBtn.style.border = "1px solid " + (autoOn ? "#8a76ff" : "#4a3f6b");
+        autoBtn.style.borderLeft = "3px solid " + (autoOn ? "#a58bff" : "#7a6aa8");
+        autoBtn.style.boxShadow = autoOn ? "0 0 0 1px #8a76ff, 0 0 8px #a58bff55" : "none";
+        aLab.style.color = autoOn ? "#f2ecff" : "#c9bcf0";
+        aSub.style.color = autoOn ? "#c9b3ff" : "#a294c4";
+        autoBtn.title = "SUB AUTO (v2.176, default ON).\\n"
+            + (autoOn
+                ? "ON \\u2014 when neither the clip cards nor the global prompt carry subtitle text, transcribe the lip_audio vocals (demucs + whisper large-v3) into an editable SRT draft, then burn it."
+                : "OFF \\u2014 no transcription; if no subtitle text was written, nothing is burned.")
+            + "\\n草稿位置: ComfyUI/output/bsai_subtitles/extender_<节点号>.srt（改完重跑即生效, 不再跑 ASR）"
+            + "\\n需要 SUB ON 打开才会上屏；环境变量 BSAI_H3_SUBTITLE_ASR=0 可整体关掉。"
+            + (autoW ? "" : "\\n⚠️ 后端 widget 缺失 — 重启 ComfyUI 后 subtitle_auto_asr 才会加载，当前仅本地预览。");
+    }
+    autoBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        autoOn = !autoOn;
+        if (autoW) {
+            autoW.value = autoOn;
+            if (typeof autoW.callback === "function") { try { autoW.callback(autoOn); } catch (e) {} }
+        }
+        refreshAuto();
+        try { node.setDirtyCanvas(true, true); } catch (e) {}
+        try { render(node, runtime); } catch (e) {}
+    });
+    if (autoW && !autoW.__h3SubAutoHook) {
+        autoW.__h3SubAutoHook = true;
+        const _ac = autoW.callback;
+        autoW.callback = function () {
+            try { refreshAuto(); } catch (e) {}
+            if (typeof _ac === "function") _ac.apply(this, arguments);
+        };
+    }
+    refreshAuto();
+    quickBar.append(autoBtn);
 
     // ── v2.167 全片字幕样式下拉（点 SUB 按钮/右侧 ▾ 弹出）───────────────────
     // 只改 clips_json 里每个分镜的 subtitle_* 字段（后端烧字幕就读这些字段），

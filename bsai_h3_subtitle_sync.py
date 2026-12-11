@@ -816,12 +816,14 @@ def _mono(seg):
 # ── 主入口 ──────────────────────────────────────────────────────────────
 
 def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None,
-         asr_key=None):
+         asr_key=None, asr_enable=True):
     """构建字幕 cue 计划。
 
     enable=None 时按环境变量裁决（旧调用）；extender 现在显式传开关值。
     asr_key: 本次渲染的稳定标识(extender 传 owner), 用于定位
              output/bsai_subtitles/<asr_key>.srt —— 没文案时的自动提词草稿。
+    asr_enable: v2.176 SUB AUTO 开关（默认 True）。False = 没文案时也不自动提词，
+             直接保留静态字幕；env BSAI_H3_SUBTITLE_ASR=0 仍是更高优先级的总闸。
     返回 dict 或 None：
       {"mode", "lines", "cues": [[(s,e,text)]...], "film_cues": [(idx,s,e,text)]}
     """
@@ -873,7 +875,10 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None,
             mode = "global"
             source = "全局提示词字幕块"
     _asr_cues = []
-    if not lines and asr_key:
+    if not lines and asr_key and not asr_enable:
+        # v2.176: SUB AUTO 关 —— 没文案时不去跑 ASR，保持原有静态/无字幕行为
+        print("[H3 Subtitle ASR] SUB AUTO 关闭 → 没文案时不自动提词")
+    if not lines and asr_key and asr_enable:
         # v2.175: 卡片和提示词都没写字幕时, 从人声里自动提词(用户诉求:
         # "分镜脚本没提供字幕, 能不能通过歌曲人声自动提取上屏").
         # 先看 output/bsai_subtitles/<key>.srt, 有就按这份(用户手改过的)上屏,

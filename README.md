@@ -18,7 +18,7 @@
 
 <a id="latest-fixes"></a>
 
-## 🔥 最新修复与使用说明（v2.159 → v2.174）/ Latest Fixes & How To Use (v2.159 → v2.174)
+## 🔥 最新修复与使用说明（v2.159 → v2.176）/ Latest Fixes & How To Use (v2.159 → v2.176)
 
 > 本节覆盖 2026-12-10 ~ 12-11 这批改动：**现象 → 根因（通俗版）→ 你要怎么用 → 日志怎么核对 → 怎么回滚**。完整技术记录（根因链、取证数据、桩测）见 [CHANGELOG.md](./CHANGELOG.md)。
 > This section covers the 2026-12-10 ~ 12-11 batch: symptom → plain-language root cause → how to use it → how to verify in logs → how to roll back. Full technical detail lives in CHANGELOG.md.
@@ -27,6 +27,7 @@
 
 | 版本 | 日期 | 你看到的问题 | 一句话改法 |
 |---|---|---|---|
+| **v2.176** | 12-11 | 自动提词只有环境变量能开，快捷条上找不到按钮 | 快捷条新增 `SUB AUTO` 按钮（默认开、随工作流保存）：SUB ON 打开且卡片/提示词都没写字幕时，自动从人声出 SRT 草稿再上屏；关掉则不出稿 |
 | **v2.175** | 12-11 | 脚本里没写字幕，但还想让字跟着歌/口播走；自动提取的字又没法改 | 没人写字幕时 demucs 分离人声 + whisper large-v3 自动提词，先落 `output/bsai_subtitles/extender_<节点号>.srt` 再上屏；改这份 SRT 重跑即生效，不再跑 ASR |
 | **v2.174** | 12-11 | `BSAI H3 Final Decode & Export` 出片要 **6:18.2s**，改一个字等一轮 | 新增 `merge_mode`，默认 `fast` 直接复用渲染阶段已拼好、已烧字幕的 `preview.mp4`，零重编码 copy 出片（实测 **0.059s**，与预览 MD5 一致）；校验不过自动回退 `quality` 重编码 |
 | **v2.173** | 12-11 | 插件根目录挂着一个删不掉、截断不了的 `_crash_faulthandler.log` | 崩溃日志改写到 `logs/`，启动时把遗留文件并入后删除 |
@@ -140,6 +141,9 @@ Write the script into the prompt, hit `SUB`, and every line burns in on the real
 
 **开关 / Switches**：快捷条上的 `SUB ON / SUB OFF`（v2.165）是总开关，**默认 OFF = 完全不叠加字幕轨**，成片画面保持原样，状态随工作流保存。环境变量是保底：设了 `BSAI_H3_SUBTITLE_SYNC=1/0` 就以它为准（批量固化用），不设就听按钮。
 The `SUB ON / OFF` button is the master switch, **default OFF = no subtitle track at all** and the setting travels with the workflow. `BSAI_H3_SUBTITLE_SYNC=1/0` overrides the button when set (for batch runs).
+
+**SUB AUTO：没写字幕就自动提词（v2.176，默认开）/ Auto-transcribe when there is no text**：紧挨 SUB ON 的第二个按钮。开 = 卡片 Subtitle 与全局提示词字幕块**都为空**时，从 `lip_audio` 人声跑 demucs + whisper large-v3，先落可手改的 `output/bsai_subtitles/extender_<节点号>.srt` 再上屏；关 = 没文案就什么都不出，也不跑 ASR。它只管"要不要提词"，上屏仍由 SUB ON 决定；env `BSAI_H3_SUBTITLE_ASR=0` 是更高优先级总闸。状态随工作流保存。
+`SUB AUTO` sits next to SUB ON. ON (default) = when both the card Subtitle boxes and the global-prompt subtitle block are empty, transcribe the `lip_audio` vocals (demucs + whisper large-v3) into an editable SRT draft and burn it; edit the SRT and re-render to use your own text with no ASR. OFF = no transcription. It only decides whether to draft; burning still needs SUB ON. `BSAI_H3_SUBTITLE_ASR=0` overrides everything.
 
 **样式和原有字幕一模一样 / Same look as the existing subtitles**：逐句 cue 与 v2.140 静态字幕共用同一条 drawtext 链 —— 字体 `subtitle_font`（默认 `msyh.ttc`）、字号 `subtitle_font_size`（默认 24）、颜色 `subtitle_color`（`#FFFFFF`）、底板 `subtitle_box` / `subtitle_box_color` / `subtitle_box_width`、水平居中 + 底部 5% 画高边距、行距 px×0.18。逐句上屏只是多挂了一个 `enable='between(t,a,b)'` 时间窗，没有新增任何样式参数。
 Cues share the exact same drawtext chain as the static subtitles; per-line timing only adds an `enable='between(t,a,b)'` window. No new style parameters.
@@ -386,6 +390,9 @@ Tela exposes no keyframe/mask interface, so the motion-context chain is not used
 |---|---|---|
 | `BSAI_H3_LIP_SYNC_VIDEO` | `1` | `0` = 回滚 v2.162（只切音频不改段长，会出现段尾补零静音） |
 | `BSAI_H3_SUBTITLE_SYNC` | 未设（听按钮） | 设 `1`/`0` 强制开/关口播字幕轴，覆盖快捷条 `SUB ON/OFF` 按钮；不设就只看按钮 |
+| `BSAI_H3_SUBTITLE_ASR` | `1` | 设 `0` 关掉自动提词（覆盖快捷条 `SUB AUTO` 按钮）；没文案时不再跑 demucs/whisper |
+| `BSAI_H3_SUBTITLE_ASR_REDO` | 未设 | 设 `1` = 忽略已有 SRT 草稿，重新提词一遍（想改稿用记事本改 srt 更快） |
+| `BSAI_H3_SUBTITLE_ASR_DIR` | `<ComfyUI>/output/bsai_subtitles` | SRT 草稿目录；想把草稿放别处就设它 |
 | `BSAI_H3_SUBTITLE_MIN_CUE` | `0.45` | 单条字幕最短显示秒数 |
 | `BSAI_H3_SUBTITLE_SNAP` | `1` | `0` = 关掉句界吸附停顿（回到 v2.163 纯比例口径） |
 | `BSAI_H3_SUBTITLE_SNAP_TOL` | `1.5` | 句界离停顿多少秒以内才允许吸附（调小更保守） |
