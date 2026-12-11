@@ -240,6 +240,234 @@ def _silence_gaps(spans):
 
 
 
+def _rms_env(wav, sr, hop=0.02, win=0.04):
+    """整条音频的短时 RMS 包络（v2.168，给歌曲"呼吸点"吸附用）。"""
+    if np is None or wav is None or not sr:
+        return None, hop
+    x = np.asarray(wav, dtype=np.float32).reshape(-1)
+    if x.size == 0:
+        return None, hop
+    fl = max(16, int(sr * win))
+    hl = max(8, int(sr * hop))
+    if x.size <= fl:
+        return np.abs(x).astype(np.float64), hop
+    n = 1 + (x.size - fl) // hl
+    csum = np.concatenate([[0.0], np.cumsum(x.astype(np.float64) ** 2)])
+    starts = np.arange(n) * hl
+    env = np.sqrt(np.maximum(csum[starts + fl] - csum[starts], 0.0) / float(fl) + 1e-12)
+    return env, (hl / float(sr))
+
+
+def _dp_match(n, base, cands, tol, no_cost, cost_of):
+    """单调 DP：N-1 个句界与 G 个候选点递增匹配，每个候选最多用一次。
+
+    base[i] = 第 i 个句界的先验位置（比例法算出来的）；cands 是候选点的
+    自定义元组；cost_of(base, g, cand) 返回吸附代价（None/INF 表示禁止）。
+    返回 [(句界序号, 候选序号)]，按句界升序。口播停顿时与歌曲呼吸点共用。
+    """
+    N = n - 1
+    G = len(cands)
+    if N <= 0 or G <= 0:
+        return []
+    NO = G
+    INF = 1e18
+    cost = [[INF] * (G + 1) for _ in range(N)]
+    for i in range(N):
+        for g in range(G):
+            c = cost_of(base[i], g, cands[g])
+            if c is not None and c < INF:
+                cost[i][g] = c
+        cost[i][NO] = no_cost
+
+    dp = [[INF] * (G + 1) for _ in range(N)]
+    bk = [[-1] * (G + 1) for _ in range(N)]
+    for g in range(G + 1):
+        dp[0][g] = cost[0][g]
+
+    for i in range(1, N):
+        run_min, run_at = INF, -1
+        for g in range(G):
+            best, at = dp[i - 1][NO], NO
+            if run_min < best:
+                best, at = run_min, run_at
+            if best < INF and cost[i][g] < INF:
+                dp[i][g] = best + cost[i][g]
+                bk[i][g] = at
+            if dp[i - 1][g] < run_min:
+                run_min, run_at = dp[i - 1][g], g
+        best_all = min(dp[i - 1])
+        if best_all < INF:
+            dp[i][NO] = best_all + cost[i][NO]
+            bk[i][NO] = dp[i - 1].index(best_all)
+
+    best_g = min(range(G + 1), key=lambda g: dp[N - 1][g])
+    if dp[N - 1][best_g] >= INF:
+        return []
+    picked = []
+    g = best_g
+    for i in range(N - 1, -1, -1):
+        if g < 0:
+            break
+        if g != NO:
+            picked.append((i, g))
+        g = bk[i][g]
+    picked.reverse()
+    return picked
+
+
+def _breath_candidates(env, hop, tol):
+    """v2.168: 从包络里找"呼吸点"候选（乐句之间的局部谷）。
+
+    歌曲带伴奏时 VAD 找不到静音，但人声每收一句，包络必掉一截。候选 =
+    局部最小 且 明显低于邻近 80 分位。返回 [(time, ratio, deep)]，ratio 越小
+    谷越深；按时间升序。
+    """
+    if np is None or env is None or getattr(env, "size", 0) < 8 or not hop:
+        return []
+    e = np.asarray(env, dtype=np.float64).reshape(-1)
+    e = e / (float(np.percentile(e, 95)) + 1e-9)
+    k = 5                                   # ~100ms 平滑，压掉音符抖动
+    sm = np.convolve(e, np.ones(k) / k, mode="same")
+    w = max(6, int(0.15 / float(hop)))      # 局部最小窗口 ±150ms
+    near = max(w, int(1.5 / float(hop)))
+    out = []
+    i = w
+    while i < len(sm) - w:
+        seg = sm[i - w:i + w + 1]
+        if sm[i] > seg.min() + 1e-12:
+            i += 1
+            continue
+        lo = max(0, i - near)
+        hi = min(len(sm), i + near + 1)
+        loud = float(np.percentile(sm[lo:hi], 80)) + 1e-9
+        ratio = float(sm[i]) / loud
+        if ratio <= 0.80:                   # 谷够深才算换气
+            out.append((i * float(hop), ratio))
+        i += max(1, w // 2)
+    # 0.2s 内只留最深的那个
+    out.sort(key=lambda c: c[0])
+    keep = []
+    for c in out:
+        if keep and c[0] - keep[-1][0] < 0.2:
+            if c[1] < keep[-1][1]:
+                keep[-1] = c
+            continue
+        keep.append(c)
+    return keep
+
+
+def _dip_boundaries(cues, env, hop, tol, min_cue):
+    """v2.168: 歌曲线把句界落到包络的局部谷（换气/乐句间隙）。
+
+    为什么不用静音：带伴奏的歌曲从头到尾都有能量，_silence_gaps 一个都
+    找不到 —— 这时比例法算出的句界会落在某个正在唱的字中间。
+
+    做法：不是"围着比例法的先验找最近低点"（歌里每句时长和字数本来就不成
+    正比，先验常偏 2s 以上，窗口再大也会踩空），而是把全曲所有呼吸点当
+    候选，做一次有序子集 DP：从候选里挑 N-1 个当句界，使
+      (a) 每句实际时长 / 全曲时长 ≈ 该句字数 / 总字数     （字多唱得久）
+      (b) 每段间隔 ≈ 候选谷的中位节距                     （乐句节奏大致齐）
+      (c) 谷越深越像换气
+    三项加权。漂移只取决于字数比例，不会逐句累积。
+    """
+    n = len(cues)
+    if n < 2:
+        return 0
+    cands = _breath_candidates(env, hop, tol)
+    if not cands:
+        return 0
+    # 只认片子内部的谷：片头静音段、片尾余音也会被判成"谷"，会把中位节距带偏
+    _lo = float(cues[0][0]) + 0.15
+    _hi = float(cues[-1][1]) - 0.25
+    _in = [c for c in cands if _lo <= c[0] <= _hi]
+    if len(_in) >= max(2, n - 1):
+        cands = _in
+    if len(cands) > 600:                   # 长片保护：只留最深的 600 个谷
+        cands = sorted(sorted(cands, key=lambda c: c[1])[:600], key=lambda c: c[0])
+    N = min(n - 1, len(cands))
+    if N <= 0:
+        return 0
+    G = len(cands)
+    ts = [float(c[0]) for c in cands]
+    qs = [float(c[1]) for c in cands]
+    a0 = float(cues[0][0])
+    D = max(1e-6, float(cues[-1][1]) - a0)
+    ch = [max(0.5, char_weight(c[2])) for c in cues]
+    tot = sum(ch)
+    share = [c / tot for c in ch]
+    W = 3.0                                # 字数比例权重
+    L = 1.0                                # 节距先验权重
+    INF = 1e18
+    if G >= 2:
+        _sp = sorted(ts[k + 1] - ts[k] for k in range(G - 1))
+        med = _sp[len(_sp) // 2] or (D / N)
+    else:
+        med = D / N
+    _avg = D / max(1.0, float(N))
+    med = min(max(float(med), 0.5 * _avg), 3.0 * _avg)   # 中位节距夹到合理区间
+
+    def _at(x):
+        lo, hi = 0, len(ts)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if ts[mid] <= x:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo - 1
+
+    dp = [[INF] * G for _ in range(N)]
+    bk = [[-1] * G for _ in range(N)]
+    for g in range(G):
+        _iv = ts[g] - a0
+        dp[0][g] = (1.2 * qs[g] + W * abs(_iv / D - share[0])
+                    + L * abs(_iv / med - 1.0))
+
+    for i in range(1, N):
+        pre = dp[i - 1]
+        s = share[i]
+        for g in range(1, G):
+            tg = ts[g]
+            # 只在本句合理区间里找前一个句界：太近会挤成一条，太远会吞掉整段
+            p_lo = _at(tg - 8.0 * med)
+            p_hi = _at(tg - max(0.35 * med, 0.6 * float(min_cue)))
+            if p_hi > g - 1:
+                p_hi = g - 1
+            best, at = INF, -1
+            for p in range(p_lo + 1, p_hi + 1):
+                if pre[p] >= INF:
+                    continue
+                iv = tg - ts[p]
+                c = (pre[p] + W * abs(iv / D - s)
+                     + L * abs(iv / med - 1.0) + 1.2 * qs[g])
+                if c < best:
+                    best, at = c, p
+            if at >= 0:
+                dp[i][g] = best
+                bk[i][g] = at
+
+    g = min(range(G), key=lambda k: dp[N - 1][k])
+    if dp[N - 1][g] >= INF:
+        return 0
+    picked = []
+    for i in range(N - 1, -1, -1):
+        picked.append((i, g))
+        g = bk[i][g]
+        if g < 0:
+            break
+    picked.reverse()
+
+    snapped = 0
+    for i, g in picked:
+        t = ts[g]
+        if t < cues[i][0] + min_cue:
+            continue
+        if i + 2 < n and t > cues[i + 2][0] - min_cue:
+            continue
+        cues[i][1] = t
+        cues[i + 1][0] = t + 0.05          # 换句时留一帧缝，避免两句叠一起
+        snapped += 1
+    return snapped
 def _snap_boundaries(cues, spans, tol, min_cue):
     """v2.164: 句界 → 停顿的单调 DP 匹配（每个停顿最多用一次）。
 
@@ -267,59 +495,17 @@ def _snap_boundaries(cues, spans, tol, min_cue):
     if not gaps:
         return 0
     N = n - 1
-    G = len(gaps)
-    NO = G                      # 第 G 列 = 该句界"不吸附"
-    base = [float(cues[i + 1][0]) for i in range(N)]
-    INF = 1e18
     NO_COST = max(0.5, 0.8 * tol)
 
-    cost = [[INF] * (G + 1) for _ in range(N)]
-    for i in range(N):
-        for g in range(G):
-            gs, ge = gaps[g]
-            d = abs(0.5 * (gs + ge) - base[i])
-            if d > tol:
-                continue
-            cost[i][g] = d - 0.25 * min(ge - gs, 0.8)
-        cost[i][NO] = NO_COST
+    def _cost(prior, g, cand):
+        gs, ge = cand
+        d = abs(0.5 * (gs + ge) - prior)
+        if d > tol:
+            return None
+        return d - 0.25 * min(ge - gs, 0.8)
 
-    dp = [[INF] * (G + 1) for _ in range(N)]
-    bk = [[-1] * (G + 1) for _ in range(N)]
-    for g in range(G + 1):
-        dp[0][g] = cost[0][g]
-        bk[0][g] = -1
-
-    for i in range(1, N):
-        run_min, run_at = INF, -1
-        for g in range(G):
-            # 吸附到停顿 g：前一个句界只能用 g' < g，或干脆不吸附
-            best, at = dp[i - 1][NO], NO
-            if run_min < best:
-                best, at = run_min, run_at
-            if best < INF and cost[i][g] < INF:
-                dp[i][g] = best + cost[i][g]
-                bk[i][g] = at
-            if dp[i - 1][g] < run_min:
-                run_min, run_at = dp[i - 1][g], g
-        # 不吸附：前一个句界用任意列
-        best_all = min(dp[i - 1])
-        if best_all < INF:
-            dp[i][NO] = best_all + cost[i][NO]
-            bk[i][NO] = dp[i - 1].index(best_all)
-
-    best_g = min(range(G + 1), key=lambda g: dp[N - 1][g])
-    if dp[N - 1][best_g] >= INF:
-        return 0
-
-    picked = []
-    g = best_g
-    for i in range(N - 1, -1, -1):
-        if g < 0:
-            break
-        if g != NO:
-            picked.append((i, g))
-        g = bk[i][g]
-    picked.reverse()
+    picked = _dp_match(n, [float(cues[i + 1][0]) for i in range(N)],
+                       gaps, tol, NO_COST, _cost)
 
     snapped = 0
     for i, g in picked:
@@ -333,8 +519,12 @@ def _snap_boundaries(cues, spans, tol, min_cue):
         snapped += 1
     return snapped
 
-def align_lines(lines, spans, duration, min_cue=None, stats=None):
-    """把句子按语音时间轴排成 (start, end, text) 列表（绝对时间）。"""
+def align_lines(lines, spans, duration, min_cue=None, stats=None, env=None, env_hop=0.02):
+    """把句子按语音时间轴排成 (start, end, text) 列表（绝对时间）。
+
+    env/env_hop：整条音频的 RMS 包络（v2.168 起）。带伴奏的歌曲里 VAD 几乎
+    判不出静音（音乐铺满），这时改用包络"呼吸点"吸句界。
+    """
     lines = [l for l in (lines or []) if str(l).strip()]
     if not lines:
         return []
@@ -370,7 +560,21 @@ def align_lines(lines, spans, duration, min_cue=None, stats=None):
             _tol = float(os.environ.get("BSAI_H3_SUBTITLE_SNAP_TOL", "1.5"))
         except Exception:
             _tol = 1.5
-        _n = _snap_boundaries(cues, spans, max(0.15, _tol), min_cue)
+        _tol = max(0.15, _tol)
+        # v2.168: 歌曲/带伴奏素材 → VAD 基本没有静音(覆盖率≈100%)，
+        # 改吸"呼吸点"(包络局部谷)，而不是等一段真正的静音。
+        _cov = (sum(e - s for s, e in spans) / float(duration)) if duration else 1.0
+        _n = 0
+        _mode = "pause"
+        if env is not None and _cov >= 0.80:
+            _n = _dip_boundaries(cues, env, env_hop, _tol, min_cue)
+            _mode = "dip"
+            if stats is not None:
+                stats["dips"] = stats.get("dips", 0) + int(_n)
+                stats["cov"] = round(float(_cov), 2)
+        if _mode == "pause" or _n == 0:
+            _n2 = _snap_boundaries(cues, spans, _tol, min_cue)
+            _n = _n + _n2 if _mode == "dip" else _n2
         if stats is not None:
             stats["snapped"] = stats.get("snapped", 0) + int(_n)
             stats["bounds"] = stats.get("bounds", 0) + max(0, len(cues) - 1)
@@ -444,6 +648,8 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
     if not spans:
         print("[H3 Subtitle] v2.163 口播字幕轴: 没检测到发声区间, 跳过同步(保留静态字幕)")
         return None
+    # v2.168: 歌曲模式要有包络才能找"呼吸点"（VAD 在伴奏里几乎找不到静音）
+    _env, _env_hop = _rms_env(wav, sr)
     wins, film_dur = windows_from_segments(segments, sr)
     if not wins:
         return None
@@ -482,7 +688,7 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
     _stats = {}
 
     if mode == "global":
-        g = align_lines(lines, spans, film_dur, stats=_stats)
+        g = align_lines(lines, spans, film_dur, stats=_stats, env=_env, env_hop=_env_hop)
         for (a, b, t) in g:
             for i, (w0, wd) in enumerate(wins):
                 s = max(a, w0)
@@ -504,7 +710,15 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
             local_spans = [(s, e) for (s, e) in local_spans if e - s > 0.05]
             if not local_spans:
                 continue
-            for (a, b, t) in align_lines(my, local_spans, wd, stats=_stats):
+            # 逐段模式：包络也要按本段窗口切片，否则"呼吸点"时间基准对不上
+            _env_local = None
+            if _env is not None and _env_hop > 0:
+                _a0 = int(max(0.0, w0) / _env_hop)
+                _a1 = int(min(film_dur, w0 + wd) / _env_hop) + 2
+                if _a1 > _a0:
+                    _env_local = _env[_a0:_a1]
+            for (a, b, t) in align_lines(my, local_spans, wd, stats=_stats,
+                                         env=_env_local, env_hop=_env_hop):
                 cues[i].append((a, b, t))
                 film_cues.append((i, round(a + w0, 3), round(b + w0, 3), t))
 
@@ -516,8 +730,11 @@ def plan(clips, lip_audio, segments, global_prompt=None, fps=24.0, enable=None):
         f"模式: {mode}), 语音段 {len(spans)}, 有效语音 "
         f"{sum(e - s for s, e in spans):.2f}s / 全长 {film_dur:.2f}s → "
         f"{total_cues} 条 cue 分发到 {sum(1 for c in cues if c)}/{len(cues)} 段"
-        f" | 句界吸附停顿 {_stats.get('snapped', 0)}/{_stats.get('bounds', 0)}"
+        f" | 句界吸附{'呼吸点' if _stats.get('dips') is not None else '停顿'} "
+        f"{_stats.get('snapped', 0)}/{_stats.get('bounds', 0)}"
+        + (f" (连续发声 {_stats.get('cov')} → 歌曲模式)" if _stats.get("dips") is not None else "")
     )
     return {"mode": mode, "source": source, "lines": len(lines),
             "cues": cues, "film_cues": film_cues, "spans": len(spans),
-            "snapped": _stats.get("snapped", 0), "bounds": _stats.get("bounds", 0)}
+            "snapped": _stats.get("snapped", 0), "bounds": _stats.get("bounds", 0),
+            "dips": _stats.get("dips", 0), "coverage": _stats.get("cov")}
