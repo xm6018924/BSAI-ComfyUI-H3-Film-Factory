@@ -2459,7 +2459,25 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
     # v1.67: 优先从 preview decode 已产出的 MP4 blob 读帧(预览画质), 省一次
     # 2X VAE decode(~30-60s/段). 音频仍走音频 VAE(秒级). blob 缺失/失败回退 VAE.
     _blob = curr.get("decoded_mp4_blob")
-    if _blob is not None:
+    # v2.190: blob 必须与段的渲染签名同源 —— 换档/改二采参数后 render_sig 变了,
+    # 旧 blob 一律不认, 否则"改参不生效, 成片还是上一版"。
+    try:
+        _bsig = str(curr.get("decoded_mp4_sig") or "")
+        _rsig = str(curr.get("render_sig") or "")
+        if _blob is not None and _bsig and _rsig and _bsig != _rsig:
+            print(f"[H3 Extender] v2.190 clip={i} MP4 blob 签名过期 "
+                  f"({_bsig} -> {_rsig})：跳过复用, 走真实解码", flush=True)
+            _blob = None
+    except Exception:
+        pass
+    # v2.185: DWD 档登记的末步像素必须优先于预览 MP4 blob —— 否则两条 pi-H3 档
+    # 会在 blob 复用处合流，DWD 实际输出与 adapter 完全同字节，像素直出形同虚设。
+    _px_wait = None
+    try:
+        _px_wait = (globals().get("_BSAI_PIH3_PIXELS") or {}).get((owner, int(i)))
+    except Exception:
+        _px_wait = None
+    if _blob is not None and _px_wait is None:
         try:
             _root = _ensure_cache_root()
             _tmp = _root / f"_avread_{uuid.uuid4().hex[:8]}.mp4"
@@ -2493,6 +2511,42 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
                 return images, audio
         except Exception as _mp4err:
             print(f"[H3 Extender] _decode_clip_to_av MP4 读帧失败, 回退 VAE decode: {_mp4err}")
+
+    # v2.183: pi-H3 DWD 档 —— 本进程内登记的末步像素优先，跳过一次视频 VAE decode。
+    # 像素只活在这次运行里（重启后缓存重解码会回退 VAE，已在日志里说清楚）。
+    try:
+        _pxs = globals().get("_BSAI_PIH3_PIXELS") or {}
+        _px = _pxs.pop((owner, int(i)), None)
+        if _px is not None:
+            fr = _px.detach().float().clamp(0.0, 1.0)
+            # v2.185: 像素就是采样画布的原生尺寸，不再按 curr["width"] 插值。
+            # 旧逻辑把 640x352 的像素拉伸到 manifest 里的 1920x1080 默认值，
+            # 保存时再缩回 640x352 —— 两次重采样，DWD 档必糊。
+            tw, th = int(fr.shape[2]), int(fr.shape[1])
+            _trim_px = int(curr.get("trim_frames", 0)) if i > 0 else 0
+            if _trim_px > 0:
+                fr = fr[_trim_px:]
+            if fr.shape[0] > 0:
+                images = fr.contiguous()
+                audio = None
+                try:
+                    if audio_vae is not None:
+                        audio = _decode_single_audio(data_path, curr, audio_vae, float(fps))
+                        if audio is not None and int(curr.get("trim_frames", 0)) > 0:
+                            _sr = int(audio["sample_rate"])
+                            _ts = int(round(float(int(curr.get("trim_frames", 0))) / float(fps) * _sr))
+                            _wv = audio["waveform"]
+                            if 0 < _ts < int(_wv.shape[-1]):
+                                audio = dict(audio)
+                                audio["waveform"] = _wv[..., _ts:]
+                except Exception as _ae:
+                    print(f"[H3 Extender] DWD audio decode failed clip={i}: {_ae}")
+                    audio = None
+                print(f"[H3 Extender] 🖼️ v2.183 clip={i} 用 DWD 末步像素出图 "
+                      f"({int(images.shape[0])} 帧 {int(images.shape[2])}x{int(images.shape[1])}, 跳过视频 VAE decode)")
+                return images, audio
+    except Exception as _px_err:
+        print(f"[H3 Extender] DWD 像素解码路径失败, 回退 VAE decode clip={i}: {_px_err}")
 
     # Video latent -> pixels [T,C,H,W] in [0,1]
     try:
@@ -4894,6 +4948,18 @@ def _make_ref2va_conditioning(
 class _BasicGuider(comfy.samplers.CFGGuider):
     def set_conds(self, positive):
         self.inner_set_conds({"positive": positive})
+
+
+def _pih3_bridge_mod():
+    """v2.183: 延迟导入 pi-H3 桥（它依赖 T8 包 + comfy，只在真用到时加载）。"""
+    import importlib as _il
+    try:
+        if __package__:
+            return _il.import_module(__package__ + ".pih3_bridge")
+    except Exception:
+        pass
+    import pih3_bridge as _pb  # type: ignore
+    return _pb
 
     # v1.52: 不再覆写 outer_sample. force_full_load=True 把 21.8GB 全拉满会在
     # process_conds 阶段 OOM (23.86GB 物理上限). 改由 EXTRA_RESERVED_VRAM 抬到 ~5.5GB,
@@ -7601,7 +7667,10 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                planned_out_frames=None,
                # v14.404: 主 video VAE, 供 SelfLift 渐进腿一致性提升端点做低清 x0
                # VAE 解码/像素锚点重编码用; 普通二采路径不使用。
-               vae=None):
+               vae=None,
+               # v2.183: pi-H3 档（适配器 + 自定义步表；dwd=True 时末步像素直出）。
+               pih3_mode=False, pih3_adapter="", pih3_strength=1.0,
+               pih3_profile="1.5 / 4 steps", pih3_dwd=False):
     if int(steps) < 1:
         raise ValueError("MiniMax H3 Extender: steps must be >= 1.")
 
@@ -7722,11 +7791,42 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     if tst_enable:
         model = _apply_h3_tst(model, True, float(tst_tau))
 
+    # v2.183: pi-H3 适配器 + 步表（DWD 档还要挂像素头）。
+    # 顺序有讲究：必须在 dual-track shift 之后（pi-H3 的 schedule 要读打了
+    # ModelSamplingAV 的 model_sampling），在 guider 之前（换的是 model 本身）。
+    _pih3_sigmas = None
+    _pih3_dwd = False
+    _pb = None
+    if pih3_mode:
+        try:
+            import importlib as _il_pih3
+            _pb = _pih3_bridge_mod()
+            _pih3_model, _pih3_sigmas, _pih3_has_dwd, _pih3_rep = _pb.prepare(
+                model, str(pih3_adapter or ""), float(pih3_strength), str(pih3_profile))
+            model = _pih3_model
+            _pih3_dwd = bool(pih3_dwd and _pih3_has_dwd)
+            print(f"[H3 Extender] 🧬 v2.183 pi-H3: adapter={_pih3_rep['adapter']} "
+                  f"profile={_pih3_rep['profile']} steps={_pih3_rep['steps']} "
+                  f"dense={_pih3_rep['coverage'].get('dense_replacements')} "
+                  f"lora={_pih3_rep['coverage'].get('lora_layers')} "
+                  f"sigmas={_pih3_rep['sigmas']}", flush=True)
+            if _pih3_rep["unmatched"]:
+                print(f"[H3 Extender] ⚠️ pi-H3 适配器有 {len(_pih3_rep['unmatched'])} 个张量没匹配到模块: "
+                      f"{_pih3_rep['unmatched']}", flush=True)
+            if pih3_dwd and not _pih3_has_dwd:
+                print("[H3 Extender] ⚠️ 该适配器不含 DWD 像素头 → 本段退回标准 VAE 解码", flush=True)
+            if _pih3_dwd:
+                print("[H3 Extender] 🖼️ v2.183 DWD: 末步像素直出, 本段跳过视频 VAE 解码", flush=True)
+        except Exception as _pih3_err:
+            raise RuntimeError(
+                f"pi-H3 档初始化失败（adapter={pih3_adapter!r} profile={pih3_profile!r}）: "
+                f"{type(_pih3_err).__name__}: {_pih3_err}") from _pih3_err
+
     # v14.195: 一采音频步数保护 —— 音频由模型生成时(非 lip 锁定), 一采步数
     # <12(官方音频可用下限)会把配音生成出恒定低频轰鸣/含混吞音(实测 8 步
     # 档样本: 100-200Hz 占 59.5%, 全程无静音)。lip 锁定模式一采音频不采样
     # (mask=0), 步数不影响音频, 不提升(保持档位速度与画质)。
-    if _has_audio and not _lip_locked and _audio_quality_on and int(steps) < 12 and not hyperflow_mode:
+    if _has_audio and not _lip_locked and _audio_quality_on and int(steps) < 12 and not hyperflow_mode and not pih3_mode:
         if honor_manual_steps:
             print(f"[H3 Extender] v14.205 custom 手动步数优先: 一采 {int(steps)} 步 < 音频 12 步下限, "
                   f"按用户设置执行(配音质量可能下降; 要干净配音请接 lip_voice 或设 12 步)")
@@ -7749,9 +7849,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
         guider.cfg = 1.0
         print(f"[H3 Extender] v14.339 HyperFlow H3 Flash: 一采 {int(steps)} 步 euler + "
               "HyperFlow 固定调度, CFG 1.0 单前向 (官方契约); 音频 12 步保护已跳过")
+    elif pih3_mode:
+        # v2.183: pi-H3 蒸馏契约同作者节点 —— BasicGuider + cfg 1.0 + euler + 自定义步表
+        guider.cfg = 1.0
+        print(f"[H3 Extender] v2.183 pi-H3: 一采 {int(steps)} 步 euler + pi-H3 步表, "
+              f"CFG 1.0 单前向 (蒸馏契约); 音频 12 步保护已跳过")
     guider.set_conds(conditioning)
     sampler = comfy.samplers.sampler_object(str(sampler_name))
     sigmas = _sigmas(model, scheduler, steps, denoise)
+    if pih3_mode and _pih3_sigmas is not None:
+        # v2.183: pi-H3 的 raw 时钟步表顶掉 beta/simple 调度（长度即步数）
+        sigmas = _pih3_sigmas
+        try:
+            steps = int(sigmas.shape[0]) - 1
+        except Exception:
+            pass
+        print(f"[H3 Extender] v2.183 pi-H3 步表生效: {[round(float(x), 4) for x in sigmas.tolist()]}", flush=True)
 
     latent_out = latent.copy()
     latent_image = latent["samples"]
@@ -8291,8 +8404,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     # 防 prepare_sampling->load_models_gpu->cleanup_models_gc->is_dead() 调
     # self.real_model() 报 'NoneType' object is not callable。
     _ff_purge_dead_loaded_models("采样前")
-    try:
-        samples = guider.sample(
+
+    def _ff_do_sample():
+        return guider.sample(
             noise,
             latent_image,
             sampler,
@@ -8302,6 +8416,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             disable_pbar=disable_pbar,
             seed=int(seed),
         )
+
+    try:
+        # v2.183: DWD 档在采样外套一层 pixel 捕获（T8 的 sample_with_pixels），
+        # 末步正向的 RGB 直接从 DWD 像素头出来，不进 VAE。
+        _pih3_px = None
+        if _pih3_dwd:
+            samples, _pih3_px = _pb.wrap_sample(_ff_do_sample)
+            try:
+                _px_store = globals().setdefault("_BSAI_PIH3_PIXELS", {})
+                _px_store[(owner_id, int(clip_index))] = _pih3_px
+                print(f"[H3 Extender] 🖼️ v2.183 DWD 像素: {tuple(_pih3_px.shape)} "
+                      f"dtype={_pih3_px.dtype} clip={clip_index} (已登记, 解码时优先用)", flush=True)
+            except Exception as _pxe:
+                print(f"[H3 Extender] ⚠️ DWD 像素登记失败({_pxe}), 本段回退 VAE 解码", flush=True)
+        else:
+            samples = _ff_do_sample()
     finally:
         try:
             model.model_options["wrappers"][_pe198.WrappersMP.DIFFUSION_MODEL].pop(
@@ -12835,16 +12965,24 @@ def _one_shot_transit_mid_rule(start, end, transit=None):
         "换场由他自己走过去完成 —— 换场落在本段中段，大约第三秒到第六秒之间的这几拍："
         f"{_transit}的门洞在画幅正前方由小及大迎面推近，"
         "两条竖直门框向画幅左右两侧分开、中间空出门洞的纵深；"
-        f"他一步一步走近门洞，画幅下方的地面从{_start}的石缝逐拍过渡到门槛石；"
+        f"他一步一步走近门洞，画幅下方的地面把{_start}的石缝一直铺到门槛石为止；"
         f"跨过门槛的那一拍，画幅下方出现的是{_end}的第一道石缝、画幅两侧出现的是{_end}的墙与灯。"
         "跨过门槛之后他到本段末帧一直在这条通道里正对镜头向前行走，脚步连续、一步一步踩过地面；"
-        f"画幅两侧与身后的{_start}的墙面、柱列与灯具逐拍换成{_end}的墙面、柱列与灯具。"
+        f"画幅两侧与身后的{_start}的墙面、柱列与灯具在跨过门槛的那一拍换掉，"
+        f"{_end}的墙面、柱列与灯具自此填满画幅两侧与身后。"
         "整个换场过程中主体完整地出现在画幅中央、正面朝镜头、一步一步向前，"
         "画幅的四角自始至终看得见地面与两侧建筑，"
         "门框的两条竖边与门槛石接住这一下前一后的两处空间。"
         f"本段画面始终是一层完整的实景：跨过门槛之前画幅是{_start}的实景，"
         f"跨过门槛之后画幅是{_end}的实景，"
         "两处由门框与门槛石接住，画幅里每一拍只有一处空间的实景。"
+        # v2.181 (2026-12-11): 反叠化硬约束 —— 取证 h3_clip_2242_1_1797003405。
+        # 旧文本写「门洞迎面推近 / 地面逐拍过渡 / 两侧逐拍换成」，模型把「逐拍」理解成
+        # 逐帧混合, 在 9.2–9.9s 交出一整幅发白的半透明雾, 观感就是硬切+淡入淡出。
+        # 现在把置换钉在「跨过门槛石的那一拍」这一个帧边界上, 并显式禁止任何混色帧。
+        "置换只发生在跨过门槛石的那一拍之内：这一拍之前是一整幅实景，"
+        "这一拍之后是另一整幅实景，画幅里不出现半透明叠化、不出现发白或雾面、"
+        "不出现两处场景同时叠在画面里的一拍。"
         f"脚本里写的登阶、绕过、走入、穿过、与她同速穿过某处，本段统一由画幅迎面进入"
         f"{_transit}这一下完成。步幅与节奏自始至终一致，光线与色调由起幅那一刻的明暗与"
         "色温起算，整段逐拍沿同一条轨迹推进一小步。"
@@ -12861,12 +12999,39 @@ def _one_shot_scene_anchor_mid_rule(start, end, transit=None):
         f"\n[场景锚定] 本段起幅到主体跨过{_transit}的门槛之前，主体身后的地面材质、灯具与"
         f"两侧建筑都与{_start}一致；跨过门槛的那一拍之后，主体身后的地面材质、灯具与"
         f"两侧建筑都与{_end}一致，并一直保持到本段末帧；门槛石与门框的两条竖边就是这两处"
-        "空间的分界，画幅逐拍从一侧过渡到另一侧。本段画面里只有这两处空间，"
+        "空间的分界，画幅在跨过门槛的那一拍之内从一侧换成另一侧：这一拍之前整幅是前一处的"
+        "实景，这一拍之后整幅是后一处的实景，中间没有叠化、没有发白或雾面、"
+        "没有两处场景同时可见的一拍。本段画面里只有这两处空间，"
         "按这一次行走的先后顺序出现。"
     )
 
 
-def _one_shot_space_decision(routes, i, names=None):
+def _one_shot_transit_end_rule(start, end, transit=None):
+    """v2.181: 段末换场 —— 本段只拍起行空间，换场留给接缝。
+
+    取证 h3_clip_2242_1_1797003405：12.25s 一镜到底里塞「故宫 → 帕特农」这种
+    跨半球置换，模型只能在 9.2–9.9s 交出一整幅发白叠化，观感就是硬切+淡入淡出。
+    段内换场无论写成遮挡式还是逐拍式都留痕，唯一不留痕的位置是接缝（22 帧重叠区
+    合片时被裁掉，下一段起幅直接在新空间）。所以把 mid 降级成 end：段内单空间，
+    只朝门洞走近、停在门框下方，新空间到下一段才出现。
+    """
+    _start = start or "脚本起行的那一处空间"
+    _end = end or "脚本终止的那一处空间"
+    _transit = transit or "脚本所写的那道门洞"
+    return (
+        f"\n[空间过渡] 本段只拍{_start}这一处空间：从第一帧到最后一帧，画幅里的地面、"
+        f"墙面、柱列与灯具全是{_start}自己的东西 —— 它们的颜色、材质与标志物按脚本写给"
+        f"{_start}的原词出现。主体正对镜头一路朝{_transit}走近，{_transit}的门洞在画幅"
+        "正前方由小及大迎面推近，他一直走到门洞的石框下方为止，画幅的最后一拍停在门洞边缘。"
+        f"{_end}的地面、墙面与建筑要到这一段结束之后才出现：本段画幅里只有{_start}这一处"
+        f"空间的完整实景，不出现{_end}的景物提前进入画幅，不出现两处空间叠在同一拍里，"
+        "不出现发白、雾面或半透明的过渡拍。"
+        f"脚本里写的走入、穿过、登阶、绕过某处，本段统一表现为朝{_transit}走近、"
+        "门洞在画幅里迎面推近、到门框下方为止。"
+    )
+
+
+def _one_shot_space_decision(routes, i, names=None, seam_only=False):
     """v14.341: 空间判定 —— 返回 (本段起行场景, 上段末场景, kind, site)。
 
     判定顺序(接缝优先):
@@ -12879,7 +13044,15 @@ def _one_shot_space_decision(routes, i, names=None):
     _rt = (routes[i] if 0 <= i < len(routes) else None) or {}
     _scene = _rt.get("start") or (names[i] if names and i < len(names) else None)
     _end = _rt.get("end") or _scene
-    _prev = ((routes[i - 1] if i > 0 else None) or {}).get("end")
+    _prev_route = (routes[i - 1] if i > 0 else None) or {}
+    _prev = _prev_route.get("end")
+    # v2.181: seam_only 下上一段只拍了它自己的起行空间（段中换场已降级为段末），
+    # 所以上一段的「有效末场景」= 它的 start。不这么改，上一段的 end 会留在行程里，
+    # 下一段就误判成"接着同一场景"，接缝那段换场反而永远不触发。
+    if seam_only and _prev_route:
+        _prev_start = _prev_route.get("start")
+        if _prev_start and _prev_route.get("end") and _prev_route.get("end") != _prev_start:
+            _prev = _prev_start
     if not _prev and names and 0 < i < len(names):
         _prev = names[i - 1]
     if not _scene:
@@ -12887,6 +13060,10 @@ def _one_shot_space_decision(routes, i, names=None):
     if _prev and _prev != _scene:
         return _scene, _prev, "空间过渡", "head"
     if _end and _end != _scene:
+        # v2.181: 段内换场留痕（叠化/发白），默认降级为段末换场：本段只拍 start，
+        # 新空间留到下一段接缝。BSAI_H3_ONESHOT_SEAM_TRANSIT=0 可回退旧行为。
+        if seam_only:
+            return _scene, _prev, "空间过渡", "end"
         return _scene, _prev, "空间过渡", "mid"
     if _prev:
         return _scene, _prev, "同场景延续", None
@@ -13127,6 +13304,241 @@ def _one_shot_locked_size(text):
         if _w:
             return _w
     return None
+
+
+_FF_RECIPE_PATH = Path(__file__).with_name("pipeline_recipes.json")
+_FF_RECIPES = None
+
+
+def _ff_recipes_load():
+    global _FF_RECIPES
+    if _FF_RECIPES is None:
+        try:
+            with open(_FF_RECIPE_PATH, "r", encoding="utf-8") as _f:
+                _d = json.load(_f)
+            _FF_RECIPES = _d if isinstance(_d, dict) else {}
+        except Exception:
+            _FF_RECIPES = {}
+    return _FF_RECIPES
+
+
+def _ff_recipe_get(pipeline: str):
+    try:
+        store = _ff_recipes_load()
+        name = str(pipeline or "")
+        if name in store:
+            return dict(store.get(name) or {})
+        # 前端传的是英文档位标签，后端 _rp_mode 常是中文名：做一次双向归一
+        try:
+            zh = _RENDER_PIPELINES_EN2ZH.get(name) if isinstance(_RENDER_PIPELINES_EN2ZH, dict) else None
+        except Exception:
+            zh = None
+        if zh and zh in store:
+            return dict(store.get(zh) or {})
+        for k, v in store.items():
+            if k.strip().lower() == name.strip().lower():
+                return dict(v or {})
+        return {}
+    except Exception:
+        return {}
+
+
+def _ff_recipe_record(pipeline: str, recipe: dict):
+    """把某档一次真实解析出来的采样配方落盘，作为该档的参数预设。
+
+    v2.187：档位不再靠"藏起来的常量"工作，参数栏里显示的就是它会用的值；
+    用户改过的字段（与预设不同）在 extend() 里优先，可见即可调。
+    """
+    try:
+        name = str(pipeline or "")
+        if not name:
+            return
+        store = _ff_recipes_load()
+        old = store.get(name) or {}
+        if all(old.get(k) == v for k, v in recipe.items()):
+            return
+        store[name] = dict(recipe)
+        _tmp = str(_FF_RECIPE_PATH) + ".tmp"
+        with open(_tmp, "w", encoding="utf-8") as _f:
+            json.dump(store, _f, ensure_ascii=False, indent=1, sort_keys=True)
+        os.replace(_tmp, str(_FF_RECIPE_PATH))
+    except Exception as _e:
+        print(f"[H3 Extender] pipeline_recipes 写入失败(可忽略): {_e}")
+
+
+_FF_USER_PATH = Path(__file__).with_name("pipeline_user_params.json")
+_FF_USER = None
+_FF_USER_KEYS = ("steps", "sampler_name", "scheduler", "denoise", "shift_video", "shift_audio",
+                 "refine_enable", "refine_steps", "refine_denoise", "refine_upscale_factor")
+
+
+def _ff_user_load():
+    global _FF_USER
+    if _FF_USER is None:
+        try:
+            with open(_FF_USER_PATH, "r", encoding="utf-8") as _f:
+                _d = json.load(_f)
+            _FF_USER = _d if isinstance(_d, dict) else {}
+        except Exception:
+            _FF_USER = {}
+    return _FF_USER
+
+
+def _ff_user_get(pipeline: str):
+    """取某档已保存的手调参数（跨重启/切档保留）。"""
+    try:
+        store = _ff_user_load()
+        name = str(pipeline or "")
+        if not name:
+            return {}
+        if name in store:
+            return dict(store.get(name) or {})
+        try:
+            zh = _RENDER_PIPELINES_EN2ZH.get(name) if isinstance(_RENDER_PIPELINES_EN2ZH, dict) else None
+        except Exception:
+            zh = None
+        if zh and zh in store:
+            return dict(store.get(zh) or {})
+        try:
+            if isinstance(_RENDER_PIPELINES_EN2ZH, dict):
+                for _en, _zh in _RENDER_PIPELINES_EN2ZH.items():
+                    if str(_zh) == name and _en in store:
+                        return dict(store.get(_en) or {})
+        except Exception:
+            pass
+        for k, v in store.items():
+            if k.strip().lower() == name.strip().lower():
+                return dict(v or {})
+        return {}
+    except Exception:
+        return {}
+
+
+def _ff_user_set(pipeline: str, params: dict) -> bool:
+    try:
+        name = str(pipeline or "").strip()
+        if not name or not isinstance(params, dict):
+            return False
+        clean = {}
+        for k in _FF_USER_KEYS:
+            if k not in params:
+                continue
+            v = params.get(k)
+            if isinstance(v, bool):
+                clean[k] = bool(v)
+            elif k in ("steps", "refine_steps"):
+                clean[k] = int(v)
+            elif k in ("denoise", "shift_video", "shift_audio", "refine_denoise", "refine_upscale_factor"):
+                clean[k] = round(float(v), 4)
+            else:
+                clean[k] = str(v)
+        if not clean:
+            return False
+        store = _ff_user_load()
+        store[name] = clean
+        try:
+            _alias = name
+            if isinstance(_RENDER_PIPELINE_EN2ZH, dict):
+                _alias = _RENDER_PIPELINE_EN2ZH.get(name, name)
+            if _alias and _alias != name:
+                store[_alias] = clean          # 后端 extend() 按中文档名查，必须双键写入
+        except Exception:
+            pass
+        _tmp = str(_FF_USER_PATH) + ".tmp"
+        with open(_tmp, "w", encoding="utf-8") as _f:
+            json.dump(store, _f, ensure_ascii=False, indent=1, sort_keys=True)
+        os.replace(_tmp, str(_FF_USER_PATH))
+        return True
+    except Exception as _e:
+        print(f"[H3 Extender] pipeline_user_params 写入失败: {_e}")
+        return False
+
+
+def _ff_user_clear(pipeline: str) -> bool:
+    try:
+        name = str(pipeline or "").strip()
+        store = _ff_user_load()
+        hit = False
+        for k in list(store.keys()):
+            if k == name or k.strip().lower() == name.lower():
+                store.pop(k, None)
+                hit = True
+        try:
+            zh = _RENDER_PIPELINES_EN2ZH.get(name) if isinstance(_RENDER_PIPELINES_EN2ZH, dict) else None
+        except Exception:
+            zh = None
+        if zh and zh in store:
+            store.pop(zh, None)
+            hit = True
+        try:
+            if isinstance(_RENDER_PIPELINE_EN2ZH, dict):
+                _alias = _RENDER_PIPELINE_EN2ZH.get(name, name)
+                if _alias and _alias in store and _alias != name:
+                    store.pop(_alias, None)
+                    hit = True
+                if name in store:
+                    store.pop(name, None)
+                    hit = True
+        except Exception:
+            pass
+        if hit:
+            _tmp = str(_FF_USER_PATH) + ".tmp"
+            with open(_tmp, "w", encoding="utf-8") as _f:
+                json.dump(store, _f, ensure_ascii=False, indent=1, sort_keys=True)
+            os.replace(_tmp, str(_FF_USER_PATH))
+        return True
+    except Exception as _e:
+        print(f"[H3 Extender] pipeline_user_params 清除失败: {_e}")
+        return False
+
+
+_FF_TUNABLE_PATH = Path(__file__).with_name("pipeline_tunable.json")
+_FF_TUNABLE = None
+
+
+def _ff_tunable(pipeline: str) -> bool:
+    """该档是否允许参数栏覆盖档位常量。
+
+    默认一律「不许改」：官方固定配方档（蒸馏 sigma 表写死的 pi-H3 4 步 / PIKA 6 步 /
+    TaoMate 3 步 / PDMD 2 步 / ACC 8 步等）改了会直接破坏契约，所以锁定是默认值。
+    只有 pipeline_tunable.json 的 tunable 列表里点名的档（面板手动档）才放开。
+    """
+    global _FF_TUNABLE
+    if _FF_TUNABLE is None:
+        try:
+            import json as _json
+            with open(_FF_TUNABLE_PATH, "r", encoding="utf-8") as _f:
+                _d = _json.load(_f)
+            _lst = _d.get("tunable", []) if isinstance(_d, dict) else _d
+            _FF_TUNABLE = {str(x) for x in (_lst or [])}
+        except Exception:
+            _FF_TUNABLE = set()
+    name = str(pipeline or "")
+    if not name:
+        return False
+    if name in _FF_TUNABLE:
+        return True
+    try:
+        zh = _RENDER_PIPELINES_EN2ZH.get(name) if isinstance(_RENDER_PIPELINES_EN2ZH, dict) else None
+    except Exception:
+        zh = None
+    return bool(zh and zh in _FF_TUNABLE)
+
+
+def _h3_render_sig(payload):
+    """v2.186: clip 级渲染签名 —— 缓存命中不能只看 validated 标记。
+
+    v2.185 实测：换 render_pipeline 档位后第一发直接命中上一档的视频（16s 假成功），
+    因为磁盘 manifest 只记了 latent，没有记"这段是按哪套参数渲的"。把管线/步数/
+    采样器/分辨率/seed/prompt 一起摘要成 16 位指纹，签名不一致就作废重渲。
+    """
+    import hashlib as _hl
+    import json as _js
+    try:
+        blob = _js.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        blob = repr(payload)
+    return _hl.sha1(blob.encode("utf-8", "ignore")).hexdigest()[:16]
 
 
 def _parse_clips_json(value: str):
@@ -14713,6 +15125,11 @@ _RENDER_PIPELINE_EN2ZH = {
     # v2.148 (2026-12-07): Tela 原生引擎档 —— 1采/2采全部交给 tela.exe,
     # 工厂只负责分镜/参考图/磁盘缓存/成片拼接。实现见 tela_engine.py。
     "BSAI Tela 3-step Dual-Pass (Tela engine)": "BSAI Tela三步双采",
+    # v2.183 (2026-12-12): pi-H3 蒸馏适配器两档（T8 节点的适配器 + 步表）。
+    # 与 46 档全部不重叠：这是唯一走 pi-H3 raw 时钟步表(1.5/4步) + CFG 1.0 的路线；
+    # DWD 档再多一步"末步像素直出"，跳过一次视频 VAE 解码。
+    "pi-H3 1.5 4-step (adapter, standard VAE)": "pi-H3 1.5 4步适配器 (标准VAE)",
+    "pi-H3 1.5 4-step DWD (direct pixels)": "pi-H3 1.5 4步DWD (像素直出)",
 }
 
 # ============================================================
@@ -15223,7 +15640,7 @@ class BSAIH3FilmFactory:
         # 注意: 必须排在 optional 全部 widget 的最末尾 (index 65 = 老工作流空槽,
         # 现有 66 键工作流 w65=''), 追加在 tts_model 端口之后不挤占任何既有 index。
         optional["render_pipeline"] = (
-            ["Sol-H3 Self-Lift Dual-Pass (default)", "MV Dual-Pass (Film Factory v3.2 original)", "Live Dub HD (audio 12+ steps)", "FastH3-Trim", "FastH3 4-step VSA", "Turbo-v4", "DMAD 4-step", "Action Combo", "4K Direct Secret Sauce", "FastH3 Omni 8-step Single-Pass", "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2 8-step", "Live Commerce 01 Text Dubbing (no audio inputs)", "Live Commerce 02 ref_audio Voice Reference", "Live Commerce 03 lip_voice Lip-Sync", "Live Commerce (fully automatic)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "Transparent Video Single-Pass Keying (H3 Transparent)", "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "Dual-Pass 2K (official condition upscale)", "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2-step Turbo Draft (single-pass)", "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Video Remix (no-LoRA character swap + motion transfer)", "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela 3-step Dual-Pass (Tela engine)"],
+            ["Sol-H3 Self-Lift Dual-Pass (default)", "MV Dual-Pass (Film Factory v3.2 original)", "Live Dub HD (audio 12+ steps)", "FastH3-Trim", "FastH3 4-step VSA", "Turbo-v4", "DMAD 4-step", "Action Combo", "4K Direct Secret Sauce", "FastH3 Omni 8-step Single-Pass", "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2 8-step", "Live Commerce 01 Text Dubbing (no audio inputs)", "Live Commerce 02 ref_audio Voice Reference", "Live Commerce 03 lip_voice Lip-Sync", "Live Commerce (fully automatic)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "Transparent Video Single-Pass Keying (H3 Transparent)", "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "Dual-Pass 2K (official condition upscale)", "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2-step Turbo Draft (single-pass)", "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Video Remix (no-LoRA character swap + motion transfer)", "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4-step DWD (direct pixels)"],
             {
                 "default": "Sol-H3 Self-Lift Dual-Pass (default)",
                 "tooltip": "v14.184 render pipeline (all model recipes are selected here; Speed keeps only the 7 basic tiers): (1) Sol-H3 Self-Lift Dual-Pass (default, HD refine); (2) Live Dub HD = live-commerce ref_audio dubbing: 12 first-pass steps + 4 refine steps + audio redraw 0.7 (needs a non-8-step distilled model such as minimax_h3_ref2va_int8_convrot); (3) FastH3-Trim = nvfp4 pruned model, 8+4 dual-pass; (4) FastH3 4-step VSA = 4-step distillation + VSA LoRA, 4+2; (5) Turbo-v4 = Turbo LoRA v4 step600 EMA, 6+4 (shift 12/3); (6) DMAD 4-step = DMAD 4-step distillation LoRA, 8+2 (v14.386: was 4+2; forced lcm, shift 12/2); (7) Action Combo = 8+4 (euler; action/DMAD LoRAs injected by H3LoraStack); (8) 4K Direct Secret Sauce = self-lift progressive sampling (6-step low-res pass + boost x2 / 3-step detail pass + DLSS5 4K pixel upscale); (9) FastH3 Omni 8-step Single-Pass = skip refine, 8-step distilled first pass (guidance 1.0, shift 12/3; Loader must use fasth3_omniref_8step_pruned_int8_convrot + BlockSparseAttention VSA keep_percent=10); (10) Dual-Pass 2K (HyperVAE 2x decode) = 8+4, latent factor 1.0 (~4x faster refine) + HyperVAE 2x decoded pixels for direct 2K (weights auto-detected from models/vae as hyper*2x*.safetensors); (11) QAD-v2 8-step = quantization-aware distillation NVFP4 set (118GB -> 30GB), 8-step single pass (shift 10/3), refine skipped, Loader switches to the full QAD-v2 NVFP4 set; (12-14) Live Commerce voice modes (v14.220): 01 Text Dubbing = no audio ports connected, the model reads the storyboard lines in its default voice; 02 ref_audio Voice Reference = voice follows ref_audio; 03 lip_voice Lip-Sync = the model generates no audio, sound comes entirely from lip_voice driving @img1 lip-sync; all three share the 12+4 recipe and auto-ignore miswired audio ports; (15) Live Commerce (fully automatic) = one-click tier, every parameter is taken over (12+4, denoise 0.55, 3D latent upscaler x2.0, audio redraw 0.7, shift 12/3, TST 0.2, tiled 4x128, audio_context_length=0, motion context off from clip2); (16) FastH3 Omni x SelfLift Upscale = Omni 8-step distill + SelfLift progressive upscale (4-step ~0.4x skeleton -> 3D latent upscale -> 4-step hi-res refine, 8 NFE); (17) H25 Hybrid 8-step Multi-Ref Single-Pass = FL2VA base + Ref2VA overlay (Block Range Additive 25-49) + LightX2V 8-step FL2V accel LoRA, 8-step single-pass (euler+simple, shift 12/3); (18) 4K Regenerate OpenH3Regenerate2K = 768P draft -> 3-step regenerate -> 2560x1440 (merged LoRA: OpenH3 Refiner 0.7 + fl2v turbo 1.0 + lms sharp 1.0; license excludes EU/UK/KR/US); (19) PRISM 10-step Motion Single-Pass = Singularity v2 x 10Eros-Max merged model, euler+simple 10 steps, no LoRA; (20) Transparent Video Single-Pass Keying = generate on a flat solid backdrop (green/blue/pure black), 10-step single-pass, refine skipped so the backdrop stays uniform for clean keying; pair with BSAI_H3_TransparentKey + BSAI_H3_SaveTransparentVideo; (21) 4-in-1 Ultimate Speedup = DMAD 4-step LoRA + SegAttention 2.2.0 + half-res reference input + SelfLift dual-pass (6+2, latent x2.0); (22) SolarRenderer Structure Control = control LoRA reads a structure video frame-by-frame (3D greybox/normal/pose/depth, a video ControlNet) + 4-step LoRA, 4+4 = 8 NFE, ref_image_size forced max; (23) Director Turbo Dual-Pass = MiniMaxH3 Director port: 8-step low-res first pass + 4-step refine (latent x2.0, denoise 0.45), the second pass follows a Director control video instead of ref2va refs; (24) Dual-Pass 2K (official condition upscale) = latent 2x via the official MiniMaxH3LatentUpscaleCombined path with ref2va condition latents upscaled in sync, native VAE outputs 2K directly (8+4, denoise 0.45, euler, shift 12/3); (25) PDMD 4-step SelfLift Dual-Pass = PDMD 4-step distillation LoRA, 4+2 = 6 NFE (shift 12/3); (26) PDMD 2-step Turbo Draft = 2 NFE single-pass for rapid drafting only, not for final footage; (27) PTD 4-step Ref2VA Single-Pass = per-hop Ref2VA acceleration LoRA, requires a Ref2VA base model; (28) PIKA H3 Flex 6+2 SelfLift Dual-Pass (v14.310, Bilibili BV1Dy4u67EJo / Pika-Labs Pika-H3-Flex adapters, 6-step distilled, strength 1.0, no second accel LoRA stacked) = 6-step single pass with lcm + ManualSigmas fixed knots 1000/750/500/250/100/40 (official distilled schedule, NOT simple linspace), shift 12/3, cfg 1.0; refine SKIPPED because per-step SelfLift on a 587k-token 10s clip costs 287s/step = 6 NFE direct to 960x544 latent, H3 VAE decodes natively to 1920x1088; keep the hybrid b25-49 base (chained hops need the FL2VA last-frame handoff - a pure ref2va base makes hop-2+ render the reference sheet); Ref2VA @image refs lock the face; pair with SegAttention / Sol-Attn / Sol VAE for the full speed stack; (29) TaoMate HD 3-Step Progressive Lift Dual-Pass (v14.303, Bilibili BV1Ui4G6nEXs, slmonker/TaoMate-HD-preview-comfy 3-step distilled progressive-lift LoRA, strength 1.0, no second accel LoRA) = 2-step low-res first pass on a 0.625x canvas (1200x680 for 1080p) + bislerp coupled lift (latent x1.6, no upscaler model) + 1-step hi-res refine = 3 NFE direct to 1920x1088 1080p; cfg 1.0 distilled contract, euler+simple, shift 12/3; (30) TaoMate HD 8+4 Progressive Lift Dual-Pass (v14.323) = the same TaoMate HD recipe as (29) with 8 first-pass steps + 4 refine steps (denoise 0.45, latent x2.0, 3D latent upscaler, tiled 16x128) = 12 NFE; same LoRA contract (strength 1.0, never stack a second accel LoRA); (31) Singularity V2 + Pika H3 8-step High-Motion (v14.322, Bilibili BV1y8446DExi) = Singularity v2 base + 8-step turbo LoRA (pika_h3_flex_turbo_8step_hd_ref2va, official contract: 8 steps/CFG 1.0/euler-simple/shift 12/3, Flex style 0.6 baked; or LightX2V 8-step 768p) + 8-step first pass + SelfLift progressive 3-step refine (denoise 0.40, latent x2.0, 3D upscaler, tiled 4x128) = 11 NFE; two-stage LoRA discipline: stage-1 carries one high-motion LoRA (Motion_Repair_V2 / H3_Fight_Flow_V1 / H3_Combat_V2, pick ONE, never stack all), stage-2 keeps it at 0.3-0.4; audio stays locked in refine (8 first-pass steps clear the ~6-step H3 audio floor); pair with one_shot_mode=on + motion context for 27s/30s chained long takes, optional +6-step audio LoRA off by default. (32) Video Recast (H3 V2V character swap, v14.335) = video character replacement: the asset-library video @vidN becomes the V2V source (picture AND soundtrack) while @imgN reference pictures define the new identity; the backend auto-splits the source into <=15s segments (the MiniMax H3 Recast per-shot contract: a 45s video becomes 3 clips), encodes each segment into the H3 AV latent (video = source frames, audio = source soundtrack locked with noise_mask 0), and runs an 8-step euler/simple first pass at denoise 0.65 so the original camera/motion/composition survive and only the person is swapped; refine skipped, motion context chaining disabled between recast clips; mount minimax_h3_*character_swap_v1.5.safetensors in the LoRA stack at 0.6-0.8 for the strongest identity transfer. (34) Video Remix (no-LoRA character swap + motion transfer, v14.341, Bilibili BV1HBWJ6HEkg) = character replacement + motion transfer: the asset-library @vidN source video supplies the action, camera and soundtrack while @imgN reference pictures supply the identity; NO swap LoRA (community test: it pulls the face toward a western look and breaks colour match), only an acceleration LoRA may stay mounted. The backend splits the source into 226-frame (5+17k, ~9.42s) segments with a locked 22-frame overlap (segment k starts at 204*k/24 s, so its head IS the previous segment tail -> continuous action and light), runs a 4-step high-noise first pass plus a 5-step low-noise refine pass on a 1.5x latent (9 NFE total, euler/simple, shift 12/3, denoise 0.62); the whole frame stays redrawable so the prompt decides character replacement (background written from the source shot) versus motion transfer (one brand-new scene only), and the source soundtrack is locked into the audio rows (BSAI_H3_REMIX_LOCK_AUDIO=0 lets the model regenerate audio). (35) ACC 8-step SelfLift Dual-Pass (8+4, v14.387) = the BSAI H3 acceleration adapters under models/loras/H3/H3-ACC (folder localized on disk as H3加速): MiniMax-H3-Ref2VA-Acc-8Step_comfyui_pdd-T8 (reference-image to AV) and MiniMax-H3-FL2VA-Acc-8Step_comfy (first/last-frame and text); LoRA strength 1.0, euler+simple, shift 12/3, CFG 1.0, and never stack a second acceleration LoRA (both adapters are already 8-step distilled and would fight over the same low-rank subspace); 8 first-pass steps + 4 refine steps, where the refine is pure super-resolution since v14.384 (the 4 steps only really run when BSAI_H3_REFINE_REDRAW=1); the Ref2VA adapter needs a Ref2VA or hybrid b25-49 base model (chained one-shot hops rely on the FL2VA last-frame handoff), so use the FL2VA adapter on a pure FL2VA base. (40) BSAI 6+2 High/Low-Noise Split Sampling (v14.401, parameters taken verbatim from the reference workflow beat-cut dance MV workflow JSON) = ONE 8-step beta schedule (denoise 1) split by SplitSigmas at step 6: the first pass runs the 6-step high-noise half and stops at the split sigma, the 3D latent upscaler (minimax_h3_latent_upscaler_3d_fp16, align 32) enlarges the latent (upscaling does not count as a step), then the second pass runs the 2-step low-noise tail from the split sigma; total 8 NFE, euler on both passes with BasicGuider CFG 1.0 and shift 12/3; both halves come from the SAME 8-step curve, so this is a true continuation rather than the usual 'full first pass + re-noised refine', and the 0.45-0.55 denoise clamp plus the structure-similarity gate do not apply to this tier (its first pass legitimately stops at a half-noisy sigma). Mount a DMAD v4 step600-class acceleration LoRA (~0.8) on a hybrid b25-49 base like the reference workflow.",
@@ -15413,6 +15830,34 @@ class BSAIH3FilmFactory:
             {
                 "default": False,
                 "tooltip": "v2.179 Tela lip-sync priority (default OFF, only affects the 'BSAI Tela 3-step Dual-Pass' tier). ON = 2nd pass refine denoise 0.20 -> 0.10, steps 3 -> 4, TaoMate LoRA 0.75 -> 0.45, so the refine pass rewrites less of the face and keeps the mouth shape the 1st pass already locked onto the lip_audio. Trade-off: slightly softer fine detail (hair/skin). Nearest-path tip: lip-sync is only readable on medium/close shots facing camera.",
+            },
+        )
+        # v2.180 (2026-12-11): Tela 0.5.19 能力位（只作用于 Tela 三步双采档）。
+        # 全部追加在 optional 末尾，不移动任何既有 widget index。
+        optional["tela_sampler_plan"] = (
+            [
+                "lcm + euler (0.5.18 原配方)",
+                "res_2s + euler (一采换两段式RK)",
+                "res_2s + euler @4 (等耗时画质档)",
+                "dpmpp_2m + euler (一采换 DPM++2M)",
+            ],
+            {
+                "default": "lcm + euler (0.5.18 原配方)",
+                "tooltip": "v2.182 Tela 1st-pass integrator + knots (Tela tier only). 'res_2s + euler' keeps the Pika 6-step knots, so it costs ~1.75x per step (measured: DiT 77.9s -> 138.4s on 448x256x22) - it is an accuracy lever, NOT a speed-up. 'res_2s + euler @4' swaps the knots to 1.0/0.9/0.75/0.45/0 (4 steps) so the wall clock lands on par with lcm@6 (measured DiT 90.2s vs 77.9s, +7%) while keeping the sharper, more saturated res_2s look. Caveat: the Pika adapter is a 6-step distilled LoRA, so 4 steps leaves its training distribution and slightly shifts composition/lighting. 2nd pass stays euler because the refine request packs noise rows for euler/lcm only. Default keeps the v0.5.18 recipe bit-for-bit.",
+            },
+        )
+        optional["tela_swiglu_quant"] = (
+            ["auto", "on", "off"],
+            {
+                "default": "auto",
+                "tooltip": "v2.180 Tela SwiGLU quantization (--swiglu-quant, #225). auto = engine default (leave the option out). on/off force it. Mostly a VRAM/speed vs. fidelity knob for the text/FFN projection path.",
+            },
+        )
+        optional["tela_plato_key"] = (
+            "STRING",
+            {
+                "default": "",
+                "tooltip": "v2.180 Tela Plato Keys (--plato-key, #196). ONLY meaningful together with a lighter donor text encoder: the key projects that encoder's hidden states (e.g. 2560-d) into H3's native 5120-d Layer-50 space. With the native H3 encoder (already 5120-d) there is nothing to project, so leaving this empty is correct and rendering is unaffected. Keys are NOT shipped with the runtime; they must be fitted for the exact donor encoder (tela tools/calibrate_plato_key.py). A key fitted for a different model will load (dimension check passes) but silently degrade the picture.",
             },
         )
         # v14.360: 换脸工序**不再追加 widget** —— 追加会改变电影工厂的既有参数位置，
@@ -16263,6 +16708,12 @@ class BSAIH3FilmFactory:
         # v14.339: HyperFlow H3 Flash 档位标志 —— 固定 4/6/8 步 + CFG 1.0 单前向,
         # 传给 _sample_h3 以跳过 H3 底座的音频 12 步自动提步。
         _rp_hyperflow = False
+        # v2.183: pi-H3 / DWD 档位标志。profile 与 adapter 可用 env 覆盖，
+        # 不新增 widget（避免挤动既有 widget index）。
+        _rp_pih3 = False
+        _rp_pih3_dwd = False
+        _rp_pih3_profile = str(os.environ.get("BSAI_H3_PIH3_PROFILE", "") or "1.5 / 4 steps")
+        _rp_pih3_adapter = str(os.environ.get("BSAI_H3_PIH3_ADAPTER", "") or "")
         # v14.210: 默认管道 "Sol-H3 Self-Lift 双采 (默认)" 名字里就是 "双采",
         # 理应自动 enable refine_enable——之前被行 6686 显式排除(作为"无管道"回退),
         # 导致用户选了默认管道但 UI toggle refine_enable=false 时二采被跳过。
@@ -16330,6 +16781,38 @@ class BSAIH3FilmFactory:
                 print("[H3 Extender] 👄 v2.179 Tela 口型优先: 2采 denoise 0.20->0.10, "
                       "步数 3->4, TaoMate 0.75->0.45 (二采少改写脸, 保留一采口型; "
                       "细发/皮肤细节会略软)", flush=True)
+            # v2.180 (2026-12-11): Tela 0.5.19 能力位落到 cfg。
+            # 只写非默认值；写成默认值等于保持 0.5.18 行为，日志也是干净的。
+            try:
+                _plan = str(kwargs.get("tela_sampler_plan") or "lcm + euler")
+                _s1, _s2, _k1 = "lcm", "euler", ""
+                # v2.182: 等耗时画质档 —— res_2s 每步约 1.75x，配 4 点 knots 把总时长
+                # 拉回 lcm@6 的水平（实测 DiT 90.2s vs 77.9s，+7%），画质明显更锐。
+                if "@4" in _plan and "res_2s" in _plan:
+                    _s1, _k1 = "res_2s", "1.0,0.9,0.75,0.45,0.0"
+                elif "res_2s + euler" in _plan:
+                    _s1, _s2 = "res_2s", "euler"
+                elif "dpmpp_2m + euler" in _plan:
+                    _s1, _s2 = "dpmpp_2m", "euler"
+                _tela_cfg["sampler_1st"] = _s1
+                _tela_cfg["sampler_2nd"] = _s2
+                _tela_cfg["first_knots"] = _k1
+                _sw = str(kwargs.get("tela_swiglu_quant") or "auto").strip().lower()
+                _tela_cfg["swiglu_quant"] = "" if _sw in ("", "auto") else _sw
+                _tela_cfg["plato_key"] = str(kwargs.get("tela_plato_key") or "").strip()
+                globals()["_BSAI_TELA_CFG"] = _tela_cfg
+                if _s1 != "lcm" or _s2 != "euler" or _k1 or _tela_cfg["swiglu_quant"] or _tela_cfg["plato_key"]:
+                    print(f"[H3 Extender] ⚙️ v2.180 Tela 0.5.19 能力位: sampler {_s1}/{_s2}, "
+                          f"knots={_k1 or 'Pika6(默认)'}, "
+                          f"swiglu-quant={_tela_cfg['swiglu_quant'] or 'auto'}, "
+                          f"plato-key={_tela_cfg['plato_key'] or 'off'}", flush=True)
+                if _k1:
+                    print(f"[H3 Extender] 🎚️ v2.182 等耗时画质档: 一采 {_s1} + 4 点 knots "
+                          f"({_k1})；Pika LoRA 是 6 步蒸馏契约，少步会让构图/光影略离训练分布，"
+                          f"耗时可与 lcm@6 持平、细节更锐", flush=True)
+            except Exception as _e_t19:
+                print(f"[H3 Extender] v2.180 Tela 0.5.19 能力位配置失败, 保持 0.5.18 配方: {_e_t19}",
+                      flush=True)
             print("[H3 Extender] 🐑 v2.153 BSAI Tela 三步双采 (Tela 原生引擎): "
                   "1采 = Tela Ref2VA int4 + nvfp4 TE + lcm/Pika 6步固定结 (shift 12/3, 草稿 960x544); "
                   "latent 3D 卷积放大 x2.0 -> 2采 = Tela refine euler 3步 denoise 0.20 + TaoMate 0.75 (1920x1088 原生直出); "
@@ -16337,7 +16820,80 @@ class BSAIH3FilmFactory:
                   "注意: Tela 无 keyframe/mask 接口, 一镜到底 motion context 链路在该档不参与。", flush=True)
         if _rp_mode and not one_shot_enabled:
             _rp_handled = True
-            if _rp_mode == "Sol-H3 Self-Lift 双采 (默认)":
+            if _rp_mode in ("pi-H3 1.5 4步适配器 (标准VAE)",
+                            "pi-H3 1.5 4步DWD (像素直出)"):
+                # v2.183: pi-H3 蒸馏适配器档。作者链路 = BasicGuider + cfg 1.0 +
+                # euler + pi-H3 自己的 raw 时钟步表（1.5 / 4 steps），一采直出。
+                # v2.188: 预设改为「一采 4 步蒸馏 + 二采轻修放大」。
+                # 旧口径「二采一律关」的真实原因是内容锁把 denoise 钳在 [0.45, 0.55]:
+                # 2 步跑 0.45 起点(实测 σ0=0.4381)收敛不满 -> 残余噪声被 VAE 放大成
+                # 彩色雪花 + 油画糊。修法 = 本档自声明起点 σ(免内容锁, LOCK_EXEMPT,
+                # 同 "BSAI高清二采3步" 的 v2.143 先例), 走轻修: denoise 0.25 起步、
+                # 4 步, 只补高频不动构图; 放大用 3D latent upscaler 的原生 2.0 倍率
+                # (非 2.0 会被二次插值重采样 -> 块状/发虚)。
+                steps, denoise = 4, 1.0
+                sampler_name, scheduler = "euler", "simple"
+                shift_video, shift_audio = 12.0, 3.0
+                _rp_no_temp_chunk = True
+                _rp_pih3 = True
+                _rp_pih3_dwd = "DWD" in _rp_mode
+                try:
+                    _pih3_rf_steps = int(os.environ.get("BSAI_H3_PIH3_REFINE_STEPS", "4"))
+                except Exception:
+                    _pih3_rf_steps = 4
+                try:
+                    _pih3_rf_dn = float(os.environ.get("BSAI_H3_PIH3_REFINE_DENOISE", "0.25"))
+                except Exception:
+                    _pih3_rf_dn = 0.25
+                try:
+                    _pih3_rf_f = float(os.environ.get("BSAI_H3_PIH3_REFINE_FACTOR", "2.0"))
+                except Exception:
+                    _pih3_rf_f = 2.0
+                # v2.191 定案（实测证据见 CHANGELOG）：本档 latent 二采只会在薄结构上
+                # 织出蓝白描边、且整体偏软(1280x704 上 lapvar 124)；一采直出同尺寸
+                # 是 207，同分辨率下二采反而更糊。所以预设改为「二采默认关」，
+                # 要高清单用一采画布直接给目标尺寸；仍想要"先草稿后轻修"的人设
+                # BSAI_H3_PIH3_REFINE=1 打开（参数仍是 4 步 / 0.25 / x2.0）。
+                _pih3_refine_on = str(os.environ.get("BSAI_H3_PIH3_REFINE", "0")).strip().lower() in (
+                    "1", "true", "yes", "on")
+                refine_enable = bool(_pih3_refine_on)
+                refine_steps = max(1, _pih3_rf_steps)
+                refine_denoise = max(0.05, min(0.90, _pih3_rf_dn))
+                refine_upscale_factor = max(1.0, _pih3_rf_f)
+                refine_align_to = 32
+                globals()["_FF_REFINE_LOCK_EXEMPT"] = True
+                _pih3_up_default = str(os.environ.get(
+                    "BSAI_H3_PIH3_UPSCALER",
+                    "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"))
+                if (not refine_upscaler_model
+                        or str(refine_upscaler_model).startswith("(")):
+                    refine_upscaler_model = _pih3_up_default
+                    print("[H3 Extender] v2.188 二采放大: bilinear -> "
+                          f"{refine_upscaler_model} (纯插值 2x 会发虚, 换真 3D latent upscaler)",
+                          flush=True)
+                if _rp_pih3_dwd and refine_enable:
+                    # 二采开启时末步像素直出会与二采 latent 脱节(像素来自二采前那次前向),
+                    # 让位给二采 VAE 解码, 避免"精修 latent + 旧像素"错配成马赛克。
+                    _rp_pih3_dwd = False
+                    print("[H3 Extender] v2.188 DWD 档开二采: 末步像素直出本次让位"
+                          "(解码走二采 latent)", flush=True)
+                if refine_enable:
+                    print(f"[H3 Extender] 🧬 v2.191 档位: {_rp_mode} —— 一采 4 步 pi-H3 蒸馏"
+                          f"(euler + pi-H3 步表 + CFG 1.0) + 二采 {refine_steps} 步轻修"
+                          f"(denoise {refine_denoise}, 起点 σ 免内容锁) "
+                          f"x{refine_upscale_factor} align {refine_align_to}; "
+                          f"adapter={_rp_pih3_adapter or '(自动挑 pi_h3_* 权重)'} "
+                          f"profile={_rp_pih3_profile}", flush=True)
+                else:
+                    print(f"[H3 Extender] 🧬 v2.191 档位: {_rp_mode} —— 一采 4 步 pi-H3 蒸馏"
+                          f"(euler + pi-H3 步表 + CFG 1.0) 直出, 二采默认关"
+                          f"(实测 latent 二采在同分辨率更糊; 要草稿+轻修请设 BSAI_H3_PIH3_REFINE=1); "
+                          f"adapter={_rp_pih3_adapter or '(自动挑 pi_h3_* 权重)'} "
+                          f"profile={_rp_pih3_profile}", flush=True)
+                if _rp_pih3_dwd:
+                    print("[H3 Extender] 🖼️ DWD 档: 末步像素直出, 跳过视频 VAE decode "
+                          "(像素只在本进程内有效, 重启后缓存重解码会回退 VAE)", flush=True)
+            elif _rp_mode == "Sol-H3 Self-Lift 双采 (默认)":
                 # v14.210: 默认管道 = 双采, 强制 enable refine.
                 # 不覆盖 steps/denoise 等数值——保留用户手动档设置, 只开关 enable.
                 if not refine_enable:
@@ -18753,6 +19309,166 @@ class BSAIH3FilmFactory:
                   f"shift={float(shift_video):g}-{float(shift_audio):g} | "
                   f"二采 enable={refine_enable} steps={int(refine_steps)} "
                   f"denoise={float(refine_denoise):.2f} audio={float(refine_audio_denoise):.2f}")
+        # v2.187: 档位 = 预设，参数栏 = 真值 —— 但"官方固定配方档"一律锁定。
+        # 锁定判定见 _ff_tunable()：只有 pipeline_tunable.json 的 tunable 列表里
+        # 明确写了的档才允许参数栏压过档位常量；其余档（含全部官方蒸馏/固定配方档）
+        # 参数栏改了也不生效，只打印告警，实跑永远是档位值。
+        _knobs = ("steps", "sampler_name", "scheduler", "denoise", "shift_video", "shift_audio",
+                  "refine_enable", "refine_steps", "refine_denoise", "refine_upscale_factor")
+        _prev = _ff_recipe_get(_rp_mode)
+        _base = dict((_prev or {}).get("widgets") or {})
+        _lock_tier = not _ff_tunable(_rp_mode)
+        _w_snap = {}
+        for _k in _knobs:
+            try:
+                _v = kwargs.get(_k, None)
+                if _v is None:
+                    continue
+                if isinstance(_v, bool):
+                    _w_snap[_k] = bool(_v)
+                elif _k in ("denoise", "shift_video", "shift_audio", "refine_denoise", "refine_upscale_factor"):
+                    _w_snap[_k] = round(float(_v), 4)
+                elif _k in ("steps", "refine_steps"):
+                    _w_snap[_k] = int(_v)
+                else:
+                    _w_snap[_k] = str(_v)
+            except Exception:
+                pass
+        # v2.190: 锁定档(官方固定配方)的 widgets 必须记"实跑值", 不能记面板原值 ——
+        # 否则探针/旧工作流带着 steps=8 / refine=0 发一次, 就把预设的参数栏基线写成
+        # 8/0/0, 前端回填出来跟真跑的 4/4/0.25 不一致(实测踩过)。
+        _w_rec = {
+            "steps": int(steps),
+            "sampler_name": str(sampler_name),
+            "scheduler": str(scheduler),
+            "denoise": round(float(denoise), 4),
+            "shift_video": round(float(shift_video), 4),
+            "shift_audio": round(float(shift_audio), 4),
+            "refine_enable": bool(refine_enable),
+            "refine_steps": int(refine_steps),
+            "refine_denoise": round(float(refine_denoise), 4),
+            "refine_upscale_factor": round(float(refine_upscale_factor), 4),
+        }
+        _ff_recipe_record(_rp_mode, {
+            "steps": int(steps),
+            "sampler_name": str(sampler_name),
+            "scheduler": str(scheduler),
+            "denoise": round(float(denoise), 4),
+            "shift_video": round(float(shift_video), 4),
+            "shift_audio": round(float(shift_audio), 4),
+            "refine_enable": bool(refine_enable),
+            "refine_steps": int(refine_steps),
+            "refine_denoise": round(float(refine_denoise), 4),
+            "refine_upscale_factor": round(float(refine_upscale_factor), 4),
+            "speed_preset": str(speed_preset),
+            "tunable": (not _lock_tier),
+            "widgets": (_w_snap if not _lock_tier else _w_rec),
+        })
+        try:
+            try:
+                _en = str(kwargs.get("render_pipeline", "") or "")
+                if _en and _en != _rp_mode and _en not in _ff_recipes_load():
+                    _ff_recipe_record(_en, dict(_ff_recipe_get(_rp_mode)))
+            except Exception:
+                pass
+            def _norm(v, kind):
+                if kind == "int":
+                    return int(v)
+                if kind == "float":
+                    return round(float(v), 4)
+                if kind == "bool":
+                    return bool(v)
+                return str(v)
+
+            # 优先级 1：该档已保存的手调参数（前端 💾保存 写入，跨重启/切档保留）。
+            # 这是用户的显式决定，所以即使档位被锁定也照样生效，只打偏离告警。
+            _saved = _ff_user_get(_rp_mode)
+            if _saved and not one_shot_enabled:
+                _saved_hit = []
+
+                def _take_saved(key, cur, kind):
+                    try:
+                        if key not in _saved:
+                            return cur
+                        v = _norm(_saved.get(key), kind)
+                        if str(v) != str(_norm(cur, kind)):
+                            _saved_hit.append(f"{key} {cur}->{v}")
+                        return v
+                    except Exception:
+                        return cur
+
+                steps = _take_saved("steps", steps, "int")
+                refine_steps = _take_saved("refine_steps", refine_steps, "int")
+                denoise = _take_saved("denoise", denoise, "float")
+                shift_video = _take_saved("shift_video", shift_video, "float")
+                shift_audio = _take_saved("shift_audio", shift_audio, "float")
+                refine_denoise = _take_saved("refine_denoise", refine_denoise, "float")
+                refine_upscale_factor = _take_saved("refine_upscale_factor", refine_upscale_factor, "float")
+                sampler_name = _take_saved("sampler_name", sampler_name, "str")
+                scheduler = _take_saved("scheduler", scheduler, "str")
+                refine_enable = _take_saved("refine_enable", refine_enable, "bool")
+                _tag = "⚠ 偏离官方配方" if _lock_tier else "可调档"
+                print("[H3 Extender] v2.187 💾 已应用保存的手调参数(" + _tag + "): "
+                      + ("; ".join(_saved_hit) if _saved_hit else "与档位预设一致")
+                      + f" (档={_rp_mode})", flush=True)
+            elif _base and not one_shot_enabled:
+                _applied = []
+                _ignored = []
+
+                def _take(key, cur, kind):
+                    if key not in _base:
+                        return cur
+                    try:
+                        raw = kwargs.get(key, None)
+                        if raw is None:
+                            return cur
+                        wv = _norm(raw, kind)
+                        bv = _norm(_base.get(key), kind)
+                        if str(wv) == str(bv):
+                            return cur            # 与上次基线一致：没人动过
+                        pv = _norm((_prev or {}).get(key, cur), kind)
+                        if str(wv) == str(pv):
+                            return cur            # 与档位预设一致：回填结果，不算手改
+                        if _lock_tier:
+                            _ignored.append(f"{key} {pv}->{wv}")
+                            return cur            # 锁定档：改了也不生效
+                        _applied.append(f"{key} {pv}->{wv}")
+                        return wv
+                    except Exception:
+                        return cur
+
+                steps = _take("steps", steps, "int")
+                refine_steps = _take("refine_steps", refine_steps, "int")
+                denoise = _take("denoise", denoise, "float")
+                shift_video = _take("shift_video", shift_video, "float")
+                shift_audio = _take("shift_audio", shift_audio, "float")
+                refine_denoise = _take("refine_denoise", refine_denoise, "float")
+                refine_upscale_factor = _take("refine_upscale_factor", refine_upscale_factor, "float")
+                sampler_name = _take("sampler_name", sampler_name, "str")
+                scheduler = _take("scheduler", scheduler, "str")
+                refine_enable = _take("refine_enable", refine_enable, "bool")
+                if _ignored:
+                    print("[H3 Extender] v2.187 ⛔ 该档为官方固定配方(不可调), 参数栏改动已忽略: "
+                          + "; ".join(_ignored) + f" (档={_rp_mode})", flush=True)
+                if _applied:
+                    print("[H3 Extender] v2.187 参数栏手改覆盖档位预设: "
+                          + "; ".join(_applied) + f" (档={_rp_mode})", flush=True)
+                    # 手改是"持续意图"：这些字段的基线保持旧值不动，
+                    # 否则下一次同参数运行会把新值当基线、悄悄退回档位值。
+                    try:
+                        _rec2 = _ff_recipe_get(_rp_mode)
+                        if _rec2:
+                            _w2 = dict(_rec2.get("widgets") or {})
+                            for _a in _applied:
+                                _k2 = str(_a).split(" ")[0]
+                                if _k2 in _base:
+                                    _w2[_k2] = _base[_k2]
+                            _rec2["widgets"] = _w2
+                            _ff_recipe_record(_rp_mode, _rec2)
+                    except Exception:
+                        pass
+        except Exception as _ove:
+            print(f"[H3 Extender] v2.187 参数覆盖失败(按档位预设执行): {_ove}", flush=True)
         # v14.279: 唯一权威配方日志 —— 打印在所有管道/速度档覆盖之后, 保证
         # "日志声明 == 实际实跑", 不再出现渲染管道档声明 12/6 实跑 8/4 的分歧。
         print(f"[H3 Extender] v14.279 EFFECTIVE-RECIPE: pipeline={_rp_mode or '(none)'} "
@@ -20944,6 +21660,81 @@ class BSAIH3FilmFactory:
             existing_count = len(current_manifest.get("segments", [])) if current_manifest else 0
             existing = i < existing_count
 
+            # v2.186: 渲染签名守卫。旧 manifest 没有 render_sig（空）→ 视为兼容，
+            # 不强制重渲；有签名且与本次参数不一致 → 说明换过档/改过步数，缓存作废。
+            _sig_now = ""
+            _sig_prev = ""
+            try:
+                _sig_now = _h3_render_sig({
+                    "pipeline": str(_rp_mode or ""),
+                    "steps": int(steps),
+                    "sampler": str(sampler_name),
+                    "scheduler": str(scheduler),
+                    "denoise": round(float(denoise), 4),
+                    "w": int(width),
+                    "h": int(height),
+                    "speed": str(kwargs.get("speed_preset", "") or ""),
+                    "shift": [float(kwargs.get("shift_video", 0.0) or 0.0),
+                              float(kwargs.get("shift_audio", 0.0) or 0.0)],
+                    "refine": bool(refine_enable),
+                    "refine_steps": int(kwargs.get("refine_steps", 0) or 0),
+                    "refine_denoise": round(float(kwargs.get("refine_denoise", 0.0) or 0.0), 3),
+                    # v2.189: 放大链路也进签名 —— 换放大器/换倍率(0.25 与 0.40、
+                    # conv_bf16 与 sharpness 模型)时必须重渲，否则混用旧缓存。
+                    "refine_factor": round(float(kwargs.get("refine_upscale_factor", 1.0) or 1.0), 3),
+                    "refine_up": str(kwargs.get("refine_upscaler_model", "") or ""),
+                    "refine_align": int(kwargs.get("refine_align_to", 0) or 0),
+                    "seed": int(cfg.get("seed", 0) or 0),
+                    "dur": round(float(cfg.get("duration", 0.0) or 0.0), 3),
+                    "prompt": str(cfg.get("prompt", "") or "")[:2000],
+                })
+            except Exception:
+                _sig_now = ""
+            if existing:
+                try:
+                    _sig_prev = str(
+                        (current_manifest.get("segments", [])[i] or {}).get("render_sig") or ""
+                    )
+                except Exception:
+                    _sig_prev = ""
+            if cfg["validated"] and _sig_now and _sig_prev and _sig_prev != _sig_now:
+                print(f"[H3 Extender] v2.186 clip{i+1} 渲染签名变化 "
+                      f"({_sig_prev} -> {_sig_now})：换过档/改过参数，缓存作废重渲", flush=True)
+                cfg["validated"] = False
+                # v2.189: 参数/档位变了，本段的解码产物必须一起作废 —— 否则新 latent
+                # 重算完仍会命中旧的 decoded_mp4_blob(_decode_clip_to_av "复用 MP4 blob")，
+                # 表现为"改参不生效、成片还是上一版"，正是 0.25 与 0.40 两次跑出同字节的根因。
+                try:
+                    _m_blob = _load_manifest_from_paths(data_path, manifest_path)
+                    _segs_blob = [dict(x) for x in (_m_blob or {}).get("segments", [])]
+                    if _m_blob is not None and i < len(_segs_blob):
+                        _segs_blob[i].pop("decoded_mp4_blob", None)
+                        _segs_blob[i].pop("decoded_audio", None)
+                        _segs_blob[i]["decoded_mp4_version"] = 0
+                        _m_blob = dict(_m_blob)
+                        _m_blob["segments"] = _segs_blob
+                        # v2.189: 光清段上的 blob 不够 —— 预览解码会用"已提交预览视频"
+                        # (.preview.video.mp4) 重新填回旧画面, 结果还是上一版。这里把
+                        # 已提交预览也退回本段之前, 强制按新 latent 重新解码。
+                        try:
+                            _m_blob["preview_committed_count"] = int(i)
+                        except Exception:
+                            pass
+                        _m_blob["updated_at"] = time.time()
+                        _write_json_atomic(manifest_path, _m_blob)
+                        try:
+                            for _pp in (_decoded_preview_cache_path(data_path),
+                                        _decoded_preview_video_cache_path(data_path)):
+                                if _pp.exists():
+                                    _pp.unlink()
+                        except Exception as _ppe:
+                            print(f"[H3 Extender] v2.189 预览缓存删除失败(可忽略): {_ppe}",
+                                  flush=True)
+                        print(f"[H3 Extender] v2.189 clip{i+1} 解码产物已作废"
+                              "(decoded_mp4_blob/audio 清空, 重渲后重新解码)", flush=True)
+                except Exception as _bge:
+                    print(f"[H3 Extender] v2.189 解码产物作废失败(可忽略): {_bge}", flush=True)
+
             if cfg["validated"]:
                 if existing:
                     result = disk_join.join(
@@ -21235,7 +22026,8 @@ class BSAIH3FilmFactory:
                 _os_route_transit = _os_route.get("transit")
                 (_os_scene_name, _os_prev_scene,
                  _os_space_kind, _os_transit_site) = _one_shot_space_decision(
-                    _os_scene_routes, i, _os_scene_names)
+                    _os_scene_routes, i, _os_scene_names,
+                    seam_only=str(os.environ.get("BSAI_H3_ONESHOT_SEAM_TRANSIT", "1")).strip() != "0")
                 if str(os.environ.get("BSAI_H3_SPACE_RULE", "1")).strip() == "0":
                     _os_space_kind, _os_transit_site = None, None
                 # 空间绑定句: 同场景段**逐字沿用**原文(段1-3 等已渲好的段因此依然有效);
@@ -21308,6 +22100,11 @@ class BSAIH3FilmFactory:
                         _os_scene_name, _os_route_end, _os_route_transit)
                     _os_rule += _one_shot_scene_anchor_mid_rule(
                         _os_scene_name, _os_route_end, _os_route_transit)
+                elif _os_space_kind == "空间过渡" and _os_transit_site == "end":
+                    # v2.181: 默认路径 —— 本段单空间，新空间留到下一段接缝。
+                    _os_rule += _one_shot_transit_end_rule(
+                        _os_scene_name, _os_route_end, _os_route_transit)
+                    _os_rule += _OS_SCENE_ANCHOR_RULE
                 elif _os_space_kind == "空间过渡":
                     _os_rule += _OS_SPACE_TRANSIT_RULE
                     _os_rule += _OS_SCENE_ANCHOR_RULE
@@ -21315,14 +22112,19 @@ class BSAIH3FilmFactory:
                     if _os_transit_site == "mid":
                         print(f"[H3 Extender] v14.363 一镜到底 clip[{i+1}]: 空间规则 = "
                               f"空间过渡 ({_os_scene_name} → {_os_route_end}), "
-                              f"换场落在段中({_os_route_transit or '过渡物'})"
-                              f"第三到第六秒之间, 由柱面整块盖住镜头完成置换")
+                              f"换场落在段中({_os_route_transit or '过渡物'})，"
+                              f"由主体跨过门槛石的那一拍完成置换(段内禁止叠化/发白过渡)")
+                    elif _os_transit_site == "end":
+                        print(f"[H3 Extender] v2.181 一镜到底 clip[{i+1}]: 空间规则 = "
+                              f"空间过渡 ({_os_scene_name} → {_os_route_end}), "
+                              f"段内只拍 {_os_scene_name}、只朝{_os_route_transit or '门洞'}走近, "
+                              f"换场挪到下一段接缝 (BSAI_H3_ONESHOT_SEAM_TRANSIT=0 可退回段中换场)")
                     else:
                         print(f"[H3 Extender] v14.301 一镜到底 clip[{i+1}]: 空间规则 = "
                               f"{_os_space_kind}"
                               + (f" ({_os_prev_scene} → {_os_scene_name})"
                                  if _os_prev_scene else ""))
-                    if _os_space_kind == "空间过渡" and _os_transit_site != "mid":
+                    if _os_space_kind == "空间过渡" and _os_transit_site == "head":
                         print("[H3 Extender] v14.332 换场段: 换场已压入段首一瞬"
                               "(门墙遮挡置换), 段中不再出现第二处空间")
                 # v14.292 (2026-11-03): 光影与构图分离 —— 光影描述只改光, 不改构图。
@@ -22296,6 +23098,12 @@ class BSAIH3FilmFactory:
                     planned_out_frames=_planned_out_frames,
                     omni_8step_mode=omni_8step_mode,
                     hyperflow_mode=bool(_rp_hyperflow),
+                    # v2.183: pi-H3 蒸馏适配器档（DWD 档末步像素直出）
+                    pih3_mode=bool(_rp_pih3),
+                    pih3_adapter=str(_rp_pih3_adapter or ""),
+                    pih3_strength=1.0,
+                    pih3_profile=str(_rp_pih3_profile or "1.5 / 4 steps"),
+                    pih3_dwd=bool(_rp_pih3_dwd),
                     honor_manual_steps=(str(speed_preset) == "custom"),
                     # v14.238 MiniMaxH3 Director 极速双采移植参数
                     refine_sampler=refine_sampler,
@@ -22356,6 +23164,20 @@ class BSAIH3FilmFactory:
             statuses.append(result[4])
             if not _half_noise_fallback:
                 generated.append(i)
+                # v2.186: 把本段实际使用的渲染签名写回 manifest，供下次缓存命中校验。
+                if _sig_now:
+                    try:
+                        _m_sig = _load_manifest_from_paths(data_path, manifest_path)
+                        if _m_sig is not None:
+                            _segs_sig = [dict(x) for x in _m_sig.get("segments", [])]
+                            if i < len(_segs_sig):
+                                _segs_sig[i]["render_sig"] = _sig_now
+                                _m_sig = dict(_m_sig)
+                                _m_sig["segments"] = _segs_sig
+                                _m_sig["updated_at"] = time.time()
+                                _write_json_atomic(manifest_path, _m_sig)
+                    except Exception as _sge:
+                        print(f"[H3 Extender] render_sig 写入失败(可忽略): {_sge}")
 
             # v2.66: 每段 commit 后滚动快照——崩溃/误删后最多丢最后一段，
             # 用户点「♻️ 恢复缓存」即可从 latest.snapshot 恢复并续渲。
@@ -23339,6 +24161,58 @@ if getattr(PromptServer, "instance", None) is not None:
             },
         )
 
+    @PromptServer.instance.routes.get("/h3_extender/pipeline_recipe")
+    async def h3_extender_pipeline_recipe(request):
+        """v2.187: 返回某档渲染管线的采样配方（参数预设）。
+
+        配方来源：该档最近一次真机解析出来的 EFFECTIVE-RECIPE，落盘在
+        pipeline_recipes.json。前端拿到后写回参数栏 —— 档位=预设，参数可微调。
+        没跑过的档返回空 recipe（known 表示当前已有多少档预设）。
+        """
+        name = str(request.query.get("pipeline", "") or "")
+        store = _ff_recipes_load()
+        return web.json_response({
+            "pipeline": name,
+            "recipe": _ff_recipe_get(name),
+            "tunable": _ff_tunable(name),
+            "known": len(store),
+            "pipelines": sorted(store.keys()),
+        })
+
+    @PromptServer.instance.routes.get("/h3_extender/pipeline_params")
+    async def h3_extender_pipeline_params(request):
+        """v2.187: 某档的官方预设 + 用户保存的手调参数。"""
+        name = str(request.query.get("pipeline", "") or "")
+        return web.json_response({
+            "pipeline": name,
+            "preset": _ff_recipe_get(name),
+            "user": _ff_user_get(name),
+            "tunable": _ff_tunable(name),
+        })
+
+    @PromptServer.instance.routes.post("/h3_extender/pipeline_params_save")
+    async def h3_extender_pipeline_params_save(request):
+        """v2.187: 保存参数栏手调值（跨重启、跨档切换都保留）。"""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        name = str((body or {}).get("pipeline", "") or "")
+        params = (body or {}).get("params") or {}
+        ok = _ff_user_set(name, params)
+        return web.json_response({"ok": bool(ok), "pipeline": name, "user": _ff_user_get(name)})
+
+    @PromptServer.instance.routes.post("/h3_extender/pipeline_params_reset")
+    async def h3_extender_pipeline_params_reset(request):
+        """v2.187: 清空某档保存的手调参数（唯一的"恢复默认预设"入口）。"""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        name = str((body or {}).get("pipeline", "") or "")
+        _ff_user_clear(name)
+        return web.json_response({"ok": True, "pipeline": name})
+
     @PromptServer.instance.routes.get("/h3_extender/cache/open")
     async def h3_extender_cache_open(request):
         """v1.16: 打开 latent 缓存目录 / CLIP 视频输出目录，并返回路径+文件列表。
@@ -23704,5 +24578,7 @@ if getattr(PromptServer, "instance", None) is not None:
                 upload_path.unlink(missing_ok=True)
             except Exception:
                 pass
+
+
 
 

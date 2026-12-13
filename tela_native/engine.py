@@ -59,7 +59,10 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
                     text_encoder="auto", video_vae="auto", audio_vae="auto",
                     vae_tileshare=False, force_single_pass=False, spark=None, explicit_schedule=False,
                     audio_shift=AUDIO_SHIFT, audio_refs=(), window_settings=None,
-                    strict_runtime_options=False, live_preview=None, preview_settings=None):
+                    strict_runtime_options=False, live_preview=None, preview_settings=None,
+                    # v2.180 (2026-12-11) Tela 0.5.19 新增能力，默认 None => 不下发
+                    swiglu_quant=None, plato_key=None, upscaler=None,
+                    canvas=None, mask=None, canvas_denoise=None):
     if live_preview:
         raise NotImplementedError("工厂链路不使用 Tela 实时预览")
     executable = find_executable()
@@ -130,6 +133,13 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
             "strict_runtime_options": strict_runtime_options,
             "spark": spark,
             "progress_file": str(progress_file),
+            # v2.180: 0.5.19 直通项（空字符串/None 时 latent_worker 不下发）
+            "swiglu_quant": swiglu_quant or "",
+            "plato_key": str(plato_key) if plato_key else "",
+            "upscaler": upscaler or "",
+            "canvas": str(canvas) if canvas else "",
+            "mask": str(mask) if mask else "",
+            "canvas_denoise": canvas_denoise,
             **out,
         }), encoding="utf-8")
 
@@ -160,7 +170,8 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
 
 
 def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, seed, vram_budget,
-                  video_shift=VIDEO_SHIFT, *, spark=None, audio_shift=AUDIO_SHIFT):
+                  video_shift=VIDEO_SHIFT, *, spark=None, audio_shift=AUDIO_SHIFT,
+                  swiglu_quant=None, plato_key=None, upscaler=None):
     import torch
     from safetensors.torch import load_file, save_file
 
@@ -176,6 +187,13 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
     ]
     if spark is not None:
         command.extend(("--spark", spark))
+    # v2.180: 0.5.19 的 CLI 级开关；None/空 => 不传，保持旧命令行
+    if swiglu_quant:
+        command.extend(("--swiglu-quant", str(swiglu_quant)))
+    if plato_key:
+        command.extend(("--plato-key", str(plato_key)))
+    if upscaler:
+        command.extend(("--upscaler", str(upscaler)))
     for lora in loras:
         command.extend(("--lora", lora.argument()))
 

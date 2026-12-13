@@ -2979,6 +2979,7 @@ def _rescale_segment_blob(owner_id, clip_index, target_w, target_h, fps, ffmpeg=
         curr["latent_end"] = latent_end
         curr["decoded_mp4_blob"] = render_spec
         curr["decoded_mp4_version"] = 6  # v14.236: v6 = 时间分块解码加块间上下文(修复 ~16 帧亮度闪烁); v5 blob 不再复用
+        curr["decoded_mp4_sig"] = str(curr.get("render_sig") or "")  # v2.190: 记下这份 blob 是按哪套参数解的
         curr["decoded_mp4_width"] = target_w
         curr["decoded_mp4_height"] = target_h
         segments[i] = curr
@@ -3086,8 +3087,23 @@ def _decode_single_clip_to_blob(
         and trim > 0
         and not curr.get("decoded_mp4_lip_tail_fix")
     )
+    # v2.190: 渲染签名守卫 —— 预览 blob 也必须认"这段是按哪套二采参数解的"。
+    # v2.189 实测: 改二采 denoise/放大器后 latent 确实重算了, 但这里只看 version>=6
+    # 就把旧 blob 原样返回(预览再提交一次), 结果 _decode_clip_to_av 又复用这份旧
+    # 预览画面 —— 表现为"改参不生效, 两个不同 denoise 出同一字节的 mp4"。
+    _sig_ok = True
+    try:
+        _sig_now = str(curr.get("render_sig") or "")
+        _sig_blob = str(curr.get("decoded_mp4_sig") or "")
+        if _sig_now and _sig_blob and _sig_now != _sig_blob:
+            _sig_ok = False
+            print(f"[H3 Extender] v2.190 clip={i} 预览 blob 签名过期 "
+                  f"({_sig_blob} -> {_sig_now})：本次重解码", flush=True)
+    except Exception:
+        _sig_ok = True
     if (curr.get("decoded_mp4_blob") is not None
             and curr.get("decoded_mp4_version", 0) >= 6
+            and _sig_ok
             and not _native_ok
             and not _lip_tail_ok):
         _cur_w = int(curr.get("decoded_mp4_width", 0) or 0)
@@ -3707,6 +3723,7 @@ def _decode_single_clip_to_blob(
         curr["latent_end"] = latent_end
         curr["decoded_mp4_blob"] = render_spec
         curr["decoded_mp4_version"] = 6  # v14.236: v6 = 时间分块解码加块间上下文(修复 ~16 帧亮度闪烁)；v5 blob 不再复用，自动重编码
+        curr["decoded_mp4_sig"] = str(curr.get("render_sig") or "")  # v2.190: blob 与渲染签名绑定
         curr["decoded_mp4_native"] = bool(curr.get("decode_native_hw"))  # v14.250: 已按一采几何解码
         curr["decoded_mp4_lip_tail_fix"] = bool(lip_audio_segment is not None and trim > 0)  # v14.252: 已按修好的 lip 切段重混音
         curr["decoded_mp4_width"] = int(video_u8.shape[2])

@@ -7,6 +7,202 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.191 pi-H3 / DWD 两档默认改「一采原生直出」（2026-12-13）
+
+**结论**：这两档的 latent 二采不是"补细节"，而是"重画"。实测（同 seed、同 prompt、只改二采）：
+
+| 配置 | 输出 | Laplacian 方差 | 观感 |
+|---|---|---|---|
+| 一采 960×544 + 二采 ×2 (conv bf16, 0.25/4) | 1920×1088 | 134.7 / 91.9（3s / 8s） | 整幅油画涂抹，机械臂边缘蓝白结晶体 |
+| 一采直出 1280×704（二采关） | 1280×704 | 206.9 | 干净、无描边 |
+| 一采直出 960×544（二采关） | 960×544 | 302.9 / 245.1 | 干净、锐 |
+| 一采原生 1920×1088（二采关） | 1920×1088 | 105.9（内容不同，指标不可跨片比） | 结构清晰、无涂抹，见 `tela_ab/refcmp/sheet_native1920.png` |
+
+放大器换成 sharpness/lms/bf16/fp32、denoise 降到 0.25 都救不回来（fp32 与 bf16 逐字节相同）；denoise ≥0.30 直接崩。原因是 4 步蒸馏适配器只在整档 σ(1.0→0) 标定，从 σ0≈0.44 半档起跑 4 步收敛不满，残余噪声被 VAE 放大即"雪花 + 描边"。
+
+**改法**：`pi-H3 1.5 4步适配器 (标准VAE)` 与 `pi-H3 1.5 4步DWD (像素直出)` 两档 `refine_enable` 默认 False，一采 4 步直出，画布给多少出多少（不再靠 ×2 造假分辨率）。要保留"草稿 + 轻修"工作流的人设 `BSAI_H3_PIH3_REFINE=1` 打开，参数仍是 4 步 / 0.25 / ×2.0。DWD 档二采关闭时末步像素直出保持生效（不再让位）。
+
+**代价**：1088p 原生 12 秒段单条约 65~70 分钟（5090 Laptop 24GB，mem=global 流式）；960×544 同长度约 11 分钟。要快就把画布降到 720p 级再出。
+
+### v2.190 二采解码签名守卫 + pi-H3 二采参数实测边界（2026-12-12）
+
+**问题**：改二采 denoise / 换放大器后，latent 确实重算了（manifest 里的 h3cache 每轮增长），但输出 mp4 与上一版逐字节相同（三个不同 denoise 出同一个 MD5）。**根因**：`motion_context_disk._decode_single_clip_to_blob` 只判 `decoded_mp4_version >= 6` 就直接返回旧 blob，并在预览阶段把旧画面重新提交，随后 `_decode_clip_to_av` 再"复用 MP4 blob"，新 latent 永远走不到解码。v2.189 清段字段的做法被后写的 manifest 覆盖，治不住。
+
+**修法**：blob 与渲染签名绑定。
+- `motion_context_disk.py` 两处写 blob 时代入 `decoded_mp4_sig = render_sig`；复用判定追加 `decoded_mp4_sig == render_sig`，不一致即重解码并打 `v2.190 ... 预览 blob 签名过期`。
+- `extender.py` `_decode_clip_to_av` 入口同样校验，签名过期时跳过 blob 复用、走真实解码（`v2.190 ... MP4 blob 签名过期`）。
+- 旧 blob 没有 `decoded_mp4_sig` 时保持兼容（沿用 version 判定），升级不强制重解历史链。
+
+**pi-H3 二采实测边界（640×352 → 1280×704，seed 12345，同一 prompt，抽 2.5s 帧算 Laplacian 方差）**：
+
+| 二采设置 | 原生 lapvar | 观感 |
+|---|---|---|
+| 一采直出 640（Lanczos 2x 参照） | 259 | 基准，低分辨率 |
+| conv_bf16 + 0.25 / 4 步 | 124 | 干净、无彩噪，偏软 |
+| conv_bf16 + 0.30 / 6 步 | 184 | 开始出现蓝白结晶体描边 |
+| conv_bf16 + 0.40 / 6 步 | 262 | 结构被重画（机械臂糊成油画），彩色缘 |
+| bilinear + 0.30 / 6 步 | 329 | 结构崩坏，噪声撑起来的"锐" |
+| fp32 upscaler + 0.40 / 6 步 | 262（与 conv 同字节） | fp32 权重在推理里被转 bf16，实际等价 |
+
+结论：pi-H3 4 步蒸馏适配器只在整档 σ 标定，二采起点 σ 一旦抬到 0.30 以上就从"补细节"变成"重画内容"，denoise 越高越花；放大器模型不是主因（fp32 与 bf16 逐字节同）。**预设因此固定在 conv_bf16 + 0.25 / 4 步**（干净版），二采要更锐请抬一采画布（960×544 → 1920×1088），不要抬 denoise。
+
+### v2.187 档位预设回填 + 手调可保存 + 官方固定配方档锁定（2026-12-12）
+
+渲染管线档位过去把采样参数写在 if 链里，参数栏看到的数字经常和实际实跑不一样（例如二采被档位强制开、参数栏还显示关）。现在：**参数栏显示 = 该档真正会跑的值；手调可以保存并长期保留；官方默认参数档不许随手改。**
+
+- 预设落盘 `pipeline_recipes.json`：每次运行记录该档原生配方（中英双键），`GET /h3_extender/pipeline_recipe` 取用。
+- **手调持久化** `pipeline_user_params.json`：前端 `💾 保存` → `POST /h3_extender/pipeline_params_save`（中英双键写入，后端 `extend()` 按中文档名也能命中）。切档、重开工程、重启 ComfyUI 都会重新回填保存值，不会自动退回预设。
+- **唯一恢复入口**：`↺ 恢复预设` → `POST /h3_extender/pipeline_params_reset` 清空该档保存值并整组写回官方预设；`⇩ 参数` 只回填、不覆盖已手改字段。
+- 优先级：保存的手调参数 > 档案位原生配方；保存是显式决定，**即使档位锁定也生效**，只打 `⚠ 偏离官方配方` 告警。未保存的临时改动在锁定档仍被忽略（`⛔ ...已忽略`）。
+- 切档不再抹手改：同档重复点击直接 no-op，跨档只填"没被动过"的字段。
+- 一镜到底（one_shot）不受影响，仍由内置固定配方自决。
+
+真机验证（640×352 / 5s / seed 12345，Sol-H3 Self-Lift 双采档，`tunable: []` 锁定）：
+- 保存 `refine_upscale_factor=1.25` → 渲染日志 `💾 已应用保存的手调参数(⚠ 偏离官方配方): refine_upscale_factor 1.0->1.25`，EFFECTIVE-RECIPE / REFINE-PARAMS 实跑 factor=1.25（widget 仍是 2.0，证明保存值优先于画布旧值），status=success。
+- `↺ 恢复预设` 后 `pipeline_user_params.json` 变 `{}`，GET 返回 `user: {}`，参数栏回填回官方 1.0。
+
+### v2.186 clip 缓存加渲染签名（2026-12-12）
+
+v2.185 实测暴露的缓存漏洞：切 `render_pipeline` 档位后第一发直接命中上一档视频（16s "假成功"），因为 manifest 只记 latent，不记"这段按什么参数渲的"。
+
+- 新增 `_h3_render_sig()`：把 pipeline 档位 / steps / sampler / scheduler / denoise / width×height / speed_preset / shift 12:3 / refine 开关与步数 / seed / duration / prompt 摘要成 16 位指纹。
+- 跳过判定前比对 `segments[i]["render_sig"]`：不一致 → 打印 `渲染签名变化 (旧 -> 新)：换过档/改过参数，缓存作废重渲`，强制重渲本段。
+- 渲染成功后回写签名到 manifest；旧 manifest 没有该字段时视为兼容，不触发全量重渲。
+
+真机验证（640×352 / 5s / 4 步）：
+
+| 步骤 | 耗时 | 结果 |
+|---|---|---|
+| adapter 首渲 | 217.5s（含加载） | generated [1]，写入 sig `944cf1a1605f0da4` |
+| 切到 DWD | 81.0s | **重渲**，日志确认签名变化 → `a77c93ff26ece8ab` |
+| DWD 再来一发 | 13.9s | 命中缓存，generated []（证明没有变成永久重渲） |
+
+### v2.185 pi-H3 两档真机 A/B（2026-12-12，640×352 / 5s / 4 步 / seed 12345）
+
+首轮 A/B 直接暴露两个真问题，已修：
+
+1. **DWD 像素被预览 MP4 blob 抢走**：`_decode_clip_to_av` 先查 `decoded_mp4_blob`，命中就 return，DWD 分支永远轮不到。修法：进入 blob 分支前先探测 `_BSAI_PIH3_PIXELS[(owner, clip)]`，有像素就跳过 blob。
+2. **像素被二次重采样**：像素分支拿 `curr["width"]`（默认值 1920×1080）当目标，把 640×352 的像素 bicubic 放大到 1080p，保存时再缩回 640×352 —— DWD 档必糊。修法：像素就是采样画布原生尺寸，不再插值。
+
+修完实测（同一次 boot、同 seed、清空 chain cache）：
+
+| 档 | 耗时 | 输出 | 像素路径 |
+|---|---|---|---|
+| pi-H3 1.5 4-step (adapter) | 82.5s | 640×352 / 123 帧 / 5.17s | 预览 blob → VAE |
+| pi-H3 1.5 4-step DWD | 88.4s | 同上 | `用 DWD 末步像素出图 (124 帧 640×352)` |
+
+**两档输出逐帧差 0.0000、Laplacian 清晰度 383.5 / 383.5、MD5 相同**（47C6355B9F…）。即 DWD 的像素头在本管线上与 VAE 解码等价，它的价值只有一个：**省掉末段那次视频 VAE 解码**。640×352 下那次解码只有约 10s，所以看不出快；要到 1600×896 / 2K 才拉开差距（此时 decode 是 40 s/输出秒里的一块硬成本）。
+
+已知未修（下一步）：clip 磁盘缓存键不含 `render_pipeline`，切档后第一发会命中上一档的视频（表现为 16s "假成功"）；本轮 A/B 靠手动搬 `bsai_h3_chain_cache` 规避。
+
+### v2.184 前端快捷按钮补齐 pi-H3 / DWD 两档（2026-12-12）
+
+v2.183 只改了后端枚举，`web/extender.js` 里 `render_pipeline` 的 `cycle` / `cycleLabels` / `cycleAliases` / `tints` 仍是 51 项，底栏快捷按钮 cyc 到第 52 档会越界（与线上 schema 53 档不一致）。本次按序补齐：
+
+- 后端枚举：53 项（v2.183 已就位，未动）
+- `cycle`：末尾追加 `pi-H3 1.5 4-step (adapter, standard VAE)`、`pi-H3 1.5 4-step DWD (direct pixels)`（51 → 53）
+- `cycleLabels`：`pi-H3 1.5 4-Step (Adapter, Std VAE)`、`pi-H3 1.5 4-Step DWD (Direct Pixels)`
+- `cycleAliases`：中文旧值 `pi-H3 1.5 4步适配器 (标准VAE)` / `pi-H3 1.5 4步DWD (像素直出)` → 英文枚举
+- `tints`：两档各补一组配色（`#5eead4/#0d9488`、`#fca5a5/#b91c1c`）
+- 旧值兼容表 `H3LegacyCompat.OPTIONS.render_pipeline`：同步追加两条（51 → 53）
+- `DEFAULTS`：默认档仍是 `Sol-H3 Self-Lift Dual-Pass (default)`，不变
+
+自检：`node --check web/extender.js` 通过；`cycle / cycleLabels / tints` 均 53 项；JS `cycle` 与线上 `/object_info` 的 53 项逐位比对 **diff=0**（顺序一致）。前端需 Ctrl+F5 硬刷新才会载入新列表。
+
+### v2.182 真机验收（2026-12-12，`res_2s + euler @4` 12 秒段）
+
+同一档两次真机渲染，均为 294 帧 @24fps = 12.25s：
+
+| 跑法 | 一采 | 二采 | 耗时 | 折算 |
+|---|---|---|---|---|
+| 只跑骨架（不放大） | res_2s + 4 点 knots @224×128，103 s | euler 3 步 d0.20 @224×128 | 7.5 min 全程 | 36.8 s/输出秒 |
+| 正式档（latent x2 放大） | 同上 | euler 3 步 d0.20 @448×256，66 s | TE 编码 10–60 s + 约 3 min | 14.6 s/输出秒 |
+
+- 一采 latent `(1,24,87,8,14)`、二采 `(1,24,87,16,28)`，解码 294 帧无丢帧；`tela.log` 里 `sampler res_2s/euler`、`一采 knots 已覆盖: 4 步` 均按档生效。
+- 样片：`tela_ab\res2s_12s_sample_full448.mp4`（4.1 MB）、`res2s_12s_sample_draft224.mp4`、静帧 `res2s_12s_full_f*.png`。
+- **顺带查出一个独立问题（未修）**：`tela_engine._audio_latent()` 调 `audio_vae.encode()` 后，进程里会留下 **19.4 GB** 常驻显存，删 VAE、`empty_cache()`、`unload_all_models()` 都放不掉（GC 里已无大张量，说明不是 Python 侧引用）。12.25s 音频在 32000Hz 下就会触发。后果是同一进程紧接着的 448×256 二采 preflight 只剩 3 GB 显存直接 OOM——把音频行换成静音后二采 66s 跑完。后续要查 audio VAE 的 encode 内部缓存。
+
+### v2.183 (2026-12-12) 新增两条渲染管线：pi-H3 1.5 4-step（适配器）/ DWD（像素直出）
+
+背景：B 站《MiniMaxH3 新加速方案 DWD》(BV14QCxz1E7Y) 用的就是本机 T8 包里的 `MiniMaxH3PiH3SetupEXPT8` + `MiniMaxH3PiH3DWDSampleEXPT8`。此前工厂侧对这整套 **0 引用**，两条管线是全新入口，不改任何既有档参数。
+
+- 新增 `pih3_bridge.py`：把 `comfyui-minimax-h3-audio-T8/h3_t8` 按路径当命名空间包导入（该目录没有 `__init__.py`），对外只暴露 5 个函数：`profiles()` / `default_adapter()` / `prepare()` / `wrap_sample()` / `last_error()`。权重按 `folder_paths` 解析，找不到时回落到 `models\loras\H3\H3加速\pi_h3`。
+- `extender.py`：枚举末尾追加两档，`_RENDER_PIPELINES_EN2ZH` 同步（中文档名用于后端分派）：
+  - `pi-H3 1.5 4-step (adapter, standard VAE)` → `pi-H3 1.5 4步适配器 (标准VAE)`
+  - `pi-H3 1.5 4-step DWD (direct pixels)` → `pi-H3 1.5 4步DWD (像素直出)`
+- 两档共用参数（照 T8 作者链路，与 46 档无一重叠）：`steps=4 / denoise=1.0 / euler / simple / CFG 1.0 / 二采关 / shift 12:3 / 禁时间分块`。步表用 pi-H3 自己的 raw 时钟（`PROFILES` 里 `1.5 / 4 steps` = steps 4 / max_raw 1.0 / tail 0.5），在 `_sigmas()` 之后整体覆盖，并把实际步数回写给统计口径。
+- `_sample_h3` 新增 `pih3_mode / pih3_adapter / pih3_strength / pih3_profile / pih3_dwd` 五个参数；pi-H3 初始化失败直接 `raise`（不降级拼凑），音频 12 步保护在两档下自动失效。
+- DWD 档独有：`wrap_sample()` 用 T8 的 `_run_blocks` 末步捕获拿到 `pixels[T,H,W,C] 0..1`，存进 `_BSAI_PIH3_PIXELS[(owner_id, clip_index)]`；`_decode_clip_to_av()` 在 VAE 解码前优先取这份像素（bicubic 缩到目标尺寸、trim 掉尾部帧、音频照旧走 `_decode_single_audio`），取不到才回退 VAE。**省掉一次视频 VAE 解码**，这是 DWD 相对适配器档的唯一硬收益。
+- 覆盖口径：`BSAI_H3_PIH3_PROFILE`（默认 `1.5 / 4 steps`，可换 2 步档）/ `BSAI_H3_PIH3_ADAPTER`（默认自动挑 `pi_h3_1_5_4step_dwd_adapter*.safetensors`）。不加新 widget，避免画布再加两行。
+
+本机实测与限制（已核对）：
+
+- 权重实测 544 个张量，其中 `dwd_*` 171 个，含 `dwd_pixel_refiner.*`（int8 量化带 `weight_scale`）——DWD 像素头是真的在这份 adapter 里，不是另一份权重。
+- 步表实测：`1.5 / 4 steps` → sigma `[1.0, 0.7143, 0.4286, 0.1429, 0.0]`（5 个，4 步）；`1.5 / 2 steps` → 3 个。
+- 限制一：只剩 **FL2VA** 适配器，没有 Ref2VA 版；T8 的 `attach()` 还要求 packed layout 里恰好一段 video、`cond_or_uncond==[0]`、最后一个 sigma 为正，所以这两档走不了参考图人脸锁（`face_lock_mode` 在该档不参与）。
+- 限制二：DWD 像素只在当前进程内存里有效。重启 ComfyUI 后从磁盘缓存重解码会回退 VAE —— 能出片，但不再是 DWD 画质。
+- 限制三：视频里"2K 直出 / 30 秒"是营销口径。DWD 只改"像素怎么来"，不改 latent 空间分辨率与时长能力。
+- 静态验证：`extender.py` / `tela_engine.py` / `pih3_bridge.py` py_compile 全过；枚举 53 档、前 51 项顺序未动、新档在末尾；`pih3_bridge` 能脱离 ComfyUI 服务独立导入并加载 T8 包；调用点 kwargs 与签名对齐。**未做真机出片**（验收见下条 res_2s 档）。
+- 真机权重复核（2026-12-12）：用 `H3\minimax_h3_fl2va_pruned_int8_convrot.safetensors` 真实加载后跑 `prepare(profile="1.5 / 4 steps")` —— `dwd_head=true`，`dense_replacements=73`、`lora_layers=138`、`quantized_body_layers=12`、**`unmatched_tensors=0`**（int8 量化权重没有被形状校验挡下），步表 `[1.0, 0.9677, 0.9, 0.6667, 0.0]`。attach 这一层是通的；整段 DWD 出片（要 packed layout 恰好一段 video + `cond_or_uncond==[0]`）仍需在服务里跑。
+
+### v2.182 (2026-12-12) Tela 一采：新增 res_2s@4「等耗时画质档」（knots 可覆盖）
+
+实测（448×256×22，seed 12345，pika_h3_flex_ref2va_v1，同 prompt，走真实 ABI 路径）：
+
+| 一采 | knots | DiT | 整条渲染 | 空间梯度 | latent std |
+|---|---|---|---|---|---|
+| lcm | Pika 6 点 | 77.9 s | 88.1 s | 0.2838 | 1.0717 |
+| res_2s | Pika 6 点 | 138.4 s | 141.6 s | 0.3118 | 1.0842 |
+| res_2s | 4 点 | 90.2 s | 94.1 s | 0.2976 | 1.0790 |
+
+结论：res_2s 不是加速器——两段式指数 RK 每步约 1.75×，6 步跑成 1.6 倍总时长。但把 knots 从 6 点降到 4 点后，耗时回到与 lcm@6 基本持平（+7%），画质仍明显更好（砖缝/拱券砌体/地面透视更利，逆光暖色层次更足；lcm@6 那版整体发灰偏冷）。
+
+改动：
+- `tela_engine.py`：`default_cfg()` 新增 `first_knots`（`BSAI_TELA_FIRST_KNOTS`，留空 = Pika 官方 6 点曲线）。
+- `tela_engine.py`：`render_clip()` 一采不再写死 knots 字符串，改用 `_knots1`；非 6 步时打一条告警日志。
+- `extender.py`：`tela_sampler_plan` 增加第 3 个选项 `res_2s + euler @4 (等耗时画质档)`，映射 `sampler_1st=res_2s` + `first_knots=1.0,0.9,0.75,0.45,0.0`；后端的 `res_2s + euler` 判定保留，旧工作流存的老值（含只存 `res_2s + euler (一采换两段式RK)`）行为不变；缺该 widget 的老工作流仍走 lcm + Pika6。
+- tooltip 改写：明确 res_2s 是精度杠杆而非提速，@4 才是等耗时档，并标注 Pika LoRA 是 6 步蒸馏契约。
+
+已知代价：Pika 适配器按 6 步训练，4 步会让构图/光影略离训练分布（A/B 里女孩走位与色温都变了，不是同一张图加噪）；二采仍锁 euler（`refine_request.build_request` 的 `step_noise` 只按 euler/lcm 打包）。
+
+样片与数据：`C:\BSAI\ComfyUI-BSAI_pro_v44\tela_ab\`（`res2s_AB_sidebyside.mp4`、`res2s_AB_sheet.png`、`res2s_ab.json`、三臂 latent `.pt`）。
+
+### v2.181 (2026-12-11) 一镜到底：段中换场降级为接缝换场（治"切镜 + 淡入淡出"）
+
+取证 `h3_clip_2242_1_1797003405.mp4`（12.25s，294 帧）：唯一的高差异区在 9.5–10.2s，9.3–9.9s 是整幅发白的半透明雾，之后从故宫跳到帕特农。日志里 `v14.289 注入规则全文` 说明这不是模型失控，而是 `[空间过渡]/[场景锚定]` 的正文要求「画幅逐拍从一侧过渡到另一侧」「门洞由小及大迎面推近」「两侧墙面柱列逐拍换成」，H3 把"逐拍"实现成逐帧混色。规则写"换场落在第三到第六秒"，实测落在 9.5s，时间窗对模型无约束力。
+
+判断：跨场景（故宫 → 帕特农，跨半球）在 12s 一镜到底里本质上是一次转场。段内换场无论写成遮挡式（v14.385 已因"整幅石面盖镜"被否）还是逐拍式（本次被否），都会留痕。唯一不留痕的位置是接缝——22 帧重叠区合片时被裁掉，下一段起幅直接落在新空间。
+
+改动（只影响一镜到底分支）：
+
+- `_one_shot_space_decision()` 新增 `seam_only`（默认 True，环境变量 `BSAI_H3_ONESHOT_SEAM_TRANSIT=0` 回退旧行为）：本段行程 start≠end 时返回 `site="end"`，不再返回 `"mid"`。
+- 新增 `_one_shot_transit_end_rule()`：本段只拍起行空间，主体只朝门洞走近、末帧停在门框下方，明确"新空间到这一段结束之后才出现"，并禁止叠化/发白/雾面/两处空间叠在同一拍。
+- seam_only 下上一段的"有效末场景"改取它的 `start`，否则下一段会误判成同场景延续、接缝换场永不触发。
+- 段中换场文本同步硬化：`画幅逐拍从一侧过渡到另一侧` → `画幅在跨过门槛的那一拍之内从一侧换成另一侧，中间没有叠化/发白/两处场景同时可见`；删掉"逐拍过渡/逐拍换成/门洞由小及大迎面推近"三处叠化指令。
+- 修掉一直误导的日志 `由柱面整块盖住镜头完成置换`（v14.385 起机制早已不是遮挡式）。
+
+决策表自检（三处空间巡游）：段0 `(故宫, -, end)`、段1 `(帕特农, 故宫, head)`、段2 `(圣家堂, 帕特农, head)` —— 每段一个空间，换场全部落在接缝。
+
+未解决：一采 `steps=6`（日志警告 < 20，官方链上建议 20–25）仍是画质瓶颈，属工作流参数，需手动提高后重渲。
+
+### v2.180 (2026-12-11) Tela 运行时 0.5.18 → 0.5.19，能力位（采样器 / SwiGLU 量化 / Plato Keys）接入 Tela 档
+
+背景：`tela_runtime` 已升到 `tela-v0.5.19-cu134`（`tela.exe --version` → `sfumato tela 0.5.19 (abi v5)`），并配了每天 04:00/14:00 的自动升级计划任务。0.5.19 的若干能力此前只存在于 CLI，工厂档位没有入口。
+
+改动（全部默认关闭，默认值与 0.5.18 配方逐位一致）：
+
+- `tela_native/latent_worker.py`：新增 `ADVANCED_OPTIONS`（`swiglu-quant` / `plato-key` / `upscaler` / `canvas` / `mask`）直通表，值为空则不下发；`WINDOWS_PATH_OPTIONS` 增加三个路径型键，走 ANSI 编码保护。
+- `tela_native/engine.py`：`generate_latent()` 增加 `swiglu_quant / plato_key / upscaler / canvas / mask / canvas_denoise` 关键字参数并入 job；`refine_latent()` 增加同名参数，以 `--swiglu-quant / --plato-key / --upscaler` 追加到 CLI。
+- `tela_engine.py`：`default_cfg()` 增加 `sampler_1st`（默认 lcm）、`sampler_2nd`（默认 euler）、`swiglu_quant`、`plato_key`、`upscaler`、`canvas`、`canvas_mask`、`canvas_denoise`，全部可由 `BSAI_TELA_*` 环境变量覆盖；一采采样器不再写死 `"lcm"`。二采加保护：`sampler_2nd` 不是 euler/lcm 时记录告警并退回 euler（`refine_request.build_request` 的 `step_noise` 行只按 euler/lcm 打包）。
+- `extender.py`：Tela 档新增三个尾部 widget —— `tela_sampler_plan`（`lcm + euler` 原配方 / `res_2s + euler` / `dpmpp_2m + euler`）、`tela_swiglu_quant`（auto/on/off）、`tela_plato_key`（路径，留空关闭），追加在 `tela_lip_priority` 之后，不移动任何既有 widget index。
+
+验证状态：四文件 `py_compile` 通过；`tela.exe render --help` 确认 0.5.19 的 `--sampler res_2s`、`--swiglu-quant`、`--plato-key`、`--upscaler`、`--canvas/--mask/--denoise` 全部存在；`h3.dll` 二进制内含 `swiglu-quant` / `plato-key` / `canvas` / `upscaler` / `res_2s` 字面量，说明 ABI 选项解析器识别这些键。**真机出片验证未做**（当时用户的渲染占满 5090），首次使用请小样对照。
+
+尚未接入的两项（架构受限，见 RENDER_PIPELINES_REFERENCE）：
+
+- `--audio <path>:<start>-<end>` 局部对白锁：DLL 路径传的是 PCM 指针而非路径，`h3.dll` 内无 `audio-range` 字样，区间语义只在 CLI 解析层存在。
+- `--upscaler`（RelayVSR / SeedVR2）与 `--canvas`：属像素/文件侧能力，工厂一采经 ABI 返回 latent，没有对应字段。
+
 ### v2.179 (2026-12-11) Tela 档口型优先：二采少改写脸，保留一采锁定的嘴型
 
 现象：Tela 三步双采档接 `lip_audio` 歌曲，成片"对口型不明显"。

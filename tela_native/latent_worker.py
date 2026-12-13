@@ -15,6 +15,14 @@ from time import monotonic
 RGB = c.POINTER(c.c_uint8)
 PCM = c.POINTER(c.c_float)
 PIKA_KNOTS = "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"
+# v0.5.19 直通项：(config 键, Tela 选项名)。值为空即不下发。
+ADVANCED_OPTIONS = (
+    ("swiglu_quant", "swiglu-quant"),
+    ("plato_key", "plato-key"),
+    ("upscaler", "upscaler"),
+    ("canvas", "canvas"),
+    ("mask", "mask"),
+)
 SUPPORTED_H3_ABIS = (2, 4, 5)
 PREVIEW_DEFAULTS = {"interval": 1.0, "size": 256, "frames": 1, "fps": 12, "decoder": "Latent2RGB"}
 TAEH3_NAME = "taeh3.safetensors"
@@ -365,6 +373,14 @@ def generation_options(job, abi=2):
     options.extend(generation_window_options(job, abi))
     if job.get("spark") is not None:
         options.append(f"spark={job['spark']}")
+    # v2.180 (2026-12-11): Tela 0.5.19 新增能力的直通开关。
+    # 只在被显式设置时下发；默认全空 => 与 0.5.18 的选项集完全一致。
+    for job_key, flag in ADVANCED_OPTIONS:
+        value = job.get(job_key)
+        if value not in (None, ""):
+            options.append(f"{flag}={value}")
+    if job.get("canvas_denoise") is not None and str(job.get("canvas") or ""):
+        options.append(f"denoise={float(job['canvas_denoise']):g}")
     for key in ("first_frame", "last_frame"):
         if job.get(key):
             options.append(f"{key.replace('_', '-')}={job[key]}")
@@ -375,6 +391,8 @@ def generation_options(job, abi=2):
 WINDOWS_PATH_OPTIONS = {
     "checkpoint", "text-encoder", "video-vae", "video-vae-decode", "audio-vae",
     "tokenizer", "first-frame", "last-frame", "lora",
+    # v2.180: 0.5.19 的三个路径型选项，同样走 ANSI 编码保护
+    "plato-key", "canvas", "mask",
 }
 
 

@@ -174,6 +174,23 @@ def default_cfg() -> dict:
         "refine_steps": int(os.environ.get("BSAI_TELA_REFINE_STEPS", "3") or 3),
         "refine_denoise": float(os.environ.get("BSAI_TELA_REFINE_DENOISE", "0.2") or 0.2),
         "video_shift": 12.0,
+        # v2.180 (2026-12-11): Tela 0.5.19 能力位。默认值与 0.5.18 的既有配方一致，
+        # 不改变「Tela 三步双采」档的成片行为；要试验新能力才动这些键。
+        #   sampler_1st / sampler_2nd : 一采/二采积分器，res_2s 为 0.5.19 新增
+        #   swiglu_quant              : on/off/""（""=引擎默认）
+        #   plato_key                 : Plato Keys 投影权重路径（需要额外文件）
+        #   upscaler                  : RelayVSR/SeedVR2 规格串（像素侧，见文档）
+        #   canvas / canvas_mask / canvas_denoise : 局部重绘输入（H3 latent/图像/视频）
+        "sampler_1st": str(os.environ.get("BSAI_TELA_SAMPLER_1ST", "lcm") or "lcm"),
+        "sampler_2nd": str(os.environ.get("BSAI_TELA_SAMPLER_2ND", "euler") or "euler"),
+        # v2.182: 一采 knots 可覆盖（等耗时画质档：res_2s + 4 knots）。留空 = Pika 官方 6 步曲线。
+        "first_knots": str(os.environ.get("BSAI_TELA_FIRST_KNOTS", "") or ""),
+        "swiglu_quant": str(os.environ.get("BSAI_TELA_SWIGLU_QUANT", "") or ""),
+        "plato_key": str(os.environ.get("BSAI_TELA_PLATO_KEY", "") or ""),
+        "upscaler": str(os.environ.get("BSAI_TELA_UPSCALER", "") or ""),
+        "canvas": str(os.environ.get("BSAI_TELA_CANVAS", "") or ""),
+        "canvas_mask": str(os.environ.get("BSAI_TELA_CANVAS_MASK", "") or ""),
+        "canvas_denoise": float(os.environ.get("BSAI_TELA_CANVAS_DENOISE", "0") or 0),
     }
 
 
@@ -336,14 +353,47 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
         log("[H3 Tela] 一采未拿到可用的 lip_voice 波形 → 退回 audio_mode=generate, "
             "本段口型不会与输入音频同步")
 
-    # ---- 1st pass: Pika 6-step lcm schedule, empty latent ----
+    # ---- v2.180: 把 0.5.19 的能力位整理成一组 kwargs，空值不下发 ----
+    _adv = {}
+    for _k in ("swiglu_quant", "plato_key", "upscaler"):
+        _v = str(conf.get(_k) or "").strip()
+        if _v:
+            _adv[_k] = _v
+    if str(conf.get("canvas") or "").strip():
+        _adv["canvas"] = str(conf["canvas"]).strip()
+        if str(conf.get("canvas_mask") or "").strip():
+            _adv["mask"] = str(conf["canvas_mask"]).strip()
+        _adv["canvas_denoise"] = float(conf.get("canvas_denoise") or 0.0) or 0.35
+    _sampler1 = str(conf.get("sampler_1st") or "lcm")
+    _sampler2 = str(conf.get("sampler_2nd") or "euler")
+    if _sampler2 not in ("euler", "lcm"):
+        # request.safetensors 的 step_noise 行只按 euler/lcm 的调度打包
+        # (refine_request.build_request: lcm 取 len(sigmas)-2，其余非 lcm 置 0)。
+        # 别的采样器在二采会拿到空噪声行，宁可在档内退回 euler 也不出错片。
+        log(f"[H3 Tela] ⚠️ 2采不支持 sampler={_sampler2}，本段二采仍用 euler")
+        _sampler2 = "euler"
+    if _adv or _sampler1 != "lcm" or _sampler2 != "euler":
+        log(f"[H3 Tela] 0.5.19 能力位: sampler {_sampler1}/{_sampler2} "
+            f"{' '.join(f'{k}={v}' for k, v in _adv.items()) or '(无)'}")
+
+    # ---- v2.182: 一采 knots。留空 = Pika 官方 6 步曲线（0.5.18 原配方，逐位不变）----
+    _knots1 = str(conf.get("first_knots") or "").strip()
+    if not _knots1:
+        _knots1 = "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"
+    _knots1_steps = max(0, len([x for x in _knots1.split(",") if x.strip()]) - 1)
+    if _knots1_steps != 6:
+        log(f"[H3 Tela] 一采 knots 已覆盖: {_knots1_steps} 步（Pika LoRA 是 6 步蒸馏契约，"
+            f"少步会让构图/光影偏离训练分布，只在明确要换档时用）")
+
+    # ---- 1st pass: Pika schedule (default 6 steps), empty latent ----
     def _first_pass(_audio, _mode):
         return native["generate_latent"](
             conf["checkpoint"], prompt, (w1, h1, frames), int(seed), conf["vram_budget"],
-            "lcm", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0",
+            _sampler1, _knots1,
             (pika_lora,), images, None, _audio,
             preview=False, video_shift=float(conf["video_shift"]), audio_mode=_mode,
             text_encoder=conf["text_encoder"], video_vae=conf["video_vae"], audio_vae=conf["audio_vae"],
+            **_adv,
         )
 
     try:
@@ -397,7 +447,8 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
     refined = native["refine_latent"](
         video_up, audio_latent,
         _strip_keyframes(positive),
-        conf["checkpoint"], (taomate_lora,), "euler", sigmas, int(seed), conf["vram_budget"],
+        conf["checkpoint"], (taomate_lora,), _sampler2, sigmas, int(seed), conf["vram_budget"],
+        **_adv,
     )
     video_out = refined["samples"]
     log(f"[H3 Tela] 2采完成: video latent {tuple(video_out.shape)} "

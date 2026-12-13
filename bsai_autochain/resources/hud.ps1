@@ -38,8 +38,9 @@ function Resolve-OutDir {
   # 1b) 插件所在整合包相对路径：resources 上 4 级 = ComfyUI 根
   try {
     $comfy = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..') -ErrorAction Stop).Path
-    $p = Join-Path $comfy 'output\BSAI-MV'
-    if (Test-Path -LiteralPath $p) { return $p }
+    # 只要当前整合包还在就直接用它，不再要求 output\BSAI-MV 已经生成，
+    # 避免回落到下面"扫 C:\BSAI 取版本号最大的包"从而指到别的整合包
+    if (Test-Path -LiteralPath $comfy) { return (Join-Path $comfy 'output\BSAI-MV') }
   } catch {}
   # 2) 扫 C:\BSAI 及其它固定盘两层，取含 ComfyUI\main.py 且版本号最大的包
   $roots = @('C:\BSAI')
