@@ -26,7 +26,10 @@ from pathlib import Path
 
 SUPPORTED_H3_ABIS = (2, 4, 5)
 EXE_NAME = "tela.exe" if sys.platform == "win32" else "tela"
-LIB_NAME = "h3.dll" if sys.platform == "win32" else "libh3.so"
+# v0.5.20 起上游把产品名从 h3 改为 tela：h3.dll/libh3.so 改名为 tela.dll/libtela.so，
+# 导出符号前缀也从 h3_ 改为 tela_。两个名字都要认，否则新版本会报"库不存在"。
+LIB_NAMES = ("h3.dll", "tela.dll") if sys.platform == "win32" else ("libh3.so", "libtela.so")
+LIB_NAME = LIB_NAMES[0]
 VERSION_RE = re.compile(r"sfumato tela (\S+) \(abi v(\d+)\)")
 
 
@@ -157,16 +160,18 @@ def runtime_root(executable: Path) -> Path:
     adjacent = executable.parent
     if (adjacent / "assets").is_dir():
         return adjacent
-    if adjacent.name.lower() != "bin" and executable.with_name(LIB_NAME).is_file():
+    if adjacent.name.lower() != "bin" and any(executable.with_name(name).is_file() for name in LIB_NAMES):
         return adjacent
     return adjacent.parent
 
 
 def find_h3_library(executable: Path) -> Path:
     if sys.platform == "win32":
-        candidates = (executable.with_name(LIB_NAME),)
+        candidates = tuple(executable.with_name(name) for name in LIB_NAMES)
     else:
-        candidates = (runtime_root(executable) / "lib" / LIB_NAME, executable.with_name(LIB_NAME))
+        candidates = tuple(runtime_root(executable) / "lib" / name for name in LIB_NAMES) + tuple(
+            executable.with_name(name) for name in LIB_NAMES
+        )
     for path in candidates:
         if path.is_file():
             return path

@@ -29,6 +29,34 @@ TAEH3_NAME = "taeh3.safetensors"
 UPGRADE_TELA_HINT = "Open Tela Check Runtime and click Update Tela to install an approved runtime."
 
 
+class NativeLibrary:
+    """Tela 0.5.20 起把 C API 前缀从 h3_ 改成 tela_，这里两种都认。
+
+    代码里所有绑定都写成 library.h3_xxx(...)，代理在 h3_ 找不到时自动回退到 tela_。
+    真实符号表里若只有 tela_ 前缀（v0.5.20+），h3_ 访问会被翻译；否则保持原样。
+    """
+
+    def __init__(self, path):
+        self._lib = c.CDLL(str(path))
+        self._prefix = "h3_" if hasattr(self._lib, "h3_abi_version") else "tela_"
+
+    def __getattr__(self, name):
+        if name.startswith("h3_"):
+            try:
+                return getattr(self._lib, self._prefix + name[3:])
+            except AttributeError:
+                raise AttributeError(f"Tela 库缺少符号 {name}") from None
+        return getattr(self._lib, name)
+
+    @property
+    def symbol_prefix(self):
+        return self._prefix
+
+
+def load_library(path):
+    return NativeLibrary(Path(path).resolve())
+
+
 class Picture(c.Structure):
     _fields_ = [
         ("rgb", RGB), ("width", c.c_int), ("height", c.c_int),
@@ -396,12 +424,17 @@ WINDOWS_PATH_OPTIONS = {
 }
 
 
-def encode_native_option(option: str) -> bytes:
+def encode_native_option(option: str, path_encoding: str = "mbcs") -> bytes:
     key, _, value = option.partition("=")
     if os.name != "nt" or key not in WINDOWS_PATH_OPTIONS:
         return option.encode("utf-8")
 
-    # Tela constructs Windows filesystem paths from narrow strings.
+    if path_encoding == "utf-8":
+        # v0.5.20 (tela_* 符号) 起，DLL 的窄字符串按 UTF-8 解析；再按 ANSI 编码会被它拒收
+        # （"No mapping for the Unicode character exists in the target multi-byte code page"）。
+        return key.encode("ascii") + b"=" + value.encode("utf-8")
+
+    # v0.5.19 及更早（h3_* 符号）：Tela 用 ANSI 窄字符串构造 Windows 路径。
     try:
         encoded = value.encode("mbcs")
         if encoded.decode("mbcs") == value:
@@ -513,11 +546,13 @@ def render(job, output):
           f"size={job['width']}x{job['height']} budget={job['vram_budget']}", file=sys.stderr, flush=True)
     path = Path(job["library"]).resolve()
     with dll_search_path(path):
-        library = c.CDLL(str(path))
+        library = load_library(path)
         abi, input_type = bind(library)
-        print(f"render_settings H3 ABI {abi} library={path}", file=sys.stderr, flush=True)
+        print(f"render_settings H3 ABI {abi} library={path} symbols={library.symbol_prefix}*",
+              file=sys.stderr, flush=True)
         options = generation_options(job, abi) if "sampler" in job else pika_options(job, abi)
-        options = [encode_native_option(option) for option in options]
+        path_encoding = "utf-8" if library.symbol_prefix == "tela_" else "mbcs"
+        options = [encode_native_option(option, path_encoding) for option in options]
         native_options = (c.c_char_p * len(options))(*options)
         references = []
         for image_path in job["references"]:
@@ -612,7 +647,7 @@ if __name__ == "__main__":
     if sys.argv[1] in ("--abi", "--verify-abi"):
         path = Path(sys.argv[2]).resolve()
         with dll_search_path(path):
-            library = c.CDLL(str(path))
+            library = load_library(path)
             print(bind(library)[0] if sys.argv[1] == "--verify-abi" else library_abi(library))
     else:
         config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
