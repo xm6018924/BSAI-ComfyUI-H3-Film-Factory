@@ -130,3 +130,48 @@ def wrap_sample(fn):
 
 def last_error() -> str:
     return _ERR
+
+
+# ── v2.192: 跨模块 DWD 像素登记表 ────────────────────────────────────────────
+# 旧实现把 [T,H,W,C] float32 像素挂在 extender.py 的 globals 里（5 秒 960x544 就是
+# 777MB/段），motion_context_disk.py 看不见，于是"预览解码"照样跑一遍完整 VAE
+# decode —— DWD 的省解码收益被完全吃掉，还多占一份内存。现在统一放这里：
+#   * 存的时候立刻降 half（同尺寸只占一半），设备放 CPU；
+#   * 取即弹出（take），谁用谁负责释放；
+#   * 预览 blob 与成片 AV 两条解码路径都从这里取，不再各写一份。
+_PX = {}
+
+
+def store_pixels(owner, clip, px):
+    """登记一段的末步像素（自动降 half、挪 CPU）。返回登记后的形状，失败返回 None。"""
+    try:
+        import torch
+
+        t = px.detach().to("cpu", dtype=torch.float16).contiguous()
+        _PX[(int(owner), int(clip))] = t
+        return tuple(t.shape)
+    except Exception:
+        return None
+
+
+def peek_pixels(owner, clip):
+    return _PX.get((int(owner), int(clip)))
+
+
+def take_pixels(owner, clip):
+    """取走并释放一段的像素；没有则 None。"""
+    return _PX.pop((int(owner), int(clip)), None)
+
+
+def clear_pixels(owner=None):
+    """清空登记表；给 owner 时只清该 owner 的残留。"""
+    if owner is None:
+        _PX.clear()
+        return
+    try:
+        _o = int(owner)
+    except Exception:
+        _PX.clear()
+        return
+    for _k in [k for k in _PX if k[0] == _o]:
+        _PX.pop(_k, None)

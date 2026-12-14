@@ -1,4 +1,56 @@
 {
+ "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)": {
+  "denoise": 1.0,
+  "refine_denoise": 0.7207,
+  "refine_enable": true,
+  "refine_steps": 2,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "bsai6plus2_high",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": false,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.7207,
+   "refine_enable": true,
+   "refine_steps": 2,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "bsai6plus2_high",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
+ "BSAI6+2高低噪采样": {
+  "denoise": 1.0,
+  "refine_denoise": 0.7207,
+  "refine_enable": true,
+  "refine_steps": 2,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "bsai6plus2_high",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": false,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.7207,
+   "refine_enable": true,
+   "refine_steps": 2,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "bsai6plus2_high",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
  "Sol-H3 Self-Lift Dual-Pass (default)": {
   "denoise": 1.0,
   "refine_denoise": 0.55,

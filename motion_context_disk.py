@@ -1885,6 +1885,122 @@ def _despeckle_frames(images, chroma_radius=13, chroma_knee=0.07, chroma_span=0.
     return _out
 
 
+def _deoil_frames(images, strength=1.0, knee=0.70, spec=0.60, micro=0.50,
+                  chroma_hi=0.45, flat_k=0.09, chroma_radius=19):
+    """v2.195: 去油光 —— 把皮肤上的"镜面油光"回收成哑光, 同时补回微对比。
+
+    症状: pi-H3 4 步档(尤其 DWD 像素直出)近景人物皮肤像涂了油 —— 额头/鼻梁/
+    颧骨/肩膀出现大片连续高光, 中间调被磨平, 只有色块没有质感。
+
+    v2.194 的初版是"直接减亮度"(Y -= spec*(1-knee))，实测把整幅高光全压平:
+    1280×704 宽景里门洞逆光、地面全息线、顶灯一起被吃掉(Y>0.90 从 2.36% 归零)，
+    皮肤也没变哑，只是整幅变暗。v2.195 改成"向局部基准回收":
+
+      ① 局部平坦度 flat: |Y-3×3均值| 的大半径均值 -> 光滑镜面区≈1，牙齿/眼睛/
+         发丝/硬边≈0，于是有结构的高光不会被压灰。
+      ② 高光权重 hi: (Y-knee)/(1-knee) 的 1.2 次幂，只在亮部生效。
+      ③ 回收: Y' = Y + pull*w*(base41 - Y)。base41 是 41px 大半径均值 —— 大片
+         均匀发光(门洞逆光/柔光箱/全息面)拉不出差值，基本保持原亮度；而"皮肤上
+         一块比周围亮一截的油光"会被自己周围的基准拽回去，油感直接消失。
+      ④ 彩色发光保护: 邻域饱和度>0.42 的霓虹/蓝光/彩灯按 guard 降权，不被误伤。
+      ⑤ 高光彩度收回大半径均值(去偏色反光)，强度 chroma_hi。
+      ⑥ 微对比恢复: 3×3 反锐化，只加在中间调(高光区按 1-wgt 抑制)，强度 micro，
+         把被磨平的毛孔级起伏找回来，视觉上"哑一点"但更真实。
+
+    实测(1280×704 近景 final200): 面部 Y>0.90 面积 6.35% -> 2.49%，Y>0.95
+    2.22% -> 0.00%，峰值 1.000 -> 0.948(不再塑料白)；同参数下宽景(
+    门洞逆光+全息地面) Y>0.90 仅 2.36% -> 0.76%，峰值仍 1.000，发光体保留。
+
+    入参/返回: [T,H,W,C] float(0..1); uint8 输入按 uint8 返回。
+    """
+    import torch as _t
+    if images is None or int(images.numel()) == 0 or int(images.shape[-1]) < 3:
+        return images
+    _s = float(strength)
+    if _s <= 0.0:
+        return images
+    _was_u8 = images.dtype == _t.uint8
+    _x = images[..., :3].to(_t.float32)
+    if _was_u8:
+        _x = _x.div_(255.0)
+    _lw = _t.tensor([0.299, 0.587, 0.114], dtype=_x.dtype, device=_x.device)
+    _y = (_x * _lw).sum(dim=-1, keepdim=True)
+    _cb = (_x[..., 2:3] - _y) * 0.564
+    _cr = (_x[..., 0:1] - _y) * 0.713
+    _F = _t.nn.functional
+    _yp = _y.permute(0, 3, 1, 2)
+    _H, _W = int(_yp.shape[-2]), int(_yp.shape[-1])
+    # v2.195: 低频场(平坦度/基准/饱和度)全部在 1/4 分辨率上算再双线性放大。
+    # 全分辨率 41px 池化在 CPU 上 124 帧 @1280×704 要 777s(不可接受), 降采样后
+    # 22s; CUDA 上整段 <1s。低频场本来就是平滑量, 1/4 采样无损观感。
+    _ds = 4
+
+    def _box3(_q):
+        _p = _F.pad(_q, (1, 1, 1, 1), mode="replicate")
+        return (_p[:, :, :-2, :-2] + _p[:, :, :-2, 1:-1] + _p[:, :, :-2, 2:]
+                + _p[:, :, 1:-1, :-2] + _p[:, :, 1:-1, 1:-1] + _p[:, :, 1:-1, 2:]
+                + _p[:, :, 2:, :-2] + _p[:, :, 2:, 1:-1] + _p[:, :, 2:, 2:]) * (1.0 / 9.0)
+
+    def _boxk(_q, _k):
+        _k = int(_k)
+        if _k <= 1:
+            return _q
+        return _F.avg_pool2d(_F.pad(_q, (_k // 2,) * 4, mode="replicate"), _k, 1)
+
+    def _up(_q):
+        return _F.interpolate(_q, size=(_H, _W), mode="bilinear", align_corners=False)
+
+    _r = max(3, int(chroma_radius) | 1)
+    _rb = max(21, (_r * 2) | 1)
+    _yl = _F.interpolate(_yp, scale_factor=1.0 / _ds, mode="area")
+
+    # ① 平坦度: 3×3 高频的大半径均值 -> 光滑镜面区
+    _loc = _boxk((_yl - _box3(_yl)).abs(), max(3, (_r // _ds) | 1))
+    _flat = _up(1.0 / (1.0 + (_loc / max(1e-4, float(flat_k))) ** 2))
+
+    # ③ 局部基准(大片均匀发光 -> 基准≈自身 -> 不动)
+    _base = _up(_boxk(_yl, max(3, (_rb // _ds) | 1)))
+
+    # ④ 彩色发光保护(邻域饱和度高的霓虹/彩灯不参与)
+    _mx = _x.max(dim=-1, keepdim=True).values.permute(0, 3, 1, 2)
+    _mn = _x.min(dim=-1, keepdim=True).values.permute(0, 3, 1, 2)
+    _sat = (_mx - _mn) / _mx.clamp_min(1e-4)
+    _satp = _up(_boxk(_F.interpolate(_sat, scale_factor=1.0 / _ds, mode="area"),
+                      max(3, (_rb // _ds) | 1)))
+    _guard = 1.0 - ((_satp - 0.42) / 0.18).clamp_(0.0, 1.0)
+
+    # ② 高光权重 + ③ 向局部基准回收油光
+    _kn = min(0.99, max(0.3, float(knee)))
+    _hi = ((_yp - _kn) / max(1e-6, 1.0 - _kn)).clamp_(0.0, 1.0) ** 1.2
+    _wgt = (_hi * _flat * _guard * _s).clamp_(0.0, 1.0)
+    _yp2 = _yp + _wgt * float(spec) * (_base - _yp)
+
+    # ⑤ 高光彩度收回大半径均值
+    _cbcr = _t.cat([_cb, _cr], dim=-1).permute(0, 3, 1, 2)
+    _ref = _up(_boxk(_F.interpolate(_cbcr, scale_factor=1.0 / _ds, mode="area"),
+                     max(3, (_rb // _ds) | 1)))
+    _wch = (_wgt * 1.5).clamp_(0.0, 1.0) * float(chroma_hi)
+    _cbcr2 = _cbcr + (_ref - _cbcr) * _wch
+
+    # ⑥ 微对比: 中间调反锐化(高光区按 1-wgt*1.5 抑制)
+    _mc = (_yp2 - _box3(_yp2)) * (1.0 - (_wgt * 1.5).clamp_(0.0, 1.0)) * float(micro)
+    _yp3 = _yp2 + _mc
+
+    _y3 = _yp3.permute(0, 2, 3, 1)
+    _cb3 = _cbcr2[:, 0:1].permute(0, 2, 3, 1)
+    _cr3 = _cbcr2[:, 1:2].permute(0, 2, 3, 1)
+    _out = _t.cat([
+        _y3 + 1.402 * _cr3,
+        _y3 - 0.344 * _cb3 - 0.714 * _cr3,
+        _y3 + 1.772 * _cb3,
+    ], dim=-1).clamp_(0.0, 1.0)
+    del _cbcr, _cbcr2, _ref, _cb, _cr, _y, _yp, _yp2, _yp3, _loc, _hi, _wgt, _wch, _mc, _base, _satp, _guard, _yl, _sat, _mx, _mn
+    if _was_u8:
+        _out = _out.mul(255.0).add_(0.5).clamp_(0, 255).to(_t.uint8)
+    return _out
+
+
+
 def _vae_decode_edge_pad(vae, v, pad_rows=8):
     """v14.267: 已停用(v14.266 实测无效且会裁错轴)。
 
@@ -3260,6 +3376,52 @@ def _decode_single_clip_to_blob(
 
     v, _native_decode = _load_segment_video_native(data_path, curr)
     print(f"[H3 Extender]   step 2: vae.decode (shape={tuple(v.shape)})...")
+
+    # v2.192: DWD 档的末步像素优先 —— 预览 blob 也必须直接用像素编码。
+    # 旧实现只让成片 AV 解码吃像素，预览这里照样跑整段 VAE decode
+    # (960x544/124 帧实测 88.7s)，DWD 省一次解码的收益被完全吃掉，
+    # 还多占一份 777MB float32 像素。现在这里把像素伪装成 vae.decode 的
+    # 返回值喂给下面的同一条编码链，零解码直接出 MP4。
+    _px_v = None
+    try:
+        # 必须用包内相对导入 —— extender 侧是通过 __package__ 拿的 pih3_bridge，
+        # 这里若写成 import pih3_bridge（顶层名），会得到另一个模块实例、
+        # 另一张空登记表，像素永远取不到（v2.192 首次实测就踩了这个坑）。
+        try:
+            from . import pih3_bridge as _pb_disk
+        except Exception:
+            import pih3_bridge as _pb_disk  # type: ignore
+
+        _px_v = _pb_disk.take_pixels(owner_id, i)
+    except Exception as _pxe:
+        print(f"[H3 Extender] v2.192 DWD 像素取用异常(回退 VAE): {_pxe}", flush=True)
+        _px_v = None
+    if _px_v is not None:
+        try:
+
+            class _PxVAE:
+                """把已采到的 DWD 末步像素当成 vae.decode 的输出。"""
+
+                def __init__(self, px, real):
+                    self._px = px
+                    self._real = real
+                    self.patcher = getattr(real, "patcher", None)
+                    self.output_device = getattr(real, "output_device", None)
+
+                def decode(self, z):
+                    _dev = self.output_device if self.output_device is not None else "cpu"
+                    print(f"[H3 Extender] v2.192 clip={i} DWD 像素直用: 跳过 VAE decode "
+                          f"(px={tuple(self._px.shape)} -> {_dev}, 0s)", flush=True)
+                    # v2.193: 布局必须与 comfy 视频 VAE decode 一致 —— (B,T,H,W,C)。
+                    # v2.192 这里返回的是 permute(0,3,1,2) 的 (T,C,H,W)，下游按
+                    # (F,H,W,C) 解包，于是 736x3 被当成 HxW 去 bicubic 放大，单批
+                    # 16 帧就要分配 16*1280*736*1280*4B≈32GB，进程直接卡死在重采样里
+                    # (960x544 时同样错，只是恰好没爆；1280x736 必卡)。
+                    return self._px.to(_dev, dtype=torch.float32).unsqueeze(0).contiguous()
+
+            vae = _PxVAE(_px_v, vae)
+        except Exception as _pxe:
+            print(f"[H3 Extender] v2.192 DWD 像素直用挂载失败(回退 VAE): {_pxe}", flush=True)
     # v14.247 (2026-10-28): 撤销 v1.82b 的 output_device=GPU 强制 override —— 实测根因链:
     # v1.82b 把 out 钉在 GPU -> comfy decode_tiled_3d 的 12 通道 packed out (8.45GB) 全堆 GPU,
     # pixel_shuffle_h3_images 的 contiguous 再要 8.45GB -> OOM(实机 traceback bsai_h3_hypervae_2x.py:78)。
@@ -3576,6 +3738,14 @@ def _decode_single_clip_to_blob(
             _chunk = _ct.permute(0, 2, 3, 1)
         # v14.190: 去彩点(色度去斑) —— VAE 解码+重采样后可能出现单像素饱和彩点
         _chunk = _despeckle_frames(_chunk)
+        # v2.194: 去油光(强/中/轻由 BSAI_H3_DEOIL 给出, 0=关)。放在去彩点之后、
+        # 转 uint8 之前, 这样压高光与反锐化都在浮点域完成, 不会二次量化。
+        try:
+            _deoil_s = float(os.environ.get("BSAI_H3_DEOIL", "0") or 0)
+        except Exception:
+            _deoil_s = 0.0
+        if _deoil_s > 0.0:
+            _chunk = _deoil_frames(_chunk, strength=_deoil_s)
         _parts.append(
             _chunk.mul(255.0).add_(0.5).to(torch.uint8).cpu()
         )

@@ -125,6 +125,7 @@ from .motion_context_disk import (
     _find_ffmpeg,
     _copy_blob_to_file,
     _despeckle_frames,
+    _deoil_frames,
     _next_output_path,
     _comfy_media_item,
     _save_tail_latents,
@@ -177,7 +178,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -921,6 +922,89 @@ def _bsai_pre_render_cleanup():
         pass
 
 
+def _ff_oom_probe_log(line):
+    """v14.587b: 把 OOM 模型清单同时落盘到插件 logs/_oom_probe.log（只读诊断，不改显存策略）。"""
+    try:
+        import os as _os_opl
+        _d = _os_opl.path.join(_os_opl.path.dirname(_os_opl.path.abspath(__file__)), "logs")
+        _os_opl.makedirs(_d, exist_ok=True)
+        with open(_os_opl.path.join(_d, "_oom_probe.log"), "a", encoding="utf-8") as _f:
+            _f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _ff_gpu_tensor_audit(tag=""):
+    """v14.590 显存快照审计(只读, 不改显存策略)。
+
+    盘点一采/二采起步前残留 GPU 占用的构成:
+      1. current_loaded_models 逐模型 loaded/size/dyn;
+      2. torch memory_snapshot 里 >=100MB 的驻留段;
+      3. gc 遍历找 cuda tensor >=40MB, 按 (类型,dtype,shape) 聚合 top 12。
+    用于定位一采前 ~2.7GB / 二采前 ~2.6GB 非模型残留挂在哪个张量上。
+    """
+    try:
+        import torch as _ta
+        import gc as _gca
+        import comfy.model_management as _mma
+        _al = _ta.cuda.memory_allocated() / 1024 ** 3
+        _rv = _ta.cuda.memory_reserved() / 1024 ** 3
+        _fr, _tt = _ta.cuda.mem_get_info()
+        _fr /= 1024 ** 3; _tt /= 1024 ** 3
+        _na = _tt - _fr - _rv
+        _ff_oom_probe_log(f"v14.590 AUDIT[{tag}] alloc={_al:.2f} reserved={_rv:.2f} "
+                          f"非alloc={_na:.2f} free={_fr:.2f}/{_tt:.1f}")
+        for _lm in list(getattr(_mma, "current_loaded_models", []) or []):
+            try:
+                _md = getattr(_lm, "model", None)
+                _cls = type(_md).__name__ if _md is not None else type(_lm).__name__
+                _ls = _md.loaded_size() / 1024 ** 3 if _md is not None else 0.0
+                _ms = _md.model_size() / 1024 ** 3 if _md is not None else 0.0
+                _dyn = getattr(_md, "is_dynamic", lambda: False)() if _md is not None else False
+                _ff_oom_probe_log(f"  [{_cls}] dyn={bool(_dyn)} loaded={_ls:.2f}GB size={_ms:.2f}GB")
+            except Exception as _e_m:
+                _ff_oom_probe_log(f"  <model inspect failed: {_e_m}>")
+        try:
+            _snap = _ta.cuda.memory_snapshot()
+            _big = [b for b in _snap if (b.get("size", 0) or 0) >= 100 * 1024 * 1024]
+            _big.sort(key=lambda b: -(b.get("size", 0) or 0))
+            for _b in _big[:12]:
+                _ff_oom_probe_log(f"  snap seg={_b.get('segment', 0):#x} "
+                                  f"size={_b.get('size', 0) / 1024 ** 2:.0f}MB "
+                                  f"blocks={len(_b.get('blocks', []))} state={_b.get('state', '?')}")
+        except Exception as _e_s:
+            _ff_oom_probe_log(f"  snap failed: {_e_s}")
+        try:
+            _agg = {}
+            _n = 0
+            _seen = 0
+            for _o in _gca.get_objects():
+                _seen += 1
+                if _seen > 200000:
+                    break
+                try:
+                    if not isinstance(_o, _ta.Tensor):
+                        continue
+                    if str(_o.device) != "cuda":
+                        continue
+                    _nb = _o.numel() * _o.element_size()
+                    if _nb < 40 * 1024 * 1024:
+                        continue
+                    _key = (type(_o).__name__, str(_o.dtype), tuple(_o.shape))
+                    _a = _agg.setdefault(_key, [0, 0])
+                    _a[0] += 1; _a[1] += _nb; _n += 1
+                except Exception:
+                    continue
+            for _key, (_cnt, _nb) in sorted(_agg.items(), key=lambda kv: -kv[1][1])[:12]:
+                _ff_oom_probe_log(f"  cuda-tensor {_key[0]} dtype={_key[1]} "
+                                  f"shape={_key[2]} x{_cnt} = {_nb / 1024 ** 2:.0f}MB")
+            _ff_oom_probe_log(f"  cuda-tensor 大张量共 {_n} 个 (扫描对象 {_seen})")
+        except Exception as _e_g:
+            _ff_oom_probe_log(f"  gc audit failed: {_e_g}")
+    except Exception as _e0:
+        _ff_oom_probe_log(f"v14.590 AUDIT[{tag}] failed: {_e0}")
+
+
 def _vram_preflight_guard(tag=""):
     """v14.426 统一显存预检守卫：所有重负载入口(TE 编码 / 一采 / 二采)共用。
 
@@ -1041,6 +1125,74 @@ def _release_text_encoder(clip, tag=""):
         pass
 
 
+def _release_vae(vae, tag=""):
+    """v14.59x: 二采前按身份离线仍在 GPU 的 video/audio VAE 权重。
+
+    H3 VAE 经 Sol-H3 full 补丁置 disable_offload=True 全量加载, video int8
+    ~3.0GB + audio fp32 ~0.58GB 常驻; 二采采样主循环不调 vae.decode/encode,
+    权重在采样前离线, 解码段 ComfyUI 自动重载(~6s)。按 vae.patcher 身份释放,
+    不依赖 current_loaded_models 注册表(TE/VAE patcher 常被摘表)。
+    """
+    if vae is None:
+        return
+    try:
+        import torch as _tv
+    except Exception:
+        return
+    patcher = getattr(vae, "patcher", None)
+    before = 0
+    after = 0
+    if patcher is not None:
+        try:
+            before = int(patcher.loaded_size())
+        except Exception:
+            before = 0
+        if before > 0:
+            try:
+                patcher.partially_unload(patcher.offload_device, 1e32)
+            except Exception:
+                try:
+                    patcher.detach(True)
+                except Exception as _ve:
+                    print(f"[H3 Extender] v14.59x VAE 释放失败(忽略): {_ve}")
+            try:
+                after = int(patcher.loaded_size())
+            except Exception:
+                after = 0
+    else:
+        fsm = getattr(vae, "first_stage_model", None)
+        if fsm is not None:
+            try:
+                fsm.cpu()
+            except Exception:
+                pass
+    try:
+        import comfy.model_management as _cmmv
+        for _lm in list(_cmmv.current_loaded_models):
+            try:
+                if getattr(_lm, "model", None) is patcher:
+                    _cmmv.current_loaded_models.remove(_lm)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        import gc as _gcv
+        _gcv.collect()
+        _tv.cuda.synchronize()
+        _tv.cuda.empty_cache()
+        _tv.cuda.ipc_collect()
+    except Exception:
+        pass
+    try:
+        _fv, _ttv = _tv.cuda.mem_get_info()
+        print(f"[H3 Extender] v14.59x VAE 显存释放[{tag}]: "
+              f"patcher {before / 1024 ** 2:.0f}MB -> {after / 1024 ** 2:.0f}MB, "
+              f"GPU free={_fv / 1024 ** 3:.2f}GB/{_ttv / 1024 ** 3:.2f}GB")
+    except Exception:
+        pass
+
+
 def _ff_purge_dead_loaded_models(label=""):
     """v14.434: 清扫 current_loaded_models 里已卸载的空壳 LoadedModel。
 
@@ -1112,6 +1264,52 @@ def _ff_unregister_model(model, label=""):
     if _removed > 0 or label:
         print(f"[H3 Extender] v14.175 _unregister{label}: 摘除 {_removed} 个 LoadedModel")
     return _removed
+
+
+def _ff_unload_refine_delegate(model, refine_model, delegate_dyn, label=""):
+    """v14.591: 彻底卸载二采 delegate / non-dynamic 量化权重, 断强引用 + 摘 LoadedModel + GC3 轮。
+
+    复用二采完成段(v14.248, 11538 附近)已验证的卸载逻辑, 供完成 / OOM fallback /
+    通用异常三条兜底路径复用。此前 OOM 与通用异常兜底只做 free_memory(for_dynamic=True),
+    non-dynamic delegate 量化权重不摘注册、guider/sampler 强引用不断, 残留 ~9.1GB 跨
+    clip 累积, 挤压下一 clip 一采/二采可用显存直至二采首步 OOM。
+    """
+    try:
+        import comfy.model_management as _mm_ud
+        import gc as _gc_ud
+        _clm = getattr(_mm_ud, "current_loaded_models", None)
+        _target_ids = set()
+        for _t in (refine_model, delegate_dyn):
+            if _t is not None:
+                _target_ids.add(id(_t))
+        if _clm is not None:
+            for _i in range(len(_clm) - 1, -1, -1):
+                try:
+                    _rm = _clm[_i].model
+                except Exception:
+                    _rm = None
+                if _rm is not None and id(_rm) in _target_ids:
+                    _clm.pop(_i)
+        _ff_purge_dead_loaded_models(label)
+        # 清原 dynamic model 持有的 delegate 缓存强引用(non_dynamic_delegate_model)
+        try:
+            if model is not None and hasattr(model, "non_dynamic_delegate_model"):
+                model.non_dynamic_delegate_model = None
+        except Exception:
+            pass
+        for _g in range(3):
+            _gc_ud.collect()
+            try:
+                _mm_ud.soft_empty_cache(force=True)
+            except Exception:
+                pass
+        try:
+            import torch as _t_ud
+            _t_ud.cuda.synchronize()
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def _decode_single_clip_preview(owner, clip_index, vae, audio_vae, fps, ffmpeg=None, async_encode=False, lip_audio_segment=None):
@@ -2474,7 +2672,7 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
     # 会在 blob 复用处合流，DWD 实际输出与 adapter 完全同字节，像素直出形同虚设。
     _px_wait = None
     try:
-        _px_wait = (globals().get("_BSAI_PIH3_PIXELS") or {}).get((owner, int(i)))
+        _px_wait = _pb.peek_pixels(owner, i)
     except Exception:
         _px_wait = None
     if _blob is not None and _px_wait is None:
@@ -2515,8 +2713,7 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
     # v2.183: pi-H3 DWD 档 —— 本进程内登记的末步像素优先，跳过一次视频 VAE decode。
     # 像素只活在这次运行里（重启后缓存重解码会回退 VAE，已在日志里说清楚）。
     try:
-        _pxs = globals().get("_BSAI_PIH3_PIXELS") or {}
-        _px = _pxs.pop((owner, int(i)), None)
+        _px = _pb.take_pixels(owner, i)
         if _px is not None:
             fr = _px.detach().float().clamp(0.0, 1.0)
             # v2.185: 像素就是采样画布的原生尺寸，不再按 curr["width"] 插值。
@@ -2574,6 +2771,19 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
         del _dp_parts
     except Exception as _dp_err:
         print(f"[H3 Extender] 彩点修复跳过 clip={i}: {_dp_err}")
+
+    # v2.194: 去油光(与磁盘侧预览同一条处理, 强度取 BSAI_H3_DEOIL, 0=关)
+    try:
+        _deoil_s = float(os.environ.get("BSAI_H3_DEOIL", "0") or 0)
+    except Exception:
+        _deoil_s = 0.0
+    if _deoil_s > 0.0:
+        try:
+            images = _deoil_frames(images, strength=_deoil_s)
+            print(f"[H3 Extender] v2.194 去油光 clip={i}: strength={_deoil_s:.2f} "
+                  f"({int(images.shape[0])} 帧)")
+        except Exception as _do_err:
+            print(f"[H3 Extender] 去油光跳过 clip={i}: {_do_err}")
 
     # Audio latent -> {waveform [B,C,L], sample_rate}
     audio = None
@@ -6486,6 +6696,23 @@ def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model="
             T = s.shape[2]
             model = _FF_UPSCALER_MOD.load_model(upscaler_model, dev, _up_prec)
             print(f"[H3 Extender] v14.548 3D 放大器精度: {_up_prec} (对齐参考 #606)", flush=True)
+            try:
+                _amp_devs, _amp_bytes, _amp_dtypes = {}, {}, set()
+                for _pp in model.parameters():
+                    _d = str(_pp.device)
+                    _amp_devs[_d] = _amp_devs.get(_d, 0) + 1
+                    _amp_bytes[_d] = _amp_bytes.get(_d, 0) + _pp.numel() * _pp.element_size()
+                    _amp_dtypes.add(str(_pp.dtype))
+                _amp_ma = torch.cuda.memory_allocated() / 1024 ** 3
+                _amp_mr = torch.cuda.memory_reserved() / 1024 ** 3
+                _amp_mf, _amp_mt = torch.cuda.mem_get_info()
+                print(f"[AMP-PROBE] params_dev={_amp_devs} params_bytes="
+                      f"{ {k: round(v/1e9, 2) for k, v in _amp_bytes.items()} } dtypes={_amp_dtypes} "
+                      f"alloc={_amp_ma:.2f} reserved={_amp_mr:.2f} "
+                      f"free={_amp_mf/1024**3:.2f}/{_amp_mt/1024**3:.2f} "
+                      f"in_dev={s.device} in_shape={tuple(s.shape)} in_dtype={s.dtype}", flush=True)
+            except Exception as _amp_pe:
+                print(f"[AMP-PROBE] fail: {type(_amp_pe).__name__}: {_amp_pe}", flush=True)
             norm_mean, norm_std = _FF_UPSCALER_MOD._make_norm_tensors(dev, model_dtype)
             with torch.inference_mode():
                 s.sub_(norm_mean).div_(norm_std)
@@ -7668,6 +7895,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                # v14.404: 主 video VAE, 供 SelfLift 渐进腿一致性提升端点做低清 x0
                # VAE 解码/像素锚点重编码用; 普通二采路径不使用。
                vae=None,
+               audio_vae=None,
                # v2.183: pi-H3 档（适配器 + 自定义步表；dwd=True 时末步像素直出）。
                pih3_mode=False, pih3_adapter="", pih3_strength=1.0,
                pih3_profile="1.5 / 4 steps", pih3_dwd=False):
@@ -7700,14 +7928,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             #                                   = spatial -> 4 块空间分块(v14.557)
             #                                   = global  -> global_stream 包装(v14.560, 已知坏)
             _b62mem = str(os.environ.get("BSAI_H3_6P2_REFINE_MEM", "auto")).strip().lower()
+            _b62_whole = str(os.environ.get("BSAI_H3_6P2_WHOLEFRAME", "1")).strip() in ("1", "true", "on", "yes")
             if _b62mem == "spatial":
                 tiled_refine = True
-                tile_count = max(4, int(tile_count or 1))
+                tile_count = max(6, int(tile_count or 1))
                 tile_overlap = 128
                 print(f"[H3 Extender] v14.561 6+2 二采空间分块(env 指定): tile_count={tile_count}", flush=True)
-            else:
+            elif _b62mem == "global":
                 tiled_refine = False
                 tile_count = 1
+                tile_overlap = 0
+            else:
+                # v14.590 (fix): auto 不再压回整帧, 跟随档内 WHOLEFRAME 重算, 与 v14.567 定稿一致:
+                # WHOLEFRAME=0 -> 空间分块 x6(overlap=128); WHOLEFRAME=1 -> 整帧直跑。
+                tiled_refine = not _b62_whole
+                tile_count = 1 if _b62_whole else 6
+                tile_overlap = 0 if _b62_whole else 128
                 # v14.567 (fix): 本行只是「归一化基线」, 后续「BSAI6+2高低噪采样」档
                 # 会用 BSAI_H3_6P2_WHOLEFRAME 重新决定 tiled_refine/tile_count,
                 # 旧文案直接断言"整帧直跑"与实跑不符(实测仍 4 块)。真值只认
@@ -8056,6 +8292,16 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                         print(f"[H3 Extender] latent preview: clip={clip_index} step={step+1}/{total_steps_arg} "
                               f"bytes={len(jpeg_bytes)} previewer={'yes' if previewer else 'manual'}")
                     _send_latent_preview_frame(owner_id, clip_index, step + 1, total_steps_arg, jpeg_bytes)
+                    # [DEBUG-DUMP][临时,验收后删] BSAI_H3_DEBUG_PREVIEW_DUMP=1 时落盘每帧 JPEG 供二分一采/二采
+                    if os.environ.get("BSAI_H3_DEBUG_PREVIEW_DUMP"):
+                        try:
+                            _dbg_dir = os.path.join(folder_paths.get_output_directory(), "debug_preview")
+                            os.makedirs(_dbg_dir, exist_ok=True)
+                            _dbg_fn = os.path.join(_dbg_dir, f"clip{clip_index}_step{step + 1}of{total_steps_arg}_{int(time.time())}.jpg")
+                            with open(_dbg_fn, "wb") as _dbg_f:
+                                _dbg_f.write(jpeg_bytes)
+                        except Exception:
+                            pass
                 except Exception as _e:
                     # 预览是旁路：任何编码异常只跳过本帧，绝不允许把整条采样链路带崩。
                     print(f"[H3 Extender] latent preview skipped (clip={clip_index}, step={step}): {_e}")
@@ -8142,6 +8388,46 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
         except Exception: pass
         _cm_u, _cm_t = _commit_gb()
         print(f"[H3 Extender] 一采前显存: OS free={_free_os:.2f}GB / {_tot_os:.1f}GB (allocated={_t1.cuda.memory_allocated()/1024**3:.2f}GB), commit={_cm_u:.1f}/{_cm_t:.1f}GB, reserve->{_fp1_resv:.1f}GB (v14.563 可配, env={_fp1_env})")
+        # v14.589 探针: 驻留 DiT 前 dump current_loaded_models, 定位卸完 TE/VAE 后
+        # 仍残留 GPU 的模型(放大器/音频VAE/视频VAE/patched LoRA), 落 _oom_probe.log。
+        try:
+            for _li_p, _lm_p in enumerate(list(getattr(_mm1, "current_loaded_models", []) or [])):
+                try:
+                    _md_p = getattr(_lm_p, "model", None)
+                    _cls_p = type(_md_p).__name__ if _md_p is not None else type(_lm_p).__name__
+                    try:
+                        _inner_p = getattr(_md_p, "model", None)
+                        _inner_cls_p = type(_inner_p).__name__ if _inner_p is not None else ""
+                    except Exception:
+                        _inner_cls_p = ""
+                    try:
+                        _ls_p = _md_p.loaded_size() / 1024 ** 3 if _md_p is not None else 0.0
+                    except Exception:
+                        _ls_p = -1.0
+                    try:
+                        _ms_p = _md_p.model_size() / 1024 ** 3 if _md_p is not None else 0.0
+                    except Exception:
+                        _ms_p = -1.0
+                    try:
+                        _dev_p = str(getattr(_md_p, "load_device",
+                                             getattr(_md_p, "offload_device", "?")))
+                    except Exception:
+                        _dev_p = "?"
+                    try:
+                        _np_p = len(getattr(_md_p, "patches", {}) or {})
+                    except Exception:
+                        _np_p = -1
+                    _is_dit_p = (_md_p is model)
+                    _ln_p = f"v14.589 一采前清单: [{_li_p}] {'DiT(自身)' if _is_dit_p else '非DiT'} {_cls_p}({_inner_cls_p}) loaded={_ls_p:.2f}GB size={_ms_p:.2f}GB dev={_dev_p} patches={_np_p}"
+                    print(f"[H3 Extender] {_ln_p}", flush=True)
+                    _ff_oom_probe_log(_ln_p)
+                except Exception as _le_p:
+                    _ln_p = f"v14.589 一采前清单: [{_li_p}] <inspect failed: {_le_p}>"
+                    print(f"[H3 Extender] {_ln_p}", flush=True)
+                    _ff_oom_probe_log(_ln_p)
+        except Exception as _pe_p:
+            print(f"[H3 Extender] v14.589 一采前清单盘点失败(忽略): {_pe_p}", flush=True)
+        _ff_gpu_tensor_audit("pass1")
         # v1.91/v14.426: fraction=1.0 已由 _vram_preflight_guard("pass1") 无条件重置,
         # 此处不再重复; 解除 16GB fraction 限制, 全链路可用物理 23.86GB。
         # v14.186: 显存预算自检 —— 权重装不下时明确告警，避免用户白跑一整轮
@@ -8424,10 +8710,13 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
         if _pih3_dwd:
             samples, _pih3_px = _pb.wrap_sample(_ff_do_sample)
             try:
-                _px_store = globals().setdefault("_BSAI_PIH3_PIXELS", {})
-                _px_store[(owner_id, int(clip_index))] = _pih3_px
-                print(f"[H3 Extender] 🖼️ v2.183 DWD 像素: {tuple(_pih3_px.shape)} "
-                      f"dtype={_pih3_px.dtype} clip={clip_index} (已登记, 解码时优先用)", flush=True)
+                # v2.192: 像素登记表搬到 pih3_bridge（跨模块共享），存 half 省一半内存。
+                _px_shape = _pb.store_pixels(owner_id, clip_index, _pih3_px)
+                if _px_shape is None:
+                    raise RuntimeError("pixels store returned None")
+                print(f"[H3 Extender] 🖼️ v2.192 DWD 像素: {_px_shape} "
+                      f"dtype=half clip={clip_index} (已登记, 预览/成片解码优先用)", flush=True)
+                del _pih3_px
             except Exception as _pxe:
                 print(f"[H3 Extender] ⚠️ DWD 像素登记失败({_pxe}), 本段回退 VAE 解码", flush=True)
         else:
@@ -8722,6 +9011,28 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     _torch.cuda.ipc_collect()
                 except Exception:
                     pass
+                # v14.59x A 主线: 二采前按身份离线仍驻留的 video/audio VAE 权重。
+                # TE 已在 cond 编码后/采样前两次离线; 二采前模型清单 0 个说明
+                # TE/VAE patcher 被摘注册表, 扫 current_loaded_models 清不掉。
+                # 二采主循环不调 vae.decode/encode, 权重离线, 解码段 ComfyUI 自动重载。
+                try:
+                    _release_vae(vae, tag="refine-video")
+                    _release_vae(audio_vae, tag="refine-audio")
+                except Exception as _rv_ae:
+                    print(f"[H3 Extender] v14.59x 二采前 VAE 离线异常(忽略): {_rv_ae}")
+                # v14.592 A 主线: 摘已卸载空壳 + 二次回收 torch 缓存池。
+                # 一采后已卸载的 TE/VAE patcher 空壳残留 current_loaded_models,
+                # 注册表项会让 load_models_gpu 误判驻留并占用记账; purge 后再
+                # soft_empty_cache + empty_cache 回收 resv 缓存池, 把二采前 free
+                # 抬回 prev3 的 22GB 量级(prev3 释放后 free=22.26GB)。
+                try:
+                    _ff_purge_dead_loaded_models("二采前")
+                    _gc.collect()
+                    _mm.soft_empty_cache(force=True)
+                    _torch.cuda.synchronize()
+                    _torch.cuda.empty_cache()
+                except Exception as _rp:
+                    print(f"[H3 Extender] v14.592 二采前空壳/缓存回收异常(忽略): {_rp}")
                 _a = _torch.cuda.memory_allocated() / 1024 ** 3
                 _r = _torch.cuda.memory_reserved() / 1024 ** 3
                 _f, _t = _torch.cuda.mem_get_info()
@@ -8735,26 +9046,57 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 # 定位非 PyTorch allocator 记账的显存占用(量化 staged/aimdo/pinned)。
                 try:
                     _clm_dbg = getattr(_mm, "current_loaded_models", []) or []
-                    print(f"[H3 Extender] v14.426 二采前模型清单: 共 {len(_clm_dbg)} 个", flush=True)
+                    def _sink_dbg(_t):
+                        print(_t, flush=True)
+                        _ff_oom_probe_log(_t)
+                    _sink_dbg(f"[H3 Extender] v14.426 采样前模型清单: 共 {len(_clm_dbg)} 个")
                     for _li, _lm_d in enumerate(_clm_dbg):
                         try:
                             _md = getattr(_lm_d, "model", None)
                             _cls = type(_md).__name__ if _md is not None else type(_lm_d).__name__
                             try:
+                                _inner = getattr(_md, "model", None)
+                                _inner_cls = type(_inner).__name__ if _inner is not None else ""
+                            except Exception:
+                                _inner_cls = ""
+                            _blob = (_cls + " " + _inner_cls).lower()
+                            if "vae" in _blob:
+                                _role_dbg = "VAE"
+                            elif ("clip" in _blob or "te" in _blob or "text" in _blob
+                                   or "encoder" in _blob):
+                                _role_dbg = "TE"
+                            else:
+                                _role_dbg = "DiT/other"
+                            try:
                                 _ls = _md.loaded_size() / 1024 ** 3 if _md is not None else 0.0
                             except Exception:
                                 _ls = -1.0
+                            try:
+                                _ms = _md.model_size() / 1024 ** 3 if _md is not None else 0.0
+                            except Exception:
+                                _ms = -1.0
                             _isd = getattr(_md, "is_dynamic", lambda: False)() if _md is not None else False
-                            print(f"[H3 Extender]   [{_li}] {_cls} dynamic={bool(_isd)} loaded={_ls:.2f}GB", flush=True)
+                            try:
+                                _dev_dbg = str(getattr(_md, "load_device",
+                                                       getattr(_md, "offload_device", "?")))
+                            except Exception:
+                                _dev_dbg = "?"
+                            try:
+                                _np_dbg = len(getattr(_md, "patches", {}) or {})
+                            except Exception:
+                                _np_dbg = -1
+                            _sink_dbg(f"[H3 Extender]   [{_li}] {_role_dbg:9} {_cls}({_inner_cls}) "
+                                  f"dyn={bool(_isd)} loaded={_ls:.2f}GB size={_ms:.2f}GB "
+                                  f"dev={_dev_dbg} patches={_np_dbg}")
                         except Exception as _le:
-                            print(f"[H3 Extender]   [{_li}] <inspect failed: {_le}>", flush=True)
+                            _sink_dbg(f"[H3 Extender]   [{_li}] <inspect failed: {_le}>")
                     for _buf_attr in ("STREAM_AIMDO_CAST_BUFFERS",):
                         _bufs = getattr(_mm, _buf_attr, None)
                         if isinstance(_bufs, dict):
-                            print(f"[H3 Extender]   {_buf_attr} 条目={len(_bufs)}", flush=True)
+                            _sink_dbg(f"[H3 Extender]   {_buf_attr} 条目={len(_bufs)}")
                     _non_alloc = _total_gb - _free_gb - _r
-                    print(f"[H3 Extender]   非allocator占用≈{_non_alloc:.2f}GB "
-                          f"(物理占用 {_total_gb - _free_gb:.2f} - torch reserved {_r:.2f})", flush=True)
+                    _sink_dbg(f"[H3 Extender]   非allocator占用≈{_non_alloc:.2f}GB "
+                          f"(物理占用 {_total_gb - _free_gb:.2f} - torch reserved {_r:.2f})")
                 except Exception as _vd:
                     print(f"[H3 Extender] v14.426 模型清单盘点失败(可忽略): {_vd}", flush=True)
             except Exception as _ve:
@@ -8861,18 +9203,29 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 # 24GB 卡足以原地跑满原倍率; 只有分块也放不下时才真正降档。
                 _auto_tiled = False
                 # v14.432: 整段直采档(_refine_wholeframe/env BSAI_H3_REFINE_WHOLEFRAME)
-                # 不被显存预算自动翻回分块; 真 OOM 由 v1.92 fallback 兜底。
+                # 默认不被显存预算自动翻回分块; 真 OOM 由 v1.92 fallback 兜底。
                 _wf_budget = bool(locals().get("_refine_wholeframe", False)) or \
                     str(os.environ.get("BSAI_H3_REFINE_WHOLEFRAME", "")).lower() in ("1", "true", "yes")
-                if _sp_tile_on and (not tiled_refine) and (not _prog_enabled) and (not _wf_budget) and (_chosen2 is None or _chosen2 < _orig_f - 1e-6):
+                # v14.59x B 兜底: wholeframe 整帧档若预算判定整帧驻留装不下
+                # (_chosen2 is None, 整帧驻留目标<10GB), 不再硬跑 global 全帧前向
+                # (~750k tokens, attention workspace~4.5GB, 24GB 必 OOM), 自动翻 6 块
+                # 空间分块兜底(prev25 实证: tile=6/overlap128, 每块~225k tokens,
+                # workspace~1.1GB, 2 步跑通且保住原倍率)。单采档按自身倍率判, 不翻。
+                _need_tiled = _chosen2 is None or _chosen2 < _orig_f - 1e-6
+                _wf_fallback = bool(_wf_budget) and (not refine_single_pass) and _need_tiled
+                if (not tiled_refine) and (not _prog_enabled) and (_wf_fallback or (_sp_tile_on and not _wf_budget)):
                     _ws_tiled_tbl = {1.0: 0.8, 1.5: 0.9, 2.0: 1.1}
                     _ws_tiled = _ws_tiled_tbl.get(round(_orig_f, 1), 1.1)
-                    if min(_gpu_free_gb2, _gpu_total_gb2) - _ws_tiled - 3.0 >= 10.0:
+                    # 整帧门槛>=10GB(整块驻留); 兜底分块允许部分驻留, 门槛放宽到 5GB。
+                    _tile_min = 5.0 if _wf_fallback else 10.0
+                    if min(_gpu_free_gb2, _gpu_total_gb2) - _ws_tiled - 3.0 >= _tile_min:
                         tiled_refine = True
                         _auto_tiled = True
                         _chosen2 = _orig_f
+                        tile_count = 6
+                        tile_overlap = 128
                         print(f"[H3 Extender] v14.157 全帧二采 x{_orig_f} 显存不足, "
-                              f"自动启用分块二采(tile_count={tile_count})保住原倍率, "
+                              f"自动启用分块二采(tile_count={tile_count}/overlap={tile_overlap})保住原倍率, "
                               f"成片不再缩水到 x{_chosen2}")
                 print(f"[H3 Extender] Refine 显存预算(v1.65): 模型~{_model_gb2:.1f}GB "
                       f"驻留alloc={_alloc_gb2:.1f}GB 可用显存={_gpu_free_gb2:.1f}GB/"
@@ -9745,6 +10098,64 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             # load_model_gpu 同步加载, OOM 抛异常可走下方 fallback, 不静默卡死.
             _refine_model = model  # v14.142: 二采用模型（DynamicVRAM 时替换为 non-dynamic delegate）
             _ext_resv_orig = None  # v14.142: delegate 路径进入前的 EXTRA_RESERVED_VRAM 原值
+            # v14.587b: 二采起步前模型清单快照(只读) —— 区分 DiT 高驻留 vs TE/双 VAE 残留。
+            try:
+                import comfy.model_management as _mm_rdbg
+                _clm_rdbg = getattr(_mm_rdbg, "current_loaded_models", []) or []
+                def _sink_rdbg(_t):
+                    print(_t, flush=True)
+                    _ff_oom_probe_log(_t)
+                _sink_rdbg(f"[H3 Extender] v14.587b 二采前模型清单: 共 {len(_clm_rdbg)} 个")
+                try:
+                    import torch as _torch_rdbg
+                    _al_r = _torch_rdbg.cuda.memory_allocated() / 1024 ** 3
+                    _rv_r = _torch_rdbg.cuda.memory_reserved() / 1024 ** 3
+                    _fr_r, _tt_r = _torch_rdbg.cuda.mem_get_info()
+                    _fr_r /= 1024 ** 3; _tt_r /= 1024 ** 3
+                    _na_r = _tt_r - _fr_r - _rv_r
+                    _sink_rdbg(f"[H3 Extender] v14.587b 二采前显存: allocated={_al_r:.2f}GB "
+                                f"reserved={_rv_r:.2f}GB 非alloc≈{_na_r:.2f}GB free={_fr_r:.2f}/{_tt_r:.1f}GB")
+                except Exception:
+                    pass
+                for _li, _lm_rd in enumerate(_clm_rdbg):
+                    try:
+                        _md_rd = getattr(_lm_rd, "model", None)
+                        _cls_rd = type(_md_rd).__name__ if _md_rd is not None else type(_lm_rd).__name__
+                        try:
+                            _inner_rd = getattr(_md_rd, "model", None)
+                            _inner_cls_rd = type(_inner_rd).__name__ if _inner_rd is not None else ""
+                        except Exception:
+                            _inner_cls_rd = ""
+                        _blob_rd = (_cls_rd + " " + _inner_cls_rd).lower()
+                        if "vae" in _blob_rd:
+                            _role_rd = "VAE"
+                        elif ("clip" in _blob_rd or "te" in _blob_rd or "text" in _blob_rd
+                              or "encoder" in _blob_rd):
+                            _role_rd = "TE"
+                        else:
+                            _role_rd = "DiT/other"
+                        try:
+                            _ls_rd = _md_rd.loaded_size() / 1024 ** 3 if _md_rd is not None else 0.0
+                        except Exception:
+                            _ls_rd = -1.0
+                        try:
+                            _ms_rd = _md_rd.model_size() / 1024 ** 3 if _md_rd is not None else 0.0
+                        except Exception:
+                            _ms_rd = -1.0
+                        _isd_rd = getattr(_md_rd, "is_dynamic", lambda: False)() if _md_rd is not None else False
+                        try:
+                            _dev_rd = str(getattr(_md_rd, "load_device",
+                                                  getattr(_md_rd, "offload_device", "?")))
+                        except Exception:
+                            _dev_rd = "?"
+                        _sink_rdbg(f"[H3 Extender]   [{_li}] {_role_rd:9} {_cls_rd}({_inner_cls_rd}) "
+                              f"dyn={bool(_isd_rd)} loaded={_ls_rd:.2f}GB size={_ms_rd:.2f}GB "
+                              f"dev={_dev_rd}")
+                    except Exception as _le_rd:
+                        _sink_rdbg(f"[H3 Extender]   [{_li}] <二采清单 inspect failed: {_le_rd}>")
+            except Exception as _rdbg_e:
+                print(f"[H3 Extender] v14.587b 二采模型清单盘点失败(可忽略): {_rdbg_e}", flush=True)
+            _ff_gpu_tensor_audit("refine-pre")
             if not _prog_enabled:
                 try:
                     import torch as _torch3
@@ -10005,6 +10416,14 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 _ff_unregister_model(model, label="二采-reserve-fallback")
                                 _mm3.EXTRA_RESERVED_VRAM = int(_r_reserve_gb * 1024 ** 3)
                             print(f"[H3 Extender] Refine 二采前 DiT 驻留 {_res_gb:.1f}GB < 12GB, 重新驻留到 VRAM (reserve->{_r_reserve_gb:.1f}GB) ...")
+                            # v14.588: 重驻留前回收一采残留 torch cached 池, 多腾显存给二采。
+                            try:
+                                import gc as _gc_pre_r3
+                                _gc_pre_r3.collect()
+                                _torch3.cuda.synchronize()
+                                _torch3.cuda.empty_cache()
+                            except Exception:
+                                pass
                             _mm3.load_models_gpu([model])
                             _torch3.cuda.synchronize()
                             try:
@@ -10012,6 +10431,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 print(f"[H3 Extender] Refine 二采前 DiT 驻留: resident={_res2:.1f}GB / total={model.model_size()/1024**3:.1f}GB")
                             except Exception:
                                 _res2 = 0.0
+                                pass
+                            # v14.588: 二采重驻留后显存分解探针(只读落盘), 区分 DiT 驻留 /
+                            # torch reserved cached 池 / 非 allocator 占用, 定位一采残留与
+                            # 二采激活前的真实空闲基线。
+                            try:
+                                _alloc_r = _torch3.cuda.memory_allocated() / 1024 ** 3
+                                _resv_r = _torch3.cuda.memory_reserved() / 1024 ** 3
+                                _free_r, _tot_r = _torch3.cuda.mem_get_info()
+                                _free_r /= 1024 ** 3; _tot_r /= 1024 ** 3
+                                _nonalloc_r = _tot_r - _free_r - _resv_r
+                                _probe_r = (f"v14.588 二采重驻留后: resident={_res2:.1f}GB "
+                                            f"allocated={_alloc_r:.2f}GB reserved={_resv_r:.2f}GB "
+                                            f"非alloc≈{_nonalloc_r:.2f}GB free={_free_r:.2f}/{_tot_r:.1f}GB")
+                                print(f"[H3 Extender] {_probe_r}", flush=True)
+                                _ff_oom_probe_log(_probe_r)
+                            except Exception:
                                 pass
                             # v14.383 (2026-11-12): 分块二采的 reserve 改成**按实测空闲
                             # 显存闭环定档**, 不再用任何经验常数。
@@ -10034,7 +10469,15 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                         _tiled383 = True
                             except Exception:
                                 _tok383 = 0
-                            if _tiled383:
+                            # v14.588 纠偏 / v14.588b 回退(对齐 12-07 079 里程碑): free 闭环与
+                            # resident 封顶都仅对分块二采触发, 整段 global 不压 resident。
+                            # 079 口径: 整段二采由原生 reserve 公式高驻留(~17-18GB, offload
+                            # ~2GB), 与一采同档快; 此前曾把整段纳入闭环+封顶, resident 被压到
+                            # 8.9GB/offload 10.6GB, 逐层 PCIe 换页 30min+/步(取证 prev11:
+                            # py-spy 常驻 cast_bias_weight, GPU ~90W/99%, 首步 28min 未出)。
+                            # 整段若真 free 不够, 由下方 v14.381 workspace 探针运行时自适应让位。
+                            # v14.588d: 整帧 global 大 token 也进入定档块(封顶); 闭环迭代仍仅分块。
+                            if _tiled383 or _tok383 > 300000:
                                 try:
                                     import gc as _gc383
                                     _free383 = _torch3.cuda.mem_get_info()[0] / 1024 ** 3
@@ -10043,7 +10486,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     _tgt383 = _FF_REFINE_FREE_TARGET_GB
                                     _ceiling383 = max(6.2, _tgt383 + 2.2)
                                     _starved383 = _free383 < _floor383
-                                    while _it383 < _FF_REFINE_FREE_ITERS and (_free383 < _floor383 or _free383 > _ceiling383):
+                                    # 闭环反复迭代只对分块触发; 整帧跳过迭代, 直接由下方 cap450 封顶压 resident,
+                                    # 避免被压到中间档 resident10.5-13.4/free8.0-8.8 逐层换页卡死(prev11)。
+                                    while _tiled383 and _it383 < _FF_REFINE_FREE_ITERS and (_free383 < _floor383 or _free383 > _ceiling383):
                                         _it383 += 1
                                         if _free383 < _floor383:
                                             # 低于安全下限: 单调抬 reserve(多卸 DiT), 本回合不再降回,
@@ -10069,6 +10514,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                         print(f"[H3 Extender] v14.383 二采自由显存闭环 {_it383}/{_FF_REFINE_FREE_ITERS}: "
                                               f"reserve={_r_reserve_gb:.1f}GB resident={_res383:.1f}GB "
                                               f"free={_free383:.1f}GB (目标 {_tgt383:.1f}GB, 下限 {_floor383:.1f}GB)")
+                                        _ff_oom_probe_log(f"v14.383 闭环 {_it383}/{_FF_REFINE_FREE_ITERS}: "
+                                                          f"reserve={_r_reserve_gb:.1f}GB resident={_res383:.1f}GB "
+                                                          f"free={_free383:.1f}GB (目标 {_tgt383:.1f}, 下限 {_floor383:.1f})")
                                     # v14.450 (2026-10-20): 分块大token resident 封顶。
                                     # v14.383 高free打包分支从 free=22GB 一路 pack 到 free=3.8GB /
                                     # resident 16.2GB, tile 实跑激活把 free 压到 0.18GB, 驻留权重被
@@ -10077,7 +10525,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     # PCIe, tile1 >25min 未返回。健康参照: resident10.9/free3.5 ->
                                     # 108s/块。这里给 resident 封顶 12.5GB, 余量留给 tile 激活与
                                     # Sol-Attn workspace; 真不够由下方 v14.381 探针自适应抬 reserve。
-                                    if _tiled383 and _tok383 > 300000:
+                                    # v14.588c 恢复: resident 封顶对「分块」和「整段大 token」都触发。
+                                    # 本机唯一跑通合格片的实证落点(prev3, 1920x1088): 封顶
+                                    # resident 8.8GB / reserve 10.9GB / free 12.8GB, 二采 2 步
+                                    # 出高清片。整段 global 若不封顶, v14.381 让位只压到
+                                    # resident 12.2GB / free 9.9GB, 首步激活峰值即 OOM
+                                    # (alloc 22.82 / 申请 2.41 / free 0, 取证本轮 clip0)。
+                                    # 封顶目标 <=10.8GB, 余量留给整段 Sol-Attn workspace 与激活。
+                                    # v14.588d: 整帧 global 大 token 同样纳入封顶。
+                                    # prev3 合格片实证(整段 709,920 tokens 稀疏 Sol-Attn,
+                                    # disable-dynamic-vram / ModelPatcher dyn=False): 封顶
+                                    # resident 15.7->8.8GB / reserve 10.9 / free 12.8GB, 二采
+                                    # 2 步出高清; 整段若不封顶, v14.381 让位只压到 resident
+                                    # 12.7/free 9.5, 首步激活峰值即 OOM(本轮 clip 取证)。
+                                    # 自由显存闭环(v14.383)仍只对分块触发, 避免整帧被压到
+                                    # 中间档 resident10.5-13.4/free8.0-8.8 逐层换页卡死(prev11)。
+                                    if _tok383 > 300000:
                                         try:
                                             # v14.450 迭代压 resident: 目标 <=10.8GB。
                                             # 单次封顶只把 13.7->13.3 不够, 真实 tile 激活仍把 free
@@ -10101,6 +10564,8 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                             print(f"[H3 Extender] v14.450 resident 封顶: "
                                                   f"resident={_res383:.1f}GB reserve={_r_reserve_gb:.1f}GB "
                                                   f"free={_free383:.1f}GB (大token分块防权重换页, 目标<=10.8)", flush=True)
+                                            _ff_oom_probe_log(f"v14.450 封顶: resident={_res383:.1f}GB "
+                                                              f"reserve={_r_reserve_gb:.1f}GB free={_free383:.1f}GB (目标<=10.8)")
                                         except Exception as _ecap450:
                                             print(f"[H3 Extender] v14.450 resident 封顶失败(可忽略, 走自适应): {_ecap450}")
                                     # 定档后再回收一次 cached 池并重测; 仍低于下限则醒目告警, 避免前向触发 GPU 复位。
@@ -10115,6 +10580,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                           f"resident={model.loaded_size()/1024**3:.1f}GB "
                                           f"free={_free383:.1f}GB (分块 {_tok383//1000}k tokens/块几何, "
                                           f"迭代 {_it383} 次)")
+                                    _ff_oom_probe_log(f"v14.383 定档: reserve={_r_reserve_gb:.1f}GB "
+                                                      f"resident={model.loaded_size()/1024**3:.1f}GB "
+                                                      f"free={_free383:.1f}GB ({_tok383//1000}k tokens, 迭代 {_it383})")
                                 except Exception as _e383:
                                     print(f"[H3 Extender] v14.383 二采自由显存闭环失败, 沿用 reserve="
                                           f"{_r_reserve_gb:.1f}GB: {_e383}")
@@ -10224,7 +10692,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                         else:
                                             _resv_old240 = float(locals().get('_r_reserve_gb', 5.5))
                                             _deficit240 = (_ws65 + 2.0) - _free65
-                                            _resv240 = min(14.0, _resv_old240 + _deficit240 + 0.5)
+                                            # free 充足(deficit<=0)时不降 reserve, 保留上方 cap450 封顶压下的
+                                            # resident 水位; 只有 free 不够 workspace(deficit>0)才抬 reserve 多卸 DiT。
+                                            _resv240 = min(14.0, _resv_old240 + max(0.0, _deficit240) + 0.5)
                                             try:
                                                 import gc as _gc240
                                                 _ff_unregister_model(model, label="二采-workspace-adaptive")
@@ -10262,7 +10732,19 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             # 线性下降. 算法移植自 MiniMaxH3 Director spatial_tiled_sampling.py (Apache-2.0).
             # 包装器对非 packed latent / 小尺寸自动回退全帧, 不破坏既有流程.
             _r_restore_tiles = None
-            if tiled_refine and refine_mem_mode != "global" and not _prog_enabled:
+            try:
+                print(f"[AMP-PROBE][10550] tiled_refine={tiled_refine} refine_mem_mode={refine_mem_mode!r} "
+                      f"_prog_enabled={_prog_enabled} tile_count={tile_count} overlap={tile_overlap} "
+                      f"_sp_tile_on={_sp_tile_on} sample_shape={getattr(samples, 'shape', None)}", flush=True)
+            except Exception as _pe10550:
+                print(f"[AMP-PROBE] 10550 probe err: {_pe10550}", flush=True)
+            # v14.591 (fix): refine_mem_mode 只是省显存策略标签(23453 归一化为纯
+            # "global"/"spatial"), 不再否决档内/归一化段显式 tiled_refine=True 的空间
+            # 分块定稿。探针实证: tiled_refine=True/tile_count=6/overlap=128/_prog=False
+            # 全部正确, 旧条件 `refine_mem_mode != "global"` 把 6+2 档显式分块误挡成整帧
+            # 直跑导致二采 OOM。global 全序列 dense 包装由 10894/10871 独立门控, 与
+            # 此处空间分块互斥、不叠加。包装器 wrap_sampler_spatial_tiles 不读 mem_mode。
+            if tiled_refine and not _prog_enabled:
                 try:
                     import os as _os_t, importlib.util as _ilu_t
                     _tiles_path = _os_t.path.join(_os_t.path.dirname(_os_t.path.abspath(__file__)), "bsai_h3_spatial_tiles.py")
@@ -10280,6 +10762,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             # 二采取不到, 且二采 callback=None 无法定位第 4 步固定 ~420s 的瓶颈.
             _r_cb_t0 = {"t": None}
             def _r_step_cb(step, x0, x, total):
+                # [DEBUG-DUMP][临时,验收后删] 二采 latent 统计落盘, 配合一采帧二分崩坏段
+                if os.environ.get("BSAI_H3_DEBUG_PREVIEW_DUMP"):
+                    try:
+                        _m56, _n56 = _ff_extract_members(x)
+                        if _m56:
+                            _v56 = _m56[0].detach().to(torch.float32)
+                            _nan56 = int(torch.isnan(_v56).sum())
+                            _dir56 = os.path.join(folder_paths.get_output_directory(), "debug_refine")
+                            os.makedirs(_dir56, exist_ok=True)
+                            _fn56 = os.path.join(_dir56, f"clip{clip_index}_rstep{step+1}of{total}.txt")
+                            with open(_fn56, "w") as _f56:
+                                _f56.write(f"step={step+1} total={total} shape={tuple(_v56.shape)} "
+                                           f"mean={float(_v56.mean()):.4f} std={float(_v56.std()):.4f} "
+                                           f"min={float(_v56.min()):.4f} max={float(_v56.max()):.4f} nan={_nan56}\n")
+                    except Exception:
+                        pass
                 try:
                     import time as _t56
                     _now56 = _t56.time()
@@ -10606,7 +11104,10 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             if _bsa_skip_vendor:
                 print(f"[H3 Extender] v14.445 chunked producer已装{_bsa_bp_cnt}个block_patch, "
                       f"跳过 vendor global 包装, 原生block直连sol_attn_chunked(不走vendor eligible门)")
-            if refine_mem_mode == "global" and not _skip_global_healthy and not _prog_enabled and not _bsa_skip_vendor:
+            # v14.592: B 兜底翻块(tiled_refine=True)走纯空间分块, 跳过 global
+            # 全序列 model 包装, 避免 global model 层包装与 spatial sampler 层
+            # 包装叠加(global 路径语义为"无空间分块")。
+            if refine_mem_mode == "global" and not _skip_global_healthy and not _prog_enabled and not _bsa_skip_vendor and not tiled_refine:
                 try:
                     import os as _os_g, importlib as _ilg
                     import sys as _sys_g
@@ -11624,6 +12125,25 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                         _r_restore_tiles()
                     except Exception:
                         pass
+                # v14.591: 卸 non-dynamic delegate 量化权重 + 断强引用, 防 OOM fallback
+                # 残留 ~9.1GB 跨 clip 累积挤压下一 clip 显存。
+                try:
+                    _ff_unload_refine_delegate(
+                        model,
+                        locals().get("_refine_model"), locals().get("_r_delegate_dyn"),
+                        label="OOM兜底")
+                except Exception:
+                    pass
+                _r_guider = None
+                _r_sampler = None
+                _r_latent = None
+                _r_sigmas = None
+                _r_step_cb = None
+                _r_delegate_dyn = None
+                try:
+                    _refine_model = model
+                except Exception:
+                    pass
         except Exception as _re:
             print(f"[H3 Extender] Refine 双采失败（回退主采样结果）: {_re}")
             import traceback
@@ -11637,6 +12157,25 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 import torch as _torch
                 import gc as _gc
                 _gc.collect()
+                # v14.591: 卸 non-dynamic delegate 量化权重 + 断 guider/sampler 强引用,
+                # 防 delegate 残留 ~9.1GB 跨 clip 累积挤压下一 clip 显存。
+                try:
+                    _ff_unload_refine_delegate(
+                        model,
+                        locals().get("_refine_model"), locals().get("_r_delegate_dyn"),
+                        label="通用异常兜底")
+                except Exception:
+                    pass
+                _r_guider = None
+                _r_sampler = None
+                _r_latent = None
+                _r_sigmas = None
+                _r_step_cb = None
+                _r_delegate_dyn = None
+                try:
+                    _refine_model = model
+                except Exception:
+                    pass
                 try:
                     # v2.120b (round3): 同 1942 崩溃链, unload_all_models() 对量化 DiT
                     # detach 时 .to(cpu) 原生崩溃; 改 for_dynamic=True 只卸非量化模型。
@@ -15809,7 +16348,7 @@ class BSAIH3FilmFactory:
                 "tooltip": "v14.445 Lip-audio subtitle sync (default OFF). ON = burn subtitles on the lip_voice speech timeline (VAD + per-character weighting + sentence edges snapped onto measured pauses), so each sentence appears when it is actually spoken and disappears on the pause. Text source: any clip card's Subtitle box (multi-line = whole film) / one line per card = per-clip alignment / otherwise the '…上屏字幕：' block in the global prompt. OFF = nothing is added and the subtitle track stays exactly as before (v2.140 static behaviour). Saved with the workflow.",
             },
         )
-        # v2.176 (2026-12-11): SUB AUTO —— 没写字幕时自动提词(默认开)。
+        # v2.176 (2026-12-11): SUB AUTO —— 没写字幕时自动提词(默认关)。
         # 同样追加在 optional 最末尾, 保持既有 widget index 不变。
         # ON = 卡片/提示词都没文案时, 从 lip_audio 人声跑 demucs+whisper 出 SRT 草稿
         #      (output/bsai_subtitles/extender_<节点号>.srt), 改这份 SRT 重跑即按它上屏;
@@ -15817,8 +16356,8 @@ class BSAIH3FilmFactory:
         optional["subtitle_auto_asr"] = (
             "BOOLEAN",
             {
-                "default": True,
-                "tooltip": "v2.176 SUB AUTO (default ON). When neither the clip cards nor the global prompt carry subtitle text, transcribe the lip_audio vocals (demucs vocal separation + whisper large-v3) into an editable SRT draft at output/bsai_subtitles/extender_<node>.srt, then burn it. Edit that SRT and re-render to use your text without running ASR again. OFF = no transcription; nothing is burned when no text was written. Env BSAI_H3_SUBTITLE_ASR=0 overrides everything.",
+                "default": False,
+                "tooltip": "v2.176 SUB AUTO (default OFF). When neither the clip cards nor the global prompt carry subtitle text, transcribe the lip_audio vocals (demucs vocal separation + whisper large-v3) into an editable SRT draft at output/bsai_subtitles/extender_<node>.srt, then burn it. Edit that SRT and re-render to use your text without running ASR again. OFF = no transcription; nothing is burned when no text was written. Env BSAI_H3_SUBTITLE_ASR=0 overrides everything.",
             },
         )
         # v2.179 (2026-12-11): Tela 档口型优先（默认关，只影响 Tela 三步双采档）。
@@ -16712,6 +17251,9 @@ class BSAIH3FilmFactory:
         # 不新增 widget（避免挤动既有 widget index）。
         _rp_pih3 = False
         _rp_pih3_dwd = False
+        # v2.194: 去油光只属于 pi-H3 两档。每轮分派先清掉, 免得上一轮 pi-H3 设的
+        # 环境变量泄漏到别的档(同一进程内多次运行会串)。
+        _deoil_env_prev = os.environ.pop("BSAI_H3_DEOIL", None)
         _rp_pih3_profile = str(os.environ.get("BSAI_H3_PIH3_PROFILE", "") or "1.5 / 4 steps")
         _rp_pih3_adapter = str(os.environ.get("BSAI_H3_PIH3_ADAPTER", "") or "")
         # v14.210: 默认管道 "Sol-H3 Self-Lift 双采 (默认)" 名字里就是 "双采",
@@ -16837,6 +17379,24 @@ class BSAIH3FilmFactory:
                 _rp_no_temp_chunk = True
                 _rp_pih3 = True
                 _rp_pih3_dwd = "DWD" in _rp_mode
+                # v2.194: 两条 pi-H3 档默认开去油光(皮肤蜡感/镜面反光)。这两档是
+                # 4 步蒸馏, 近景皮肤反光最容易堆成一片塑料白, 解码端做一次高光滚降
+                # + 微对比恢复是最省事且不改构图的解法。
+                #   BSAI_H3_DEOIL=0     -> 关闭
+                #   BSAI_H3_DEOIL=0.6   -> 轻
+                #   BSAI_H3_DEOIL=1.0   -> 默认(推荐)
+                #   BSAI_H3_DEOIL=1.4   -> 重(会明显变哑, 慎用)
+                if not str(os.environ.get("BSAI_H3_DEOIL", "")).strip():
+                    _deoil_prev = str(_deoil_env_prev or "").strip()
+                    os.environ["BSAI_H3_DEOIL"] = _deoil_prev or "1.0"
+                    if _deoil_prev:
+                        print(f"[H3 Extender] v2.194 去油光: 沿用 BSAI_H3_DEOIL={_deoil_prev}")
+                    else:
+                        print("[H3 Extender] v2.194 去油光: 默认开启 strength=1.00 "
+                              "(BSAI_H3_DEOIL=0 可关, 0.6 轻, 1.4 重)")
+                else:
+                    print(f"[H3 Extender] v2.194 去油光: 沿用环境变量 "
+                          f"BSAI_H3_DEOIL={os.environ['BSAI_H3_DEOIL']}")
                 try:
                     _pih3_rf_steps = int(os.environ.get("BSAI_H3_PIH3_REFINE_STEPS", "4"))
                 except Exception:
@@ -17601,7 +18161,7 @@ class BSAIH3FilmFactory:
                 _b62_whole = str(os.environ.get("BSAI_H3_6P2_WHOLEFRAME", "1")).strip() in ("1", "true", "on", "yes")
                 _refine_wholeframe = _b62_whole
                 tiled_refine = not _b62_whole
-                tile_count = 1 if _b62_whole else 4
+                tile_count = 1 if _b62_whole else 6
                 tile_overlap = 0 if _b62_whole else 128
                 globals()["_BSAI_6P2_TILE_FORCE"] = not _b62_whole
                 # v14.567 (2026-12-03): 参考工作流采样段只有 SplitSigmas + euler +
@@ -19334,6 +19894,14 @@ class BSAIH3FilmFactory:
                     _w_snap[_k] = str(_v)
             except Exception:
                 pass
+        # v2.196: pi-H3 两档是官方固定配方(4 步/euler/simple/12·3)，但 v2.192 的
+        # 钳制写在下面 19514 行、晚于这里的落盘 —— 工作流里残留的 steps=6 会被当成
+        # "该档预设"写回 pipeline_recipes.json，跑一次就污染成 6。这里在所有覆盖之后、
+        # 生成预设快照之前先钳一次，保证落盘与实跑同源。
+        if _rp_pih3:
+            steps, denoise = 4, 1.0
+            sampler_name, scheduler = "euler", "simple"
+            shift_video, shift_audio = 12.0, 3.0
         # v2.190: 锁定档(官方固定配方)的 widgets 必须记"实跑值", 不能记面板原值 ——
         # 否则探针/旧工作流带着 steps=8 / refine=0 发一次, 就把预设的参数栏基线写成
         # 8/0/0, 前端回填出来跟真跑的 4/4/0.25 不一致(实测踩过)。
@@ -19469,6 +20037,15 @@ class BSAIH3FilmFactory:
                         pass
         except Exception as _ove:
             print(f"[H3 Extender] v2.187 参数覆盖失败(按档位预设执行): {_ove}", flush=True)
+        # v2.192: pi-H3 两档是官方固定配方 —— 速度档(custom)、参数栏手改都不许把它们
+        # 改成 6 步/beta 之类。v2.187 的"改动已忽略"只打印告警，没把局部变量拉回来，
+        # 结果 EFFECTIVE-RECIPE 和下面落盘的配方里 steps 被写成 6（实测踩到：
+        # 跑一次探针就把 pi-H3 4步DWD 的 preset steps 从 4 污染成 6）。这里在所有
+        # 覆盖之后、权威打印之前强制回到档位常量，日志与落盘同源。
+        if _rp_pih3:
+            steps, denoise = 4, 1.0
+            sampler_name, scheduler = "euler", "simple"
+            shift_video, shift_audio = 12.0, 3.0
         # v14.279: 唯一权威配方日志 —— 打印在所有管道/速度档覆盖之后, 保证
         # "日志声明 == 实际实跑", 不再出现渲染管道档声明 12/6 实跑 8/4 的分歧。
         print(f"[H3 Extender] v14.279 EFFECTIVE-RECIPE: pipeline={_rp_mode or '(none)'} "
@@ -20688,8 +21265,8 @@ class BSAIH3FilmFactory:
                             # v2.175: 没文案时的自动提词草稿按这个 key 定位
                             # output/bsai_subtitles/extender_<owner>.srt
                             asr_key="extender_%s" % owner,
-                            # v2.176: SUB AUTO 按钮 (后端 widget subtitle_auto_asr, 默认开)
-                            asr_enable=bool(kwargs.get("subtitle_auto_asr", True)),
+                            # v2.176: SUB AUTO 按钮 (后端 widget subtitle_auto_asr, 默认关)
+                            asr_enable=bool(kwargs.get("subtitle_auto_asr", False)),
                         )
                     else:
                         print("[H3 Subtitle] v14.445 口播字幕轴同步: 开关关闭 → 不叠加任何字幕")
@@ -23109,6 +23686,7 @@ class BSAIH3FilmFactory:
                     refine_sampler=refine_sampler,
                     refine_sigmas=refine_sigmas,
                     vae=vae,
+                    audio_vae=audio_vae,
                 ))
             except comfy.model_management.InterruptProcessingException:
                 _send_extender_progress(
