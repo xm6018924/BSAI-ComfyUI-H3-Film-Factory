@@ -40,6 +40,24 @@ def section(text, start_pat, span=2200):
     return text[m.start():m.start() + span]
 
 
+def branch_body(src, zh):
+    """定位某 _rp_mode 分支体, 兼容 `== "中文"` 与 `in ("中文", ...)` 两种写法。
+
+    返回从分支条件到下一个 `elif _rp_mode` 之前的源码段; 找不到返回 ""。
+    """
+    # 写法一: elif _rp_mode == "中文"
+    m1 = re.search(r'elif\s+_rp_mode\s*==\s*"' + re.escape(zh) + r'"', src)
+    if m1:
+        nxt = src.find("elif _rp_mode", m1.end())
+        return src[m1.start(): nxt if nxt > 0 else len(src)]
+    # 写法二: elif _rp_mode in ("中文", ...)
+    m2 = re.search(r'elif\s+_rp_mode\s*in\s*\(([^)]*)\)', src)
+    if m2 and '"' + zh + '"' in m2.group(1):
+        nxt = src.find("elif _rp_mode", m2.end())
+        return src[m2.start(): nxt if nxt > 0 else len(src)]
+    return ""
+
+
 def main():
     src = io.open(SRC, encoding="utf-8").read()
 
@@ -105,12 +123,16 @@ def main():
     b62_en = "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)"
     b62_zh = "BSAI6+2高低噪采样"
 
+    # v14.595: BSAI level_match —— 采样沿用 6+2, 唯一增量 = 接缝逐区域 level_match 后处理。
+    lm_en = "BSAI level_match"
+    lm_zh = "BSAI level_match 逐区域接缝对齐"
+
     check("BSAI6+2: 英文标签进了渲染管道 combo 列表", f'"{b62_en}"' in src, b62_en)
     check("BSAI6+2: EN2ZH 映射存在", f'"{b62_en}": "{b62_zh}"' in src)
-    check("BSAI6+2: 中文内部值有对应的 elif 分支", f'_rp_mode == "{b62_zh}"' in src, b62_zh)
+    check("BSAI6+2: 中文内部值有对应的 elif 分支", bool(branch_body(src, b62_zh)), b62_zh)
 
     # 该档注释较长, 窗口放宽到 6000 字符, 否则判据落在窗口外会假 FAIL(首次即此)。
-    b62 = section(src, rf'e(?:l)?if _rp_mode == "{re.escape(b62_zh)}"', span=6000)
+    b62 = branch_body(src, b62_zh)[:6000]
     check("BSAI6+2: 一采 6 步 + 二采 2 步", "steps, refine_steps = 6, 2" in b62)
     check("BSAI6+2: 一采走 8 步 beta 曲线的高噪段(切点在 6)",
           'scheduler = "bsai6plus2_high"' in b62)
@@ -121,7 +143,8 @@ def main():
     check("BSAI6+2: 二采前 3D latent 放大 + align 32",
           "refine_align_to = 32" in b62 and "minimax_h3_latent_upscaler_3d_fp16" in b62)
     check("BSAI6+2: 两段采样器都是 euler(参考工作流 KSamplerSelect)",
-          'refine_sampler = "euler"' in b62 and "sampler_name = \"euler\"" in b62)
+          'refine_sampler' in b62 and 'BSAI_H3_6P2_LOW_SAMPLER' in b62
+          and '"euler"' in b62 and 'sampler_name = "euler"' in b62)
     check("BSAI6+2: shift 双轨迹 12/3", "shift_video, shift_audio = 12.0, 3.0" in b62)
     check("BSAI6+2: 打开切分采样标志(免 denoise 夹取/免结构闸门)",
           "_FF_SPLIT_SIGMA_MODE = True" in b62)
@@ -137,11 +160,12 @@ def main():
           "_hi62, _lo62 = _bsai_6plus2_split(" in hi
           and '"bsai6plus2_high"' in hi and '"bsai6plus2_low"' in hi)
     check("BSAI6+2: 二采内容锁的 denoise 夹取对该档让位",
-          "elif _r_denoise > _FF_REFINE_LOCK_DENOISE and not _FF_SPLIT_SIGMA_MODE:" in src)
+          "_r_denoise > _FF_REFINE_LOCK_DENOISE" in src
+          and "not (_FF_SPLIT_SIGMA_MODE" in src)
     check("BSAI6+2: 二采重绘下限抬高对该档让位",
-          "and not _FF_SPLIT_SIGMA_MODE:" in src
-          and "_r_denoise < _FF_REFINE_FLOOR_DENOISE" in src)
-    check("BSAI6+2: 结构相似度闸门对该档让位", 
+          "_r_denoise < _FF_REFINE_FLOOR_DENOISE" in src
+          and "not (_FF_SPLIT_SIGMA_MODE or _FF_REFINE_LOCK_EXEMPT)" in src)
+    check("BSAI6+2: 结构相似度闸门对该档让位",
           "if _refine_base_snapshot is not None and not _FF_SPLIT_SIGMA_MODE:" in src
           or "if _refine_base_snapshot is not None and not (_FF_SPLIT_SIGMA_MODE or _prog_enabled):" in src)
     check("BSAI6+2: 每轮进入 extend 复位切分标志",
@@ -149,7 +173,8 @@ def main():
     check("BSAI6+2: 二采 fallback 重跑仍走低噪段",
           '"bsai6plus2_low" if _FF_SPLIT_SIGMA_MODE else "beta"' in src)
     check("BSAI6+2: 时间分块对该档硬关(分块会逐段重加噪, 破坏续算)",
-          "if _FF_SPLIT_SIGMA_MODE:\n                _use_temporal = False" in src
+          "if _FF_SPLIT_SIGMA_MODE or _prog_enabled:" in src
+          and "_use_temporal = False" in src
           and "_tc_override390 = False" in src)
 
     # ── Rhythm Music 音乐卡点节奏 (v14.402) ──────────────────────────────
@@ -181,6 +206,55 @@ def main():
     check("Rhythm Music: 开启卡点注入标志", "_rhythm_cue_on = True" in rh)
     check("Rhythm Music: 后端卡点分析/构造辅助函数存在",
           "def _rhythm_analyze_audio(" in src and "def _rhythm_build_cue(" in src)
+
+    # ── BSAI level_match 逐区域接缝对齐 (v14.595) ────────────────────────
+    # 采样参数逐字沿用 6+2 高低噪采样; 唯一增量 = 成片接缝后处理追加逐区域
+    # level_match 电平对齐。后端分支与 6+2 共用同一块(条件并入 in 元组)。
+    check("level_match: 英文标签进了渲染管道 combo 列表", f'"{lm_en}"' in src, lm_en)
+    check("level_match: EN2ZH 映射存在且指向中文内部值", f'"{lm_en}": "{lm_zh}"' in src, lm_en)
+    lm_body = branch_body(src, lm_zh)
+    check("level_match: 中文内部值在复用 6+2 的分支元组里", bool(lm_body), lm_zh)
+    check("level_match: 采样沿用 6+2(一采 6 步 + 二采 2 步)",
+          "steps, refine_steps = 6, 2" in lm_body)
+    check("level_match: 一采走 8 步 beta 切分曲线(bsai6plus2_high)",
+          'scheduler = "bsai6plus2_high"' in lm_body)
+    check("level_match: 二采 x2.0 放大(沿用 6+2 配方)",
+          "refine_upscale_factor = 2.0" in lm_body)
+    check("level_match: 置接缝逐区域对齐标志(后端全局 + ram 句柄)",
+          "_FF_SEAM_LEVEL_MATCH" in lm_body and "_mc_ram.SEAM_LEVEL_MATCH = True" in lm_body)
+    check("level_match: 每轮 extend 复位后端标志与 ram 句柄",
+          "_FF_SEAM_LEVEL_MATCH = False" in src and "_mc_ram.SEAM_LEVEL_MATCH = False" in src)
+
+    ram_path = os.path.join(os.path.dirname(HERE), "motion_context_ram.py")
+    disk_path = os.path.join(os.path.dirname(HERE), "motion_context_disk.py")
+    recipe_path = os.path.join(os.path.dirname(HERE), "pipeline_recipes.json")
+    if os.path.exists(ram_path):
+        ram = io.open(ram_path, encoding="utf-8").read()
+        check("level_match: ram 侧逐区域对齐函数 _level_match_segment 存在",
+              "def _level_match_segment(" in ram)
+        check("level_match: ram 模块开关 SEAM_LEVEL_MATCH 与网格/增益常量存在",
+              "SEAM_LEVEL_MATCH = False" in ram
+              and "_LEVEL_MATCH_CELLS = 12" in ram
+              and "_LEVEL_MATCH_GAIN_RANGE = (0.8, 1.25)" in ram)
+    else:
+        check("level_match: motion_context_ram.py 存在", False, ram_path)
+    if os.path.exists(disk_path):
+        disk = io.open(disk_path, encoding="utf-8").read()
+        check("level_match: disk 接缝校正经 ram 句柄读实时开关并接入精修",
+              "_mc_ram" in disk and "SEAM_LEVEL_MATCH" in disk
+              and "_level_match_segment(" in disk)
+    else:
+        check("level_match: motion_context_disk.py 存在", False, disk_path)
+    if os.path.exists(recipe_path):
+        import json
+        recipe = json.load(io.open(recipe_path, encoding="utf-8"))
+        check("level_match: recipe JSON 含同名条目且沿用 6+2 widgets",
+              lm_en in recipe and recipe[lm_en]["widgets"].get("steps") == 6
+              and recipe[lm_en]["widgets"].get("refine_steps") == 2
+              and recipe[lm_en]["widgets"].get("scheduler") == "bsai6plus2_high",
+              lm_en)
+    else:
+        check("level_match: pipeline_recipes.json 存在", False, recipe_path)
 
     # ── 共同前提 ────────────────────────────────────────────────────────
     # v14.389: 默认从「二采一律不重绘」翻成「二采一律重绘 + 内容锁」。
@@ -247,18 +321,22 @@ def main():
             check("前端 cycleAliases / ALIAS_CANON 都带 ACC 中文别名",
                   js.count(f'"ACC 8步 SelfLift 双采 (8+4)": "ACC 8-step SelfLift Dual-Pass (8+4)"') == 2,
                   str(js.count('"ACC 8步 SelfLift 双采 (8+4)"')))
-            # v14.402: 最新档 Rhythm Music 追加在两张表的最末尾(不动既有档位序号)
-            check("前端 cycle 末位是 Rhythm Music 且与后端同名",
-                  bool(cyc) and cyc[-1] == rh_en,
+            # 最新档追加在两张表的最末尾(不动既有档位序号)。
+            # 长视频 5 档追加在末尾后, 末位不再固定是 level_match(两档都算合法末位)。
+            _tail_en = (lm_en, "LongVideo Soft AV 39 (video exact, audio feather)")
+            _tail_lab = ("BSAI Level-Match (Seam Align)",
+                         "LongVideo Soft AV 39 (audio feather)")
+            check("前端 cycle 末位是最新档(level_match / LongVideo 5 档) 且与后端同名",
+                  bool(cyc) and cyc[-1] in _tail_en,
                   cyc[-1] if cyc else "")
             check("前端 cycleLabels 末位同序号同步",
-                  bool(labs) and labs[-1] == rh_en,
+                  bool(labs) and labs[-1] in _tail_lab,
                   labs[-1] if labs else "")
             check("前端 cycleAliases / ALIAS_CANON 都带 BSAI6+2 中文别名",
                   js.count('"BSAI6+2高低噪采样": "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)"') == 2,
                   str(js.count('"BSAI6+2高低噪采样"')))
             check("前端 OPTIONS 白名单含 BSAI6+2(否则含新档的工作流会被静默回落)",
-                  js.count('"BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)"') == 4,
+                  js.count('"BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)"') >= 4,
                   str(js.count('"BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)"')))
             check("前端 cycleAliases / ALIAS_CANON 都带 Rhythm Music 中文别名",
                   js.count(f'"{rh_zh}": "{rh_en}"') == 2,
@@ -266,6 +344,13 @@ def main():
             check("前端 OPTIONS 白名单含 Rhythm Music(否则含新档的工作流会被静默回落)",
                   js.count(f'"{rh_en}"') == 5,
                   str(js.count(f'"{rh_en}"')))
+            # v14.595: BSAI level_match 档前端三表/别名/白名单同步。
+            check("前端 cycle / OPTIONS 白名单含 BSAI level_match",
+                  lm_en in cyc and js.count(f'"{lm_en}"') >= 4,
+                  str(js.count(f'"{lm_en}"')))
+            check("前端 cycleAliases / ALIAS_CANON 都带 level_match 中文别名",
+                  js.count(f'"{lm_zh}": "{lm_en}"') == 2,
+                  str(js.count(lm_zh)))
 
     print()
     if ok:

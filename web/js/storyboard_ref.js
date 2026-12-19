@@ -30,6 +30,10 @@ const MAX_CLIPS = 512;
 // 旧版 BSAI 分镜格式（[分镜N]：...）与后端 official_prompt._convert_legacy_storyboard_format 对齐
 const LEGACY_SHOT_RE = /^[ \t]*\[分镜[ \t]*(\d+)\][ \t]*[：:]?/gm;
 const LEGACY_TAIL_RE = /^[ \t]*\[自检结果\]/m;
+// v2.197 一镜到底对口型MV 格式（[段1]：场景-动作（人声时刻））—— 一段 = 一条 shot。
+// 行首锚定 + 段号必须是数字，所以 [段间 Motion Context] / [段首承接] 不算段标记。
+// 与后端 official_prompt._convert_segment_block_format 对齐。
+const SEGMENT_BLOCK_RE = /^[ \t]*(?:#{1,6}[ \t]*)?[\[【][ \t]*(?:分镜|段|Segment|Seg)[ \t]*(\d+)[ \t]*[\]】][ \t]*[：:]?/gm;
 const GLOBAL_CARD_KEY = "__global__";
 
 const C = {
@@ -102,7 +106,7 @@ function recommendedDurationSeconds(text) {
     const lines = detail.split("\n").map((line) => line.trim());
     const matches = [];
     for (let i = 0; i < lines.length; i++) {
-        const match = /^\[Recommended duration\]:[ \t]*(\d+)[ \t]+seconds?$/i.exec(lines[i]);
+        const match = /^\[Recommended duration\]:[ \t]*(\d+(?:\.\d+)?)[ \t]+seconds?$/i.exec(lines[i]);
         if (match) matches.push({ index: i, seconds: Number(match[1]) });
     }
     const metadataLines = lines.filter((line) => line.toLowerCase().includes("[recommended duration]"));
@@ -199,14 +203,106 @@ function legacySceneSnippet(text) {
     return snippet.length > 90 ? snippet.slice(0, 88) + "…" : snippet;
 }
 
+// --- v2.197 「[段N]」一镜到底对口型MV 格式：与后端 _convert_segment_block_format 对应 ---
+// 第一个 [段N] 之前 = 全局提示词（整体风格 / 一镜到底总纲 / 运镜与接缝总表 / H3 管线参数 /
+// 角色档案 / 道具档案 / 人声分布总表），每个 [段N] 之后到下一个段标记 = 一条 shot。
+// 制作表（总表/管线参数/人声分布）只服务排产，不进提示词：与 web/extender.js 的
+// h3StripAuxSections 同一套口径，保证看板里的全局卡 = 实际发给模型的全局提示词。
+// v2.199: 真一镜版把这张表写成 [行走路线总表]（也可能简写成 [行走路线]），
+// 关键词表与 web/extender.js 的 H3_AUX_SECTION_KEYS 必须逐字同口径。
+const AUX_SECTION_KEYS = ["总表", "管线参数", "人声分布", "运镜与接缝", "行走路线"];
+
+function stripAuxSections(text) {
+    const src = String(text == null ? "" : text);
+    if (!src.trim()) return "";
+    const titleRe = /^[ \t]*[\[【]\s*([^\[\]【】\n]{0,30}?)\s*[\]】]/;
+    const out = [];
+    let skipping = false;
+    for (const ln of src.split(/\r?\n/)) {
+        const m = titleRe.exec(ln);
+        if (m) {
+            skipping = AUX_SECTION_KEYS.some((k) => m[1].indexOf(k) >= 0);
+            if (skipping) continue;
+        } else if (skipping) {
+            continue;
+        }
+        out.push(ln);
+    }
+    return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function splitSegmentBlocks(raw) {
+    const marks = [...String(raw || "").matchAll(SEGMENT_BLOCK_RE)];
+    if (!marks.length) return null;
+    const prefixText = raw.slice(0, marks[0].index);
+    const blocks = marks.map((mark, i) => {
+        const start = mark.index + mark[0].length;
+        const end = marks[i + 1] ? marks[i + 1].index : raw.length;
+        return { num: Number(mark[1]), text: raw.slice(start, end).trim() };
+    });
+    return { globalText: stripAuxSections(prefixText), blocks };
+}
+
+// 段内最后一个 "A-B秒" 区间的末值 = 本段时长（0-3/3-6/6-9/9-12秒 → 12；尾段 4-5.1秒 → 5.1）。
+// 段正文里的拍内节拍就是靠这条读出来的，别改成"第一个区间"或"最大区间"。
+function segmentBlockSeconds(text) {
+    const re = /(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec)/gi;
+    let last = null;
+    let match;
+    while ((match = re.exec(String(text || ""))) !== null) last = match;
+    return last ? Number(last[2]) : null;
+}
+
+// 段标题行取场景名：[段1]：雪夜赛博街区-起步（【演唱中】·人声0:00.1起） → 雪夜赛博街区-起步
+function segmentBlockScene(text) {
+    const first = String(text || "").split("\n").map((l) => l.trim()).find((l) => l.length > 0) || "";
+    let scene = first.replace(/^[\s：:、\-—]+/, "");
+    scene = scene.replace(/[（(][^）)]*[）)]/g, " ").replace(/[【\[][^】\]]*[】\]]/g, " ");
+    scene = scene.replace(/\s{2,}/g, " ").trim();
+    return scene.length > 90 ? scene.slice(0, 88) + "…" : scene;
+}
+
+function parseSegmentBlockClips(blocks, videoDurationSec, fallbackFrames) {
+    return blocks.map((block, i) => {
+        const num = block.num || i + 1;
+        const scene = segmentBlockScene(block.text);
+        let durationSec = segmentBlockSeconds(block.text);
+        if (durationSec == null) durationSec = recommendedDurationSeconds(block.text);
+        if (durationSec == null) durationSec = maxExplicitDurationSeconds(block.text);
+        if (durationSec == null) {
+            durationSec = blocks.length === 1 && Number(videoDurationSec) > 0
+                ? Number(videoDurationSec)
+                : Number(fallbackFrames) / 24;
+        }
+        return {
+            num,
+            label: `[段${num}]${scene ? " " + scene : ""}`,
+            rawLabel: `[段${num}]`,
+            text: block.text,
+            startSec: 0,
+            sec: durationSec,
+            overLimit: durationSec > MAX_CLIP_DURATION_SECONDS,
+            frames: secondsToFrames(durationSec),
+            assets: collectReferences(block.text),
+            segmentBlock: true,
+        };
+    });
+}
+
 function parseStoryboard(text, videoDurationSec = 0, fallbackFrames = 124, markerTemplate = DEFAULT_SEGMENT_MARKER) {
     if (!text) return null;
     const raw = String(text).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
     try {
         const { regex: headerRe, hasNumber } = makeMarkerRegex(markerTemplate);
         const headers = [...raw.matchAll(headerRe)];
-        // 没有任何 ===== prompt_N ===== 标记、但存在 [分镜N] 旧版标记时，按旧版格式切分
+        // 没有任何 ===== prompt_N ===== 标记时，先认 [段N] 一镜到底格式，再回到 [分镜N] 旧版格式
         if (!headers.length) {
+            const segmentBlock = splitSegmentBlocks(raw);
+            if (segmentBlock && segmentBlock.blocks.length) {
+                if (segmentBlock.blocks.length > MAX_CLIPS) throw new Error(`More than the ${MAX_CLIPS} segment limit.`);
+                const clips = parseSegmentBlockClips(segmentBlock.blocks, videoDurationSec, fallbackFrames);
+                return { globalText: segmentBlock.globalText, clips, segmentBlock: true };
+            }
             const legacy = splitLegacyStoryboard(raw);
             if (legacy && legacy.blocks.length) {
                 if (legacy.blocks.length > MAX_CLIPS) throw new Error(`More than the ${MAX_CLIPS} segment limit.`);
@@ -768,6 +864,7 @@ function renderBoard(viewer) {
         const globalText = parsed?.globalText || "";
         total.textContent = `${clips.length} shot prompt(s) · ${totalSeconds.toFixed(2)}s total`
             + (globalText ? " · 1 global prompt segment" : "")
+            + (parsed?.segmentBlock ? " · [段N] one-shot segment format" : "")
             + (parsed?.legacy ? " · [Shot N] legacy format" : "");
         const button = el("button", {
             padding: "5px 10px", border: "1px solid #45484f", borderRadius: "4px", cursor: "pointer",

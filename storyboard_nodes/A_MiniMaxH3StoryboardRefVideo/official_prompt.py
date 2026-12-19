@@ -62,7 +62,21 @@ _NAMED_SOURCE_IMAGE_RE = re.compile(
     r"[\w\u3400-\u9fff·.-]+@(?:图|img)\s*(\d+)", re.IGNORECASE
 )
 _RECOMMENDED_DURATION_RE = re.compile(
-    r"^\[Recommended duration\]:[ \t]*(\d+)[ \t]+seconds?[ \t]*$",
+    r"^\[Recommended duration\]:[ \t]*(\d+(?:\.\d+)?)[ \t]+seconds?[ \t]*$",
+    re.IGNORECASE,
+)
+
+# v2.197 「[段N]」一镜到底对口型MV 格式：行首锚定 + 段号必须是数字，
+# 所以 [段间 Motion Context] / [段首承接] 这类承接行不算段标记。
+_SEGMENT_BLOCK_RE = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]*)?[\[【][ \t]*(?:分镜|段|Segment|Seg)[ \t]*(\d+)[ \t]*[\]】]"
+)
+_SEGMENT_BLOCK_STRIP_RE = re.compile(
+    r"^[ \t]*[\[【][ \t]*(?:分镜|段|Segment|Seg)[ \t]*\d+[ \t]*[\]】][ \t]*[：:]?[ \t]*"
+)
+# 段内最后一个 "A-B秒" 区间的末值就是本段时长（0-3/3-6/6-9/9-12秒 → 12；尾段 4-5.1秒 → 5.1）
+_SEGMENT_RANGE_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec)",
     re.IGNORECASE,
 )
 
@@ -171,12 +185,99 @@ def _parse_legacy_subject_definitions(opening):
     return defs
 
 
+def _segment_block_seconds(text):
+    """段正文里最后一个 "A-B秒" 区间的末值；读不到返回 None。"""
+    last = None
+    for match in _SEGMENT_RANGE_RE.finditer(str(text or "")):
+        last = match
+    return float(last.group(2)) if last else None
+
+
+def _format_seconds(value):
+    """12.0 -> '12'，5.1 -> '5.1'（写进 [Recommended duration] 行）。"""
+    return ("%.3f" % float(value)).rstrip("0").rstrip(".")
+
+
+def _segment_style_text(opening):
+    """取 [整体风格] 一段话（没有就退 [一镜到底总纲]），只到本节结束，不把后面的施工表拖进来。"""
+    for key in ("整体风格", "一镜到底总纲", "统一运镜"):
+        match = re.search(
+            r"[\[【][ \t]*" + key + r"[ \t]*[\]】][：:][ \t]*"
+            r"(.+?)(?:\n[ \t]*\n|\n[ \t]*[\[【]|\Z)",
+            opening, re.DOTALL,
+        )
+        if match:
+            text = " ".join(match.group(1).split())
+            return text[:150] + "..." if len(text) > 150 else text
+    return ""
+
+
+def _convert_segment_block_format(text):
+    """v2.197: 把「[段N]」一镜到底对口型MV 脚本转成官方六段提示词。
+
+    与 [分镜N] 旧格式的区别只有两处，其余逐字沿用：
+      * 段标记是 [段N]/【段N】/Segment N（行首锚定，段号必须是数字）；
+      * 每段时长取自该段自己的 "A-B秒" 区间末值（12 段 12 秒、尾段 5.1 秒那种），
+        不再统一写死 12 秒 —— 尾段短一截是这个格式的正常形态。
+    不是「[段N]」格式时返回 None，调用方继续走 [分镜N] 旧路径（行为不变）。
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    marks = list(_SEGMENT_BLOCK_RE.finditer(raw))
+    if not marks:
+        return None
+
+    opening = raw[:marks[0].start()]
+    subject_defs = _parse_legacy_subject_definitions(opening)
+    style_text = _segment_style_text(opening)
+
+    segments = []
+    for i, match in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(raw)
+        block = raw[match.start():end].strip()
+        body = _SEGMENT_BLOCK_STRIP_RE.sub("", block, count=1).strip()
+
+        used_ids = sorted(set(m.group(1) for m in _SOURCE_IMAGE_RE.finditer(body)), key=int)
+        seg_defs = [subject_defs[nid] for nid in used_ids if nid in subject_defs]
+        duration_sec = _segment_block_seconds(body) or 12.0
+
+        lines = []
+        lines.append("subject_definitions:")
+        lines.extend(seg_defs or ["N/A"])
+        lines.append("")
+        lines.append("summary:")
+        lines.append(f"[reference generation + audio reference] {style_text}".rstrip())
+        lines.append("")
+        lines.append("retention_analysis:")
+        lines.append("N/A")
+        lines.append("")
+        lines.append("detailed_description:")
+        lines.append(f"[Recommended duration]: {_format_seconds(duration_sec)} seconds")
+        lines.append(style_text)
+        lines.append("")
+        lines.append(f"[Shot 1] {body}")
+        lines.append("")
+        lines.append("overall_soundscape:")
+        lines.append("N/A")
+        lines.append("")
+        lines.append("non_diegetic_music:")
+        lines.append("N/A")
+        segments.append("\n".join(lines))
+
+    return "\n\n".join(
+        f"===== prompt_{idx + 1} =====\n{seg}" for idx, seg in enumerate(segments)
+    )
+
+
 def _convert_legacy_storyboard_format(text):
     """Convert legacy [分镜N] BSAI H3 Film Factory format to official six-section prompt."""
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     # 已经是官方分段格式（含 ===== prompt_N ===== 行）时原样返回，绝不走旧格式转换。
     if _PROMPT_MARKER_LINE_RE.search(raw):
         return raw
+    # v2.197: [段N] 一镜到底格式优先（每段自带时长），不是该格式时返回 None
+    segment_converted = _convert_segment_block_format(raw)
+    if segment_converted is not None:
+        return segment_converted
     # 旧格式只由 [分镜N] 触发；[Shot N] 是官方六段格式内部的镜头标记，
     # 不能当作旧格式分隔符，否则按 [分镜N] 切块会切出 0 段、返回空串
     # （上游表现为 OfficialPromptError: 官方参考生提示词为空）。

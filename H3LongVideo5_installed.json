@@ -1,0 +1,63 @@
+{
+  "package": "H3LongVideo5",
+  "version": "v1",
+  "applied_at": "2026-12-18 19:13:03",
+  "target": "C:\\BSAI\\ComfyUI-BSAI_pro_v44\\ComfyUI\\custom_nodes\\BSAI-ComfyUI-H3-Film-Factory",
+  "backup": "",
+  "tiers": [
+    {
+      "en": "LongVideo Inherit Chain (latent carry 22f)",
+      "zh": "长视频·继承链路（latent 直承）",
+      "mode": "inherit",
+      "ctx": "22",
+      "actx": 24
+    },
+    {
+      "en": "LongVideo Visual Cut (0f, chain reset)",
+      "zh": "长视频·视觉切换（0帧换场）",
+      "mode": "cut",
+      "ctx": "0",
+      "actx": 0
+    },
+    {
+      "en": "LongVideo Guide 22 (camera change)",
+      "zh": "长视频·引导22帧（换机位）",
+      "mode": "guide22",
+      "ctx": "22",
+      "actx": 0
+    },
+    {
+      "en": "LongVideo Hard AV 39 (locked A/V seam)",
+      "zh": "长视频·硬衔接39帧（锁音画）",
+      "mode": "hard_av",
+      "ctx": "39",
+      "actx": 39
+    },
+    {
+      "en": "LongVideo Soft AV 39 (video exact, audio feather)",
+      "zh": "长视频·软衔接39帧（画面锁死·音频羽化）",
+      "mode": "soft_av",
+      "ctx": "39",
+      "actx": 39
+    }
+  ],
+  "groups": [],
+  "skipped": [
+    "import: 已存在",
+    "enum: 已存在",
+    "en2zh: 已存在",
+    "branch: 已存在",
+    "reset: 已存在",
+    "cut_ctx: 已存在",
+    "nolock: 已存在",
+    "tailcache: 已存在",
+    "maskhook: 已存在",
+    "recipes_last: 已存在",
+    "js.cycle: 已存在",
+    "js.cycleLabels: 已存在",
+    "js.tints: 已存在",
+    "js.cycleAliases: 已存在",
+    "js.OPTIONS: 已存在",
+    "js.ALIAS_CANON: 已存在"
+  ]
+}

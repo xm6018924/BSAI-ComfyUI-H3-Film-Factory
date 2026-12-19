@@ -7,6 +7,138 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.202 长视频 5 档：跨段续接的 5 种边界策略（2026-12-18）
+
+**为什么**：电影工厂一直是「按 12 秒 CLIP 逐段渲染 + 段间靠 latent 尾锁拼接」，段与段的接缝只有一种处理方式（继承）。参考 BV1SCUezDEj3 的 5 种续接语义后，把「边界怎么接」抽成可选策略：换场要能整链复位、换机位要能只给引导不给锁、要出对白/演唱长镜头时要能锁住音画接缝、而要绝对无痕时得让画面锁死只羽化音频。
+
+**改成什么**：`render_pipeline` 末尾追加 5 档（54 → 59 档，既有档位序号一个不动）：
+
+| 档位（英文规范值） | 内部模式 | 段头锁 | context / audio ctx |
+|---|---|---|---|
+| `LongVideo Inherit Chain (latent carry 22f)` | `inherit` | 锁 22 帧（6 行） | `22` / `24` |
+| `LongVideo Visual Cut (0f, chain reset)` | `cut` | 不锁、整链复位（切场） | `0` / `0` |
+| `LongVideo Guide 22 (camera change)` | `guide22` | 不锁，只给 22 帧引导（换机位） | `22` / `0` |
+| `LongVideo Hard AV 39 (locked A/V seam)` | `hard_av` | 锁 39 帧（11 行 / 62 audio tick） | `39` / `39` |
+| `LongVideo Soft AV 39 (video exact, audio feather)` | `soft_av` | 画面锁 39 帧、音频前 54 tick 锁 0、末 8 tick 半余弦羽化到 1 | `39` / `39` |
+
+采样基线**五档共用 6+2**（1 采 6 步 / 2 采 2 步，`bsai6plus2_high` + euler + shift 12/3 + x2.0 align32 + 二采整帧 + TST 关），与《BSAI第084期 PrefixStream 潜空间接力 V3》预设1 逐项一致；5 档只改「边界怎么接」，不改采样与时长。
+
+**配套改动**
+
+- 新增 `bsai_h3_longvideo.py`：模式/合法长度表（AV 前缀只允许 39/90/141/192/243）、`rows_for_frames`（1 行 = 3.4 帧）、`override_masks()`（段头 video/audio 掩码按模式改写）、`banner()`、`env_mode()`（`BSAI_H3_LONGVIDEO_MODE` 可强制指定）。
+- `extender.py`：引擎导入、枚举/EN2ZH、分支体、每轮复位（模块级默认 + `extend` 内复位）、切场跳过 motion context、切场/引导跳过段头尾锁、切场不写二采锁尾缓存、掩码钩子接在 `noise_mask(_mv,_ma)` 之前。
+- `web/extender.js`：`cycle` / `cycleLabels` / `cycleAliases` / `ALIAS_CANON` / `OPTIONS` 五表同步；顺手把历史遗留的 tints 色带表补到与 cycle 等长（原先短 13 条，末段档位 `color` 是 `undefined`）。
+- 新增自检 `tools/check_long_video_boundary.py`（A 换算 / B 掩码数值 / C 接线 / D 预设1 对齐，共 60+ 条）；`tools/check_pipeline_recipes.py` 的「末位必是 level_match」两条断言放宽为「level_match 或 LongVideo 5 档」。
+
+**验证**：`check_long_video_boundary` 全绿、`check_pipeline_recipes` / `check_quickbar_enum_sync` / `check_frontend_guard` 全绿；其余既有自检的失败项与升级前快照逐条一致（历史遗留，非本次引入）。
+
+**回退**：`docs/upgrade/H3LongVideo5_v1/apply_upgrade.py --rollback <备份zip>`。
+
+### v2.201 `[分镜N]` 并入段族：分镜=段别名（2026-12-18）
+
+**为什么**：一镜到底枪战脚本改用 `[分镜N]` 书写（术语与看板卡片统一）。旧版段标记只认 `【段N】/Segment N`，`[分镜N]` 会掉进 v1 legacy 分支，走不到一镜到底那条链路（段首时长、官方六段提示词、接缝注入都不生效），前后端口径会分裂。
+
+**改成什么**：段标记正则统一加 `分镜` 别名，`段` 与 `分镜` 从此完全等价——
+
+- `storyboard_nodes/A_MiniMaxH3StoryboardDuration/node.py`：`_SEGMENT_BLOCK_RE` 加 `分镜`；
+- `storyboard_nodes/A_MiniMaxH3StoryboardRefVideo/official_prompt.py`：`_SEGMENT_BLOCK_RE` + `_SEGMENT_BLOCK_STRIP_RE` 加 `分镜`；
+- `web/extender.js`（两处 `h3SplitSource` / 段标记扫描）、`web/js/storyboard_ref.js`（`SEGMENT_BLOCK_RE`）同上。
+
+旧脚本零影响：`[段N]`/`【段N】`/`Segment N`/`[Shot N]` 全部照旧；只是 `[分镜N]` 的 `version` 从 1 变成 3（extender 内无 `.version` 消费者，纯标签）。`tools/check_storyboard_formats.py` 的期望值同步更新，并补 `[Shot N]` 旧分支用例。
+
+### v2.200 真机复现：卡片名不跟脚本刷新 + 分片停在 6 张 + 新前端取不到图（2026-12-18）
+
+**为什么**：v2.199 的四层静态校验全绿，但用户在画布上仍然报「不支持」。用无头 Chrome（CDP）连到正在跑的 8181 实例做真机复现，量到三个只在运行时才暴露的问题：
+
+1. **卡片名不跟脚本走**（主因）。整篇换成新版脚本后，卡片数按新段数重切了（实测 13→2 也正常），但卡片名还是上一版脚本的场景名——`h3ApplySegmentName` 的老口径是「name 非空就永不写入」，所以名字永远停在第一次自动分配的值，和内容对不上。
+2. **卡片 DOM 可能停在第一批 6 张**。`render()` 的补卡链依赖 `requestAnimationFrame`；在窗口最小化/后台/浏览器视口为 0 的环境里 rAF 完全不触发，`_renderedClips` 一旦账实不符，`renderMoreClips` 就永久 `start >= len`。现场表现：状态栏写着 `13 clips`、节点高度按 13 张撑开，画布上只有 6 张卡 + 一大片空白。
+3. **新版前端没有 `window.comfyAPI`**。`window.comfyAPI.app.app.graph` 取不到 → 上游脚本框的输入回调、`executed` 回调、全局轮询全部空转（`window.comfyAPI` 实测 `false`），只有手动点「🔄 Sync All」才生效。
+
+**改成什么**：
+
+- `h3ApplySegmentName` 增加 `_autoName` 记账：名字为空、或仍等于上次自动名（说明用户没手改过）就按新脚本刷新；记住的自动名与当前名不同 = 用户手改过，仍然永不覆盖。老工作流没有 `_autoName` 的先按自动名处理，换脚本时名字能跟上。
+- `renderMoreClips` 的起点改用真实 DOM 卡片数（`runtime.cards.children.length`），不再只信 `_renderedClips` 记账。
+- 新增 `armEnsureAllCards()` 看门狗：`setInterval(600ms)`，只要「DOM 卡数 < 本轮目标数」就补，补满或 60 秒自停，完全不依赖 rAF；`render()` 末尾挂载，并暴露 `window.__h3Ensure`（armed/ticks/done/lastTarget/lastHave）供现场判定。
+- 新增 `h3ResolveGraph()` + `__H3_NODE_REGISTRY`：图对象优先取 `window.comfyAPI.app.app.graph`，取不到退到节点自带的 `.graph`；`hookExecutedSync` 的 api 也退到 `window.api` 并尝试一次动态 `import("/scripts/api.js")`。
+
+**实测**（无头 Chrome，连 8181 真实例，工作流 `BSAI-词曲MV创作一条龙-ACE_music_v1_flash+电影工厂 v1.1-2027MV赛博跨年一镜到底`）：
+
+| 场景 | 结果 |
+|---|---|
+| 打开工作流 | 13 张卡，13 个名字全部正确（`赛博贺岁工坊中庭-街口玻璃幕墙内侧` … `街口玻璃幕墙前`），计数条 `13 clips • 0 refs`，`__h3Ensure = {armed:2, ticks:2, done:2, lastTarget:13, lastHave:13}` |
+| 上游脚本追加 `[段14]` | 立刻 14 张卡，新卡名 `赛博贺岁工坊中庭-临时测试段` |
+| 整篇替换成 2 段新脚本 | 13 → 2 张卡，名字 `新场景甲` / `新场景乙`（修复前这里仍是上一版的场景名） |
+
+**边界**：只改前端 `web/extender.js`，未动后端节点与渲染管线；未渲染、未提交、未推 GitHub。`_autoName` 不参与 `clips_json` 之外的任何计算。
+
+### v2.199 「真一镜版」13 段脚本全链路支持 + 单文件四层校验工具（2026-12-18）
+
+**为什么**：`H3一镜到底对口型MV分镜_真一镜版_ace_music_flash_00004.txt`（13 段 / 149.1s，赛博贺岁工坊中庭）把 12-16 那版脚本的两处写法都换了：制作表叫 `[行走路线总表]`（不再叫 `[运镜与接缝总表]`），场景名统一前缀 `赛博贺岁工坊中庭-`。段标记 `[段N]` 与 12 秒/5.1 秒的时间窗没变，所以四层解析器本来就能切；真正的风险是**表名换了**——一旦有人把「总表」二字去掉写成 `[行走路线]`，整张 13 行机位表就会漏进每段提示词，H3 会在一段 12 秒里自己切场，而这类问题不报错。
+
+**改成什么**：
+
+- 制作表关键词表补 `行走路线`（`web/extender.js` 的 `H3_AUX_SECTION_KEYS`、`web/js/storyboard_ref.js` 的 `AUX_SECTION_KEYS`、`node.py` 的 `_AUX_SECTION_RE`，三处同口径）。`[行走路线总表]` 本来就因含「总表」被剔，现在简写成 `[行走路线]` 也剔。`official_prompt.py` 不走整篇拼接（只用 `[整体风格]` 与角色/道具档案），无需改。
+- **新增 `tools/check_storyboard_script.py`**：拿任意一份脚本文件，把主节点 / 看板 / 官方六段层 / Duration 节点四层各跑一遍，逐段打印卡片名、时长、起点、对齐帧数，最后判定四层是否一致（段数、时长、`@图N` 残留、制作表是否漏进全局）。以后「这版脚本支持吗」一条命令回答，不用靠肉眼。
+- 自检加一组 `[v3b]` 常驻样例（13 段 + `[行走路线总表]` + 5.1 秒尾段），断言数 71 → 102。
+
+**实测**（真一镜版真实文件，纯静态）：
+
+| 层 | 结果 |
+|---|---|
+| 主节点 `extender.js` | version=3，切点 3279，全局 1371 字，13 段，卡片名全到位 |
+| 看板 `storyboard_ref.js` | 13 卡，`12×12 + 5.1`，`over 0`，`[段1] … [段13]` label，`@图1/@图6` 资产识别 |
+| 官方六段层 `official_prompt.py` | 13 个 `===== prompt_N =====`，六段齐全，`[Recommended duration]` 12/5.1，`@图N` → `<Picture N>` |
+| Duration 节点 `node.py` | `segment_count=13`，clip1 `12.0@0`，clip13 `5.1@144` → 294/124 帧 |
+
+三张制作表（行走路线总表 / H3 管线参数 / 人声分布总表）全部剔除，`[整体风格]` / `[一镜到底总纲]` / `[角色档案]` / `[道具档案]` 全部保留。
+
+**自检**：`py_compile` 四文件通过、`check_storyboard_formats.py` 102 条全 PASS、`check_frontend_guard.py` `=== GUARD OK ===`。`.py` 改动需重启 ComfyUI，`.js` 改动需 Ctrl+F5 硬刷。未提交、未推 GitHub。
+
+### v2.198 续写帧数双向联动 · prefix_frame_sync.js（2026-12-17）
+
+**为什么**：PrefixStream MV 管线里有两处必须同值的数：`736 MiniMaxPrefixCacheConfig.continuation_frames`（裁剪口径）与 `473 A_MiniMaxH3StoryboardRefVideo.frame_bonus` 的来源 Int（补帧请求）。一边 22 一边 39 时，整段请求的像素帧只够「本段 + 22」，裁掉 39 帧后净帧数短 17 帧 → 段尾又只剩画面没声音。
+
+**改成什么**：新增前端扩展 `web/js/prefix_frame_sync.js`（不改后端、不改节点结构）。
+
+- 配对靠真实连线识别：接在 `473.frame_bonus` 上的 Int 节点 ↔ 图上所有 `MiniMaxPrefixCacheConfig.continuation_frames`，不写死节点 id。
+- 双向同步：点 736 面板的 5/22/39/56/73… 或原生下拉 → Int 立即跟随；改 Int 的 Number → 736 立即跟随；不在档位表里的数吸附到最近档位并回写，两边始终同值。
+- 加载工作流（`afterConfigureGraph`）与提交队列（接管 `app.graphToPrompt`，序列化前最后一道闸）都以 736 为准强制对齐；图里没有 Int 接 `frame_bonus` 时在控制台告警。
+- 控制台打点前缀 `[BSAI 帧数联动]`，可看对齐结果。
+
+**实测**：10 项断言全通过（加载对齐 / 面板→Int / Int→面板 / 30 吸附 22 / 提交前兜底 / 736 原回调未被吞掉）；8181 真实前端启动日志出现 `已接管 graphToPrompt`。
+
+### v2.197 分镜脚本新增「[段N]」格式 + 制作表整块剔除（2026-12-16）
+
+**为什么**：一镜到底对口型MV的脚本（`H3一镜到底对口型MV分镜_*.txt`）用 `[段1]：[场景]-[动作]（【演唱中】·人声0:00.1起）` 作段标记，旧解析只认 `[分镜N]` / `[Shot N]` / `===== prompt_NN =====`，整篇退回全局提示词 → 一张卡片都没有，得手工拆 13 段。
+
+**改成什么**：
+
+- `h3SplitSource` 新增 version 3：行首 `[段N]` / `【段N】`（也认 `Segment N` / `Seg N`）作为切点，第一个段标记之前 → 全局提示词，之后 → 分镜正文。锚行首是为了不让 `[段间 Motion Context]` 这类规格行参与分段。
+- `parseStoryboard` 新增 version 3 分支：一段一卡，prompt = 段正文（含段标题行，与旧格式同口径），时长取段内最后一个 `A-B秒` 区间的末值（`0-3/3-6/6-9/9-12秒` → 12；尾段 `4-5.1秒` → 5.1），显式「本段时长 N 秒」优先。
+- **卡片名自动分配**：`h3SegmentName` 从标题行取场景名（去行首冒号、去 `（【演唱中】…）` 人声括号、截 30 字），`h3ApplySegmentName` 只补空位、用户改过的名字不覆盖；五个自动同步点（源文本实时同步 / 统一刷新 / 上游轮询新建卡 / 上游轮询已有卡 / 载入工作流 onConfigure）全部接入。
+- **制作表整块剔除**（`h3StripAuxSections`，标题关键词 `总表` / `管线参数` / `人声分布` / `运镜与接缝`）：`[运镜与接缝总表]`、`[人声分布总表]`、`[H3 管线参数]` 是人看的施工表，不是画面内容——留在全局提示词里会被 H3 当成"本段内要依次走完的镜头序列"，在一段 12 秒里自己切场（同 v14.284 后端 `_one_shot_demulti_shot` 处理的那类问题）。v14.409 只硬编码剔过 `[卡点总表]`，这次统一成关键词表，新旧格式共用；`[整体风格]` / `[一镜到底总纲]` / `[角色档案]` / `[道具档案]` 全部保留。
+- **一镜到底×歌曲不再吃掉脚本自带分段**：`one_shot_mode` + `lip_audio` + `one_shot_clip_duration>0` 时，后端原本一律按目标时长均分重写卡片。这套脚本把 `one_shot_clip_duration` 留在 15 就会把 13 段压成 10 段、段↔场景↔人声位置全错。新增 `_os_fit` 守卫：卡片总时长≈歌曲长度（±2% 或 ±0.35s）、每段不超目标时长 2 倍、且各段时长**不均一**（看得出是逐段写的；默认全是 15.0 的巧合对齐照旧均分）时，保留脚本原时长并打印一行说明。
+- 后端口径对齐：`_H3_STORYBOARD_MARKER_RE` / `_H3_STORYBOARD_MARKER_NUM_RE` 常量收口，`prompt_source` 的全局/分镜切点、`@图N` 标签重建、一镜到底扁平化的"新分镜重置"判定全部认 `[段N]`；`prompt_source` 端口说明同步。
+
+**实测**：`H3一镜到底对口型MV分镜_ace_music_flash_00004.txt` → 13 张卡片，时长 `12×12 + 5.1 = 149.1s`（歌曲 149.16s，13 段 × 12s 窗口帧数对齐 294/124 帧），卡片名 `雪夜赛博街区-起步` … `雪夜赛博街区-尾帧`；全局提示词 1168 字，三张制作表全部剔除、四类档案全部保留、`@图1~@图6` 引用完整。`[分镜N]`、`prompt_NN`、无标记三种旧输入回归不变。
+
+**自检**：新增 `tools/check_storyboard_formats.py`（41 条断言，纯静态不加载 torch），把解析层四个函数切出来在 node 里跑四套格式；连同 `py_compile`、module 模式 `node --check`、`tools/check_frontend_guard.py`（语法 + 快捷条枚举）全部通过。分段边界与后端 `_H3_STORYBOARD_MARKER_NUM_RE` 对齐验证：13 段、切点 3481、逐段正文长度逐字一致。
+
+#### v2.197-b 同批：预览看板节点 + 官方六段解析层同步认「[段N]」（2026-12-16）
+
+**为什么**：`[段N]` 只改在 Film Factory 主节点的 extender 层时，画布上的「`BSAI_H3_Film_Factory_分镜脚本`」预览看板（`[A] MiniMax H3 Official Ref Prompt Preview Board`，类 `A_MiniMaxH3StoryboardViewer`）仍整篇当成一个 shot —— 状态条显示 `1 shot prompt(s) · 149.16s total`、`Full prompt … over 15s limit`，红字超限但实际渲染是 13 段，看不出问题在哪。官方六段解析层（`official_prompt.py`）与时长节点（`node.py`）同样只认 `===== prompt_N =====` / `[分镜N]`。
+
+**改成什么**：
+
+- `web/js/storyboard_ref.js`（看板）：新增 `SEGMENT_BLOCK_RE`（行首 `[段N]` / `【段N】`，认 `Segment N` / `Seg N`，容忍 `### ` markdown 标题）、`splitSegmentBlocks`、`segmentBlockSeconds`、`segmentBlockScene`、`parseSegmentBlockClips`。`parseStoryboard` 在没有 `prompt_N` 标记时先走 `[段N]` 分支，再回退 `[分镜N]`。卡片 label = `[段N] 场景名`，时长取段内区间末值，`overLimit` 按 15s 判，资产按 `@图N` 汇总。状态条追加 `· [段N] one-shot segment format`；`recommendedDurationSeconds` 放宽为小数，能读 `[Recommended duration]: 5.1 seconds`。
+- 看板全局卡同样剔制作表：`AUX_SECTION_KEYS` + `stripAuxSections`（与 `web/extender.js` 的 `h3StripAuxSections` 同口径），保证"看板里看到的全局提示词 = 实际发给模型的全局提示词"（本例 3479 → 1168 字）。
+- `storyboard_nodes/A_MiniMaxH3StoryboardRefVideo/official_prompt.py`：新增 `_convert_segment_block_format`，把每段转成含六段结构（subject_definitions / summary / retention_analysis / detailed_description / overall_soundscape / non_diegetic_music）的官方 prompt，`[Recommended duration]` 按段写（12 / 5.1），`<Subject N>` 按 `[角色档案]` 顺序映射，段内 `@图N` 全部转成 `<Picture N>`；`_RECOMMENDED_DURATION_RE` 放宽为小数。它在 `_convert_legacy_storyboard_format` 里排在 `prompt_N` 幂等短路之后、`[分镜N]` 判定之前，legacy 行为逐字不变。
+- `storyboard_nodes/A_MiniMaxH3StoryboardDuration/node.py`：同套段块转换 + 制作表剔除（`_strip_aux_sections`）。剔除是必须的：`[H3 管线参数]` 里写着"视频 148.25 秒与音频 149.16 秒"，带进每段会被 `_max_duration_seconds` 当成单段时长读到 149.16s，直接触发 15s 上限报错。另补 `_PROMPT_MARKER_LINE_RE` 幂等短路（否则二次转换会把全局前缀再拼一层，段数翻倍）。
+
+**实测**：看板解析真实脚本 → 13 张卡、`149.100s`、`over 0`，label `[段1] 雪夜赛博街区-起步` … `[段13] 雪夜赛博街区-尾帧`，首卡资产 `images:1/2/4`，全局卡 1168 字无制作表。`official_prompt.parse_official_prompt_segments` → 13 段、`12×12+5.1=149.1s`、六段结构齐全、无 `@图` / `[段N]` 残留、末段 `[Recommended duration]: 5.1 seconds`。`node.py` → `segment_count=13`、clip1 `12.0s@0`、clip12 `12.0s@132`、clip13 `5.1s@144`。
+
+**自检**：`tools/check_storyboard_formats.py` 扩到 71 条断言，新增"看板解析层"（切出 `web/js/storyboard_ref.js` 的干净区间在 node 里跑）与"Python 解析层"（importlib 直接加载 `official_prompt.py` / `node.py`）两段；与 `check_frontend_guard.py` 一起全绿。
+
 ### v2.195 去油光 v2（向局部基准回收，不压死发光体）+ 1/4 分辨率提速（2026-12-13）
 
 **v2.194 的问题**：初版是"直接减亮度"（`Y -= spec*(1-knee)`，knee 0.72 / spec 0.45）。实测 1280×704 宽景 `Y>0.90` 面积从 2.36% 直接归零、峰值 1.000→0.916 —— 门洞逆光、地面全息线、顶灯一起被吃掉，整幅发灰；皮肤也没变哑，只是整体变暗。

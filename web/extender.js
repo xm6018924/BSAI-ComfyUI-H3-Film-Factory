@@ -247,6 +247,28 @@ const DEFAULT_COLLAPSED_VIEW_H = CARD_MIN_HEIGHT + CARD_SCROLLBAR_SPACE;
 const DEFAULT_MAX_VISIBLE_CLIPS = 20;
 const DEFAULT_MIN_VISIBLE_CLIPS = 1;
 
+// v2.200 (2026-12-18): 新版 ComfyUI 前端(1.3x)不再暴露 window.comfyAPI,
+// 所有 "window.comfyAPI.app.app.graph" 取值都变成 undefined → 上游脚本框
+// 输入回调、executed 回调、全局 500ms/4s 轮询全部空转, 表现就是:
+// 用户把新写的 13 段脚本贴进上游文本节点, 卡片不重新切分、名字不自动分配,
+// 只有手动点「🔄 Sync All」才生效 —— 现场反馈的"还是不支持"。
+// 这里改为: 节点自注册表 + 节点自带 graph 兜底, 不再依赖全局 app。
+const __H3_NODE_REGISTRY = new Set();
+function h3RegisterNode(node) {
+    try { if (node) __H3_NODE_REGISTRY.add(node); } catch (e) {}
+}
+function h3ResolveGraph(fallbackNode) {
+    try {
+        const appObj = (window.comfyAPI && window.comfyAPI.app && window.comfyAPI.app.app) || window.app || null;
+        if (appObj && appObj.graph) return appObj.graph;
+    } catch (e) {}
+    try { if (fallbackNode && fallbackNode.graph) return fallbackNode.graph; } catch (e) {}
+    for (const n of __H3_NODE_REGISTRY) {
+        try { if (n && n.graph) return n.graph; } catch (e) {}
+    }
+    return null;
+}
+
 function calculateMinHeight(runtime) {
     if (!runtime?.state?.clips?.length) {
         return COLLAPSED_MIN_HEIGHT;
@@ -1892,18 +1914,52 @@ function invalidateFrom(state, index) {
 }
 
 /**
- * v14.409: 统一的分镜切点探测 —— 兼容「卡点舞蹈MV v1.5.3」式分镜脚本。
+ * v14.596: 制作参考块（施工表 / 管线规格）整块剔除 —— 只留画面提示词。
  *
- * 新版格式（优先识别）:
- *   ===== 分镜列表开始 =====
- *   ===== prompt_01 =====
- *   subject_definitions: ... / summary: ... / detailed_description: [Shot 1] ...
- *   ===== prompt_02 =====
- *   ...
- *   这种格式里的 [Shot N] 表示 **段内镜内切点**（一条 clip 内部的镜头切换），
- *   绝不能当成新分镜的段标记 —— 否则 12 段会被切成 72 段。
+ * 「一镜到底对口型MV」脚本的全局区固定带两块施工表:
+ *   [运镜与接缝总表]  每段的机位矢量 / 段末遮挡物 / 下段承接
+ *   [人声分布总表]    每段的人声开口位置
+ * 另外还有 [H3 管线参数]（帧数 / context / 音频顺切）。这些都是人看的施工表，
+ * 不是画面内容。H3 会把"每段 12 秒""第 N 段…""0:24 起唱"当成要在**本段内**
+ * 依次走完的镜头序列，在一段 12 秒里自己切场（与后端 v14.284
+ * _one_shot_demulti_shot 同源的问题，后端只兜一镜到底档）。
+ * v14.409 只对 [卡点总表] 单条硬编码剔除，这里统一成"标题关键词"表，
+ * 新旧格式共用；[整体风格] / [一镜到底总纲] / [角色档案] / [道具档案] 全部保留。
+ */
+// v2.199: 「行走路线」是 真一镜版 对这同一张表的新叫法（[行走路线总表] / 也可能只写
+// [行走路线]），单独进关键词表，免得用户把「总表」二字去掉后整张路线表漏进每段提示词。
+const H3_AUX_SECTION_KEYS = ["总表", "管线参数", "人声分布", "运镜与接缝", "行走路线"];
+
+function h3StripAuxSections(text) {
+    const src = String(text == null ? "" : text);
+    if (!src.trim()) return "";
+    // 标题行形如 "[运镜与接缝总表]：" / "【人声分布总表】"（半角/全角括号都认）
+    const titleRe = /^[ \t]*[\[【]\s*([^\[\]【】\n]{0,30}?)\s*[\]】]/;
+    const out = [];
+    let skipping = false;
+    for (const ln of src.split(/\r?\n/)) {
+        const m = titleRe.exec(ln);
+        if (m) {
+            skipping = H3_AUX_SECTION_KEYS.some((k) => m[1].indexOf(k) >= 0);
+            if (skipping) continue;
+        } else if (skipping) {
+            continue; // 被剔小节的正文行（表格行 / 圆点参数）
+        }
+        out.push(ln);
+    }
+    return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * v14.409 / v14.596: 统一的分镜切点探测。
  *
- * 旧版格式（回退）: 直接以 [分镜N] / [Shot N] 作为段标记（原有行为逐字不变）。
+ * 格式优先级:
+ *   1) 「卡点舞蹈MV v1.5.3」式: ===== 分镜列表开始 ===== / ===== prompt_01 =====
+ *      这种格式里的 [Shot N] 表示 **段内镜内切点**（一条 clip 内部的镜头切换），
+ *      绝不能当成新分镜的段标记 —— 否则 12 段会被切成 72 段。
+ *   2) 「一镜到底对口型MV」式: 行首 [段1] / 【段1】：场景名-动作（人声时刻）
+ *      一段 = 一条 clip，行内 [段N] 一律认作段标记；段数即卡片数。
+ *   3) 旧版: 直接以 [分镜N] / [Shot N] 作为段标记（原有行为逐字不变）。
  *
  * 返回 { version, cut, globalText, storyboardText }；cut = -1 表示没有分镜。
  */
@@ -1919,22 +1975,69 @@ function h3SplitSource(fullText) {
     const sm = startRe.exec(t);
     if (promptMarks.length > 0 || sm) {
         const cut = promptMarks.length > 0 ? promptMarks[0].pos : sm.index;
-        let globalText = t.slice(0, cut).trim();
-        // [卡点总表] 是制作参考用的表格，不是提示词内容，从全局提示词里剔出去
-        const beatIdx = globalText.search(/^[ \t]*\[卡点总表\]/m);
-        if (beatIdx >= 0) globalText = globalText.slice(0, beatIdx).trim();
+        // 施工表（含 [卡点总表]）整块从全局提示词里剔出去
+        const globalText = h3StripAuxSections(t.slice(0, cut));
         return { version: 2, cut, globalText, storyboardText: t.slice(cut).trim() };
+    }
+    // v14.596: 行首 [段N] / 【段N】（也容忍 "### [段1]" 这类 markdown 标题）——
+    // 必须锚在行首，避免 [段间 Motion Context] 误判
+    const segRe = /^[ \t]*(?:#{1,6}[ \t]*)?[\[【]\s*(?:分镜|段|Segment|Seg)\s*(\d+)\s*[\]】]/m;
+    const sg = segRe.exec(t);
+    if (sg) {
+        return {
+            version: 3,
+            cut: sg.index,
+            globalText: h3StripAuxSections(t.slice(0, sg.index)),
+            storyboardText: t.slice(sg.index).trim(),
+        };
     }
     const legacy = /\[(?:分镜|Shot|shot|SHOT)\s*\d+\]/.exec(t);
     if (legacy) {
         return {
             version: 1,
             cut: legacy.index,
-            globalText: t.slice(0, legacy.index).trim(),
+            globalText: h3StripAuxSections(t.slice(0, legacy.index)),
             storyboardText: t.slice(legacy.index).trim(),
         };
     }
-    return { version: 0, cut: -1, globalText: t.trim(), storyboardText: "" };
+    return { version: 0, cut: -1, globalText: h3StripAuxSections(t), storyboardText: "" };
+}
+
+/**
+ * v14.596: 从「[段N]：雪夜赛博街区-起步（【演唱中】·人声0:00.1起）」里取卡片名。
+ * 只取标题行 → 去掉行首冒号 → 去掉（…）/【…】人声状态括号 → 截 30 字。
+ */
+function h3SegmentName(body) {
+    const firstLine = String(body == null ? "" : body).split(/\r?\n/)[0] || "";
+    let s = firstLine.replace(/^[\s：:、\-—]+/, "");
+    s = s.replace(/[（(][^）)]*[）)]/g, " ");
+    s = s.replace(/[【\[][^】\]]*[】\]]/g, " ");
+    s = s.replace(/\s{2,}/g, " ").trim();
+    return s.slice(0, 30);
+}
+
+/**
+ * v14.596: 卡片名只补空 —— 用户自己改过的名字永不覆盖。
+ * v2.200 (2026-12-18): 增加"自动名可刷新"口径。
+ *   现场问题: 整篇换成新版脚本(例如 13 段真一镜版)后, 卡片数按新段数
+ *   重切了(13→2 也正常), 但卡片名仍是上一版脚本的场景名 —— 因为旧逻辑
+ *   只要 name 非空就永不写入, 于是"名字和内容对不上", 用户判定不支持。
+ *   现在记住每次自动写入的名字(_autoName): 名字为空、或仍等于上次自动名
+ *   (说明用户没手改过) 时就按新脚本刷新; 用户手改过的名字仍然永不覆盖。
+ */
+function h3ApplySegmentName(clip, seg) {
+    if (!clip || !seg) return false;
+    const nm = String(seg.name || "").trim();
+    if (!nm) return false;
+    const cur = String(clip.name || "").trim();
+    const prevAuto = String(clip._autoName || "").trim();
+    // 只有在"记得上次自动名、且当前名与之不同"时, 才认定是用户手改 → 保持。
+    // 老工作流里没有 _autoName 记录的先按自动名处理(整篇换脚本时名字能跟上)。
+    if (cur && prevAuto && cur !== prevAuto) return false;
+    if (cur === nm) { clip._autoName = nm; return false; }
+    clip.name = nm;
+    clip._autoName = nm;
+    return true;
 }
 
 /**
@@ -1983,6 +2086,46 @@ function parseStoryboard(text) {
             });
         }
         return segmentsV2;
+    }
+
+    // v14.596: 「[段N]」格式 —— 一镜到底对口型MV分镜（一段 = 一条 clip）。
+    //   [段1]：雪夜赛博街区-起步（【演唱中】·人声0:00.1起）
+    //   0-3秒：…  3-6秒：…  6-9秒：…  9-12秒：…        → 时长 12
+    //   [段13]：雪夜赛博街区-尾帧（…）  0-2秒 / 2-4秒 / 4-5.1秒 → 时长 5.1
+    // 段标记必须锚行首（[段间 Motion Context] 这类规格行不参与分段），
+    // 段内正文里的 "3-6秒" 只是拍内节拍，最长区间末值即本段时长。
+    const segMarkRe = /^[ \t]*(?:#{1,6}[ \t]*)?[\[【]\s*(?:分镜|段|Segment|Seg)\s*(\d+)\s*[\]】]/gim;
+    const segMarks = [];
+    let sm;
+    while ((sm = segMarkRe.exec(raw)) !== null) {
+        segMarks.push({ num: parseInt(sm[1], 10), pos: sm.index, markerLen: sm[0].length });
+    }
+    if (segMarks.length > 0 && marks.length === 0) {
+        const segmentsV3 = [];
+        for (let i = 0; i < segMarks.length; i++) {
+            const start = segMarks[i].pos + segMarks[i].markerLen;
+            const end = i + 1 < segMarks.length ? segMarks[i + 1].pos : raw.length;
+            const body = raw.slice(start, end).trim();
+            // 时长优先级：显式「本段时长 N 秒」→ 段内最后一个 "A-B秒" 区间的末值 → 15
+            let duration = 15;
+            const dCn = /(?:本段时长|时长)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/.exec(body);
+            const timeRe = /(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec)/gi;
+            let lastTimeMatch = null;
+            let tm;
+            while ((tm = timeRe.exec(body)) !== null) {
+                lastTimeMatch = tm;
+            }
+            if (dCn) duration = parseFloat(dCn[1]);
+            else if (lastTimeMatch) duration = parseFloat(lastTimeMatch[2]);
+            segmentsV3.push({
+                num: segMarks[i].num,
+                name: h3SegmentName(body),
+                prompt: body,
+                duration: duration,
+                format: "segment_block",
+            });
+        }
+        return segmentsV3;
     }
 
     // 旧格式（原有行为，逐字不变）
@@ -3903,12 +4046,12 @@ function syncGlobalPromptFromInput(node, runtime) {
         // v2.53: 外部提示词清空时也要同步, 不能只判断非空
         if (text != null) {
             const fullText = String(text);
-            // Split at first [分镜N] marker: before → global prompt
+            // Split at first storyboard marker ([段N] / [分镜N] / ===== prompt_NN =====): before → global prompt
             const _h3src = h3SplitSource(fullText);
             const globalText = _h3src.globalText;
             const storyboardText = _h3src.storyboardText;
 
-            // v2.14: 源文本变化时实时解析 [分镜N], 自动建/改/删 CLIP (等同点"统一刷新"),
+            // v2.14: 源文本变化时实时解析分镜标记([段N]/[分镜N]/prompt_NN), 自动建/改/删 CLIP (等同点"统一刷新"),
             // 由 poller 在外层做 render+autoGrow, 这里只改 state 并打脏标记, 避免 render 递归.
             if (fullText !== runtime._lastPromptSourceText) {
                 runtime._lastPromptSourceText = fullText;
@@ -3922,6 +4065,7 @@ function syncGlobalPromptFromInput(node, runtime) {
                         runtime.state.clips[i]._storyboardFilled = true;
                         delete runtime.state.clips[i].external_prompt;
                         runtime.state.clips[i].duration = String(segments[i].duration);
+                        h3ApplySegmentName(runtime.state.clips[i], segments[i]);
                     }
                     if (runtime.state.clips.length > segments.length) {
                         runtime.state.clips.splice(segments.length);
@@ -5147,7 +5291,10 @@ function buildClipCard(node, runtime, clip, index) {
 function renderMoreClips(node, runtime, count) {
     const clips = runtime.state?.clips;
     if (!clips || !runtime.cards) return;
-    const start = Number(runtime._renderedClips) || 0;
+    // v2.200 (2026-12-18): 起始位置以真实 DOM 卡片数为准。
+    // 只用 _renderedClips 记账时, 任何一次分片链中断/账实不符都会让
+    // renderMoreClips 永久 start>=len 而不再补卡（13 段只出 6 张的现场根因）。
+    const start = runtime.cards ? runtime.cards.children.length : (Number(runtime._renderedClips) || 0);
     if (start >= clips.length) return;
     const end = Math.min(clips.length, start + Math.max(1, Number(count) || 6));
     for (let i = start; i < end; i++) {
@@ -5155,7 +5302,7 @@ function renderMoreClips(node, runtime, count) {
             console.error("[H3] card render skipped (v2.82):", i, e);
         }
     }
-    runtime._renderedClips = end;
+    runtime._renderedClips = runtime.cards ? runtime.cards.children.length : end;
     try {
         // v2.88: 收起状态下保持固定高度(滚动条查看全部), 不按已构建卡片数
         // setSize(否则每次追加都会把节点高度顶起来, 破坏收起视口)。
@@ -5177,6 +5324,49 @@ function renderMoreClips(node, runtime, count) {
     } catch (e) {}
 }
 
+}
+
+// v2.200 (2026-12-18): 全量补卡看门狗。
+// 现场问题: 13 段脚本的 state.clips 已经是 13, 状态栏也写 "13 clips",
+// 但卡片 DOM 只停在 6 张(第一批), 节点高度却按 13 张撑开, 用户看到
+// 6 张卡 + 一大片空白, 直接判定"分段自动分配不支持"。
+// 分片链依赖 requestAnimationFrame; 在窗口最小化/后台/浏览器视口为 0
+// 的情况下 rAF 完全不触发, 单次 setTimeout 兜底若碰上记账漂移也会失效。
+// 这里改成 DOM 实测驱动的 setInterval 看门狗, 不依赖 rAF, 也不依赖
+// _renderedClips 记账, 只要"DOM 卡数 < 本轮目标数"就继续补, 补满或
+// 60 秒后自停。
+function armEnsureAllCards(node, runtime) {
+    try {
+        // v2.200: 轻量自检钩子(与既有 window.__h3* 调试口一致, 便于现场判定
+        // "看门狗有没有被挂上 / 卡在哪一步")
+        try {
+            window.__h3Ensure = window.__h3Ensure || {armed: 0, ticks: 0, done: 0, lastTarget: 0, lastHave: 0};
+            window.__h3Ensure.armed++;
+        } catch (e3) {}
+        if (runtime._ensureAllTimer) clearInterval(runtime._ensureAllTimer);
+        const _t0 = Date.now();
+        runtime._ensureAllTimer = setInterval(() => {
+            try {
+                const _target = Number(runtime._renderLimitTotal || 0) || (runtime.state?.clips?.length || 0);
+                const _have = runtime.cards ? runtime.cards.children.length : 0;
+                try {
+                    window.__h3Ensure.ticks++;
+                    window.__h3Ensure.lastTarget = _target;
+                    window.__h3Ensure.lastHave = _have;
+                } catch (e3) {}
+                if (!_target || _have >= _target || Date.now() - _t0 > 60000) {
+                    clearInterval(runtime._ensureAllTimer);
+                    runtime._ensureAllTimer = null;
+                    try { window.__h3Ensure.done++; } catch (e3) {}
+                    return;
+                }
+                renderMoreClips(node, runtime, Math.max(6, _target - _have));
+            } catch (e) {
+                try { clearInterval(runtime._ensureAllTimer); } catch (e2) {}
+                runtime._ensureAllTimer = null;
+            }
+        }, 600);
+    } catch (e) {}
 }
 
 // v2.90: 内容指纹 - 工作流加载/连接建立/轮询会产生大量"状态未变"的
@@ -5259,6 +5449,8 @@ function render(node, runtime, opts) {
     // 否则 DOM 只构建 6 张后 renderMoreClips/兜底会因 start>=len 永久失效。
     const _renderTotal = Math.min(state.clips.length, Number(opts?.limit) > 0 ? opts.limit : state.clips.length);
     runtime._renderedClips = 0;
+    // v2.200: 记下本轮渲染目标数, 供 armEnsureAllCards 判断"是否已补满"
+    runtime._renderLimitTotal = _renderTotal;
     // v2.89: 防抖最终补全 - 每次 render 重置; 2 秒无新 render 后一次性补全
     // 剩余卡片。无论被多少异步 render 反复打断(预览/资产/事件), 最终 DOM
     // 都会完整 31 张, 滚动条可查看全部。
@@ -5308,7 +5500,8 @@ function render(node, runtime, opts) {
         }
     };
     _buildChunk();
-
+    // v2.200: rAF 分片链之外的兜底看门狗(不依赖 rAF, 后台/最小化窗口也能补满)
+    armEnsureAllCards(node, runtime);
     requestAnimationFrame(() => syncDomHeight(node, runtime, false));
     requestAnimationFrame(() => positionClipPorts(node, runtime));
     requestAnimationFrame(() => syncExternalPrompts(node, runtime));
@@ -5425,8 +5618,8 @@ function hookUpstreamWidgetCallback(node, runtime) {
             wd.callback = function (value, canvas, nd, pos) {
                 if (typeof orig === "function") { try { orig.apply(this, arguments); } catch (e) {} }
                 try {
-                    const appObj = window.comfyAPI && window.comfyAPI.app && window.comfyAPI.app.app;
-                    const g = appObj && appObj.graph;
+                    // v2.200: 新版前端无 window.comfyAPI, 用节点自带 graph 兜底
+                    const g = h3ResolveGraph(nd);
                     if (!g) return;
                     const newVal = value != null ? String(value) : (this && this.value != null ? String(this.value) : "");
                     // Remember whether the upstream ever held non-empty content.
@@ -5597,15 +5790,28 @@ function applyExternalClipValue(clip, val, allowClear) {
 // produce their text at execution time, so this is the reliable path to sync
 // their result into the connected CLIP card prompt.
 function hookExecutedSync() {
-    const apiObj = window.comfyAPI?.api?.api;
-    if (!apiObj || window.__h3ExecSyncHooked) return;
+    // v2.200: 新版前端没有 window.comfyAPI.api, 依次退到 window.api、动态 import
+    const apiObj = (window.comfyAPI && window.comfyAPI.api && window.comfyAPI.api.api) || window.api || null;
+    if (!apiObj) {
+        if (!window.__h3ApiImportTried) {
+            window.__h3ApiImportTried = true;
+            try {
+                import("/scripts/api.js").then((m) => {
+                    if (m && m.api) window.api = m.api;
+                    try { hookExecutedSync(); } catch (e) {}
+                }).catch(() => {});
+            } catch (e) {}
+        }
+        return;
+    }
+    if (window.__h3ExecSyncHooked) return;
     window.__h3ExecSyncHooked = true;
     apiObj.addEventListener("executed", (ev) => {
         try {
             const d = ev.detail;
             if (!d || d.node == null || d.output == null) return;
-            const appObj = window.comfyAPI?.app?.app;
-            const graph = appObj && appObj.graph;
+            // v2.200: 新版前端无 window.comfyAPI, 用已注册节点兜底
+            const graph = h3ResolveGraph(null);
             if (!graph) return;
             const nodeId = Number(d.node);
             const nodes = graph._nodes || [];
@@ -5640,8 +5846,7 @@ async function syncFromHistory() {
         const res = await fetch("/history?max_items=2");
         if (!res.ok) return;
         const hist = await res.json();
-        const appObj = window.comfyAPI?.app?.app;
-        const graph = appObj && appObj.graph;
+        const graph = h3ResolveGraph(null);
         if (!graph || !hist) return;
         const h3Nodes = (graph._nodes || []).filter((n) => n && n.type === "BSAIH3FilmFactory" && n.__h3Extender);
         if (!h3Nodes.length) return;
@@ -5688,8 +5893,8 @@ function ensureGlobalSyncPoll() {
     // 进一步减少遍历所有节点的频率, 拖动画布更流畅.
     window.__h3GlobalSyncPoll = setInterval(() => {
         try {
-            const appObj = window.comfyAPI?.app?.app;
-            const g = appObj && appObj.graph;
+            // v2.200: 新版前端无 window.comfyAPI, 用已注册节点兜底
+            const g = h3ResolveGraph(null);
             if (!g || !g._nodes) return;
             for (const n of g._nodes) {
                 if (!n || n.type !== "BSAIH3FilmFactory" || !n.__h3Extender) continue;
@@ -6229,6 +6434,7 @@ const mergeOutputBtn = document.createElement("button");
                     runtime.state.clips[i]._storyboardFilled = true;
                     delete runtime.state.clips[i].external_prompt;
                     runtime.state.clips[i].duration = String(segments[i].duration);
+                    h3ApplySegmentName(runtime.state.clips[i], segments[i]);
                 }
                 // Remove excess CLIPs when storyboard has fewer segments
                 if (runtime.state.clips.length > segments.length) {
@@ -7011,7 +7217,7 @@ abortBtn.addEventListener("click", (e) => { e.preventDefault(); sendRenderContro
         // 速度档仅留基础 7 档(custom/极速/均衡/精细/VDN×3); FastH3-Trim /
         // FastH3-4步VSA / Turbo-v4 / DMAD-4步 / 武戏组合拳 / 4K直出 秘制酱料 / Omni 8步单采 在此选择。
         // 选 Omni 时二采 15 行自动隐藏（syncOmniRefineRows），切回双采恢复。
-        { key: "render_pipeline", en: "Pipeline", desc_en: "Render pipeline (all model recipes are selected here, v14.280): Sol-H3 Self-Lift dual-pass (default) -> MV Dual-Pass (v14.280: mirror of the Film Factory v3.2 MV example workflow (128-minute feature edition), node 250 widgets_values verbatim; first pass 8 steps euler/simple shift 12/3 denoise 1.0 + refine pass 4 steps denoise 0.45 + latent x2.0 with minimax_h3_latent_upscaler_3d_fp16.safetensors (SelfLift 3D latent upscale) + align_to=32px + tiled 4x256 overlap + audio_context_length=0 (pure lip-sync contract: audio sourced externally from lip_audio, no model-side latent audio chain; refine audio locked 0.0, no external audio redraw) -> FastH3-Trim (8+4) -> FastH3 4-step VSA (4+2) -> Turbo-v4 (6+4, shift 12/3) -> DMAD 4-step (4+2, lcm) -> action combo (8+4, euler) -> 4K direct secret sauce (self-lift 6+3, latent x2.0 -> DLSS5 pixel upscale to 4K) -> FastH3 Omni 8-step single-pass (skips refine; switch the loader to the Omni model + VSA) -> dual-pass 2K (8+4, latent not upscaled + HyperVAE 2x decode -> 2x pixels -> 2K, audio refine inherits w33 0.7) -> Live Commerce voice modes v14.220: 01 pure-text dubbing (all three audio ports ignored; model reads the storyboard lines with its default voice), 02 ref_audio timbre dubbing (model reads the lines but the voice follows ref_audio; lip_audio/lip_voice ignored), 03 lip_voice lip-sync (model does not generate audio; sound comes entirely from lip_voice driving the mouth; ref_audio ignored; lip_audio is MV-only, but once lip_audio is connected it takes TOP priority on every pipeline and mutes ref_audio/lip_voice, v14.270) -> live commerce fully automatic (12+4 one-click tier: audio_context_length=0 + context off from clip2; manual parameters are ignored) -> H25 Hybrid 8-Step Multi-Ref (v14.223, Bilibili BV1dygg6EE6W: H25 Hybrid = base FL2VA + overlay Ref2VA, Block Range Additive 25-49, + LightX2V 8-step FL2V accel LoRA; 8-step single-pass euler/simple shift 12/3 denoise 1.0, refine skipped; switch the Loader to minimax_h3_hybrid_fl2va_ref2va_b25-49-int8 and the accel-LoRA slot to minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16) -> 4K Regenerate OpenH3Regenerate2K (v14.229, Bilibili BV13uxT66EWq: NVLabs open model regenerates a 768P draft (1344x768) to 2560x1440 in 3 refine steps; tier = 4-step draft + 3-step regenerate (denoise 1.0) + latent x1.9; CFG 1.0 set on the sampler; Loader must use the merged LoRA: OpenH3 Refiner 0.7 + fl2v turbo 1.0 + lms sharp 1.0; region license excludes EU/UK/KR/US) -> PRISM 10-Step Motion Boost (v14.231, Bilibili BV1Vino6qE2F: Singularity v2 x 10Eros-Max merged Ref2VA model, HuggingFace OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM int8 20.3GB; euler/simple 10 steps denoise 1.0, no LoRA, single-pass, refine skipped; switch the Loader to Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors; 5-part prompt recommended) -> Transparent Single-Pass (v14.233, Bilibili BV1arJX69E7L: generate H3 over a flat solid backdrop (green/blue/pure black), 10-step single-pass euler/simple shift 12/3 denoise 1.0, refine skipped so the backdrop stays uniform for clean keying; pair with the 4-step turbo LoRA (~0.8, or ~20 steps without); then key with BSAI_H3_TransparentKey + export with BSAI_H3_SaveTransparentVideo to ProRes 4444 / WebM VP9 / RGBA PNG; prompt must state the flat backdrop, no floor/horizon) -> 4-in-1 Ultimate Accel (v14.234, Bilibili BV1WWxT6cEdY): DMAD 4-step LoRA (official 20 steps -> 8, -57.5%) + SegAttention 2.2.0 (KJNodes PatchSegAttentionKJ, -81% stacked) + reference-input half downscale (-93.25% stacked) + SelfLift dual-pass (6 half-res draft steps + 2 full-res refine steps = 8 NFE, latent x2.0); tier = 6+2, ref half forced, SegAttention co-detected; calm dialogue scenes recommended, dial back for high-motion). -> SolarRenderer Structure Control (v14.235, Bilibili BV1Phxu6PE93: FastH3-Omni + Singularity V2 base; control LoRA reads a structure video frame-by-frame (3D greybox/normal map/DW pose/OpenPose/depth/bbox = video ControlNet) + 4-step LoRA (sampling down to 4 steps); causal version generates block-by-block in real time, each block reads only the previous 5 blocks; tier = 4-step low-res SelfLift draft + 4-step full-res refine (latent x2.0) = 8 NFE, ref_image_size forced max (structure detail kept); Loader suggested: solarrenderer control LoRA + 4-step LoRA (~0.8, FastH3-Omni/Singularity V2 base); feed structure-video frame strips as reference input; prompt must describe camera cuts/landing/environment in detail or the model only outputs the greybox cubes; output can be followed by NVIDIA RTX VFX (Frame Generation 24->48FPS + Super Resolution 2K)). -> PDMD 4-Step SelfLift Dual-Pass (v14.258, UCSD x ByteDance, arXiv 2609.35768 published 2026-09-23/29): PDMD 4-step distillation LoRA - first pass 4 steps (paper 4-step contract, VideoGen-Eval total 83.17, beating all 4-step distillation baselines) + 2-step full-res refine (latent x2.0) = 6 NFE; Loader should mount the Kijai-converted LoRA minimax_h3_pdmd_4step_lora_avg_rank_57_bf16.safetensors (Kijai/MiniMax-H3-experimental, standard H3 LoRA path, no custom node needed; rank128 original on pdmd2026 HF); model card requires shift 12/3 + base-model scheduler config; student model targets 1344x768; positioned for fast output/drafting, final-picture quality still refers to dual-pass 2K / 8-step tiers. -> PDMD 2-Step Fast Draft Single (v14.258): PDMD 2-step distillation (pdmd_2NFE_lora, Kijai-converted minimax_h3_pdmd_2step_lora_avg_rank_38_bf16.safetensors) = 2 NFE single-pass direct output; positioned for rapid drafting / shot screening only, NOT for final footage (community note: low-step detail collapses easily, final work needs >=6 steps or dual-pass). -> PTD 4-Step Ref2VA Single-Pass (v14.258, Taobao Content-AI, released 2026-10-20/22, HF MiniMax-H3-Ref2VA-PTD-4Step rank128 bf16 5.58GB; author H20 measured 1344x768/243 frames/4 NFE end-to-end): PTD per-hop Ref2VA acceleration LoRA = reference-image-to-audiovideo 4-step single pass; requires the Ref2VA base model (unpruned ~140GB, or the community ComfyUI-PTD-Compact int8 build) - do not select this tier without a matching base; ref_image_size keeps the user value, not forced. -> PIKA H3 Flex 6+2 SelfLift Dual-Pass (v14.310, Bilibili BV1Dy4u67EJo, Pika-Labs Pika-H3-Flex adapters, 6-step distilled, strength 1.0, no second accel LoRA): 6-step single pass with lcm + ManualSigmas fixed knots 1000/750/500/250/100/40 (official distilled schedule, NOT simple linspace), shift 12/3, cfg 1.0; refine SKIPPED because per-step SelfLift on a 587k-token 10s clip costs 287s/step = 6 NFE direct to 960x544 latent, H3 VAE decodes natively to 1920x1088; keep the hybrid b25-49 base (chained hops need the FL2VA last-frame handoff - a pure ref2va base makes hop-2+ render the reference sheet); Ref2VA @image refs lock the face; full speed stack = SegAttention + Sol-Attn + Sol VAE. -> TaoMate HD Progressive Lift (v14.304, Bilibili BV1Ui4G6nEXs, slmonker/TaoMate-HD-preview-comfy 3-step distilled progressive-lift LoRA, strength 1.0, no second accel LoRA): 4-step half-res first pass (set the canvas to HALF the target: 960x544 for 1080p) + 3-step refine (denoise 0.45) with a real 3D latent upscaler at its trained x2.0 (auto-picked h3_clean_latent_upscaler...) = 7 NFE to 1920x1088; automatic temporal chunking disabled (per-chunk noise seeds cause seam flicker); cfg 1.0, euler+simple, shift 12/3. -> Singularity V2 + Pika H3 8-Step High-Motion (v14.322, Bilibili BV1y8446DExi): Singularity v2 base + Pika 8-step HD turbo LoRA (pika_h3_flex_turbo_8step_hd_ref2va, official contract 8 steps / CFG 1.0 / euler-simple / shift 12-3, Flex style 0.6 baked; LightX2V 8-step 768p as an alternative) = 8-step first pass + SelfLift progressive 3-step refine (denoise 0.40, latent x2.0, 3D latent upscaler, tiled 4x128) = 11 NFE, audio locked in refine (8 steps clear the ~6-step H3 audio floor); stage-1 carries ONE high-motion LoRA (Motion_Repair_V2 / H3_Fight_Flow_V1 / H3_Combat_V2, never stack all), stage-2 keeps it at 0.3-0.4; enable one_shot_mode + motion context for 27s / 30s chained long takes; optional +6-step audio LoRA off by default. TaoMate HD 8+4 (v14.323) = the same TaoMate HD tier with 8 first-pass + 4 refine steps = 12 NFE (same LoRA, same x2.0 lift, same 16-tile refine). -> HyperFlow H3 Flash 14B (v14.339, Bilibili BV13oWJ6uEQZ; Video Rebirth low-rank compressed 13.7B/13.9B, GGUF): the official 4/6/8-step fixed sigmas (flow shift 12 is baked in, do not stack the model shift on top) + euler + CFG 1.0 single forward pass + no negative prompt, single-pass direct output (all four official templates t2v/i2v/flf2v/ref2v ship without a second pass); load the weights with the HyperFlow GGUF Loader as minimax_h3_fl2va/ref2va_hyperflow_flash_14b-Q4_K_M.gguf, the full-size H3 acceleration LoRAs do not match its layer names and must not be stacked; 1344x768 / 124 frames (5.2s) / 24fps / 32kHz stereo by default, runs on a 24GB-class card, untested at 16GB.", cycle: ["Sol-H3 Self-Lift Dual-Pass (default)", "MV Dual-Pass (Film Factory v3.2 original)", "Live Dub HD (audio 12+ steps)", "FastH3-Trim", "FastH3 4-step VSA", "Turbo-v4", "DMAD 4-step", "Action Combo", "4K Direct Secret Sauce", "FastH3 Omni 8-step Single-Pass", "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2 8-step", "Live Commerce 01 Text Dubbing (no audio inputs)", "Live Commerce 02 ref_audio Voice Reference", "Live Commerce 03 lip_voice Lip-Sync", "Live Commerce (fully automatic)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "Transparent Video Single-Pass Keying (H3 Transparent)", "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "Dual-Pass 2K (official condition upscale)", "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2-step Turbo Draft (single-pass)", "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Video Remix (no-LoRA character swap + motion transfer)", "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4-step DWD (direct pixels)"], cycleAliases: { "MV Dual-Pass (电影工厂 v3.2 原版)": "MV Dual-Pass (Film Factory v3.2 original)", "Sol-H3 Self-Lift 双采 (默认)": "Sol-H3 Self-Lift Dual-Pass (default)", "直播配音高清（音频≥12步）": "Live Dub HD (audio 12+ steps)", "FastH3-4步VSA": "FastH3 4-step VSA", "DMAD-4步": "DMAD 4-step", "武戏组合拳": "Action Combo", "4K直出 秘制酱料": "4K Direct Secret Sauce", "FastH3 Omni 8步单采": "FastH3 Omni 8-step Single-Pass", "双采2K（HyperVAE 2x 解码）": "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2-8步": "QAD-v2 8-step", "直播带货·01 纯文本配音（三口不接）": "Live Commerce 01 Text Dubbing (no audio inputs)", "直播带货·02 ref_audio音色参考配音（只接参考）": "Live Commerce 02 ref_audio Voice Reference", "直播带货·03 lip_voice对口型（只接现成主播音频）": "Live Commerce 03 lip_voice Lip-Sync", "直播带货（全自动）": "Live Commerce (fully automatic)", "FastH3 Omni × SelfLift 超分": "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8步 多参考单采": "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K重生成 OpenH3Regenerate2K (768P草稿直出2560)": "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10步 运动强化单采 (Singularity v2 × 10Eros-Max)": "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "透明视频 单采抠像 (H3 Transparent)": "Transparent Video Single-Pass Keying (H3 Transparent)", "4合1终极加速 (DMAD 8步 SelfLift 6+2 + 参考降分 + SegAttention)": "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer 结构控制 (控制LoRA + 4步LoRA 逐帧驱动)": "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director 极速双采 (MiniMaxH3 Director 移植)": "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "双采2K（官方条件放大）": "Dual-Pass 2K (official condition upscale)", "PDMD 4步 SelfLift 双采 (4+2)": "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2步 极速试稿 (单采)": "PDMD 2-step Turbo Draft (single-pass)", "PTD 4步 Ref2VA 单采 (参考图加速)": "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8步 SelfLift 双采 (8+4)": "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 双采 (Ref2VA 锁脸)": "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8步+2步 双采 (Ref2VA 锁脸)": "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3步 渐进放大双采 (2+1 1080p直出)": "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8步+4步 渐进放大双采 (8+4 1080p直出)": "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika 8步 高动态长视频 (导演台双采)": "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "视频替换 (V2V 人物替换)": "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B 单采 (4/6/8步 GGUF)": "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Viggle Remake 视频改写 (6步 换人/增删改)": "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake 视频改写+逐帧换脸 (6步 换人)": "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI6+2高低噪采样": "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "音乐卡点节奏": "Rhythm Music", "BSAI极速一采 (6+2高低噪, 0.5MP→3D放大x2→1080p)": "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI标准二采 (lms 低噪2步)": "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI极速二采 (euler beta 4步 0.55)": "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift二采 (lcm + refiner 0.7)": "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI分块二采 (n_tiles=2 pad128 batch4)": "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI极速二采 v2.0 (euler beta 3步 0.55)": "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0渐进二采 (低清腿 euler 2+2)": "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI高清二采3步 (euler3步 0.55)": "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift3+1二采 (euler渐进)": "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela三步双采": "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4步适配器 (标准VAE)": "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4步DWD (像素直出)": "pi-H3 1.5 4-step DWD (direct pixels)" }, cycleLabels: ["Sol-H3 Self-Lift Dual-Pass (Default)", "MV Dual-Pass (v3.2 Original)", "Live Voice HD (Audio >=12 steps)", "FastH3-Trim", "FastH3 4-Step VSA", "Turbo-v4", "DMAD 4-Step", "Action Combo", "4K Direct (Secret Sauce)", "FastH3 Omni 8-Step Single-Pass", "Dual-Pass 2K (HyperVAE 2x)", "QAD-v2 8-Step", "Live Com. 01 Text Dubbing", "Live Com. 02 ref_audio Timbre", "Live Com. 03 lip_voice Lip-sync", "Live Commerce (Auto)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-Step Multi-Ref", "4K Regenerate (OpenH3Regenerate2K)", "PRISM 10-Step Motion Boost", "Transparent Single-Pass (H3 Keying)", "4-in-1 Ultimate Accel (DMAD 8-Step SelfLift 6+2)", "SolarRenderer Structure Control (4-Step LoRA + Control LoRA)", "Director Fast Dual-Pass (8+3, MiniMaxH3 Director Port)", "Dual-Pass 2K (Official Conditioning Upscale)", "PDMD 4-Step SelfLift Dual-Pass (4+2)", "PDMD 2-Step Fast Draft (Single)", "PTD 4-Step Ref2VA Single-Pass (Ref-Accel)", "ACC 8-Step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 (Ref2VA Face-Lock)", "PIKA H3 Flex 8+2 (Ref2VA Face-Lock)", "TaoMate HD (4+3, Half-Res Lift, 1080p)", "TaoMate HD (8+4, Half-Res Lift, 1080p)", "Singularity V2 + Pika 8-Step (High-Motion)", "Video Recast (V2V Character Swap)", "HyperFlow Flash 14B (4/6/8-Step)", "Video Remix (No-LoRA Swap)", "Viggle Remake 6-Step", "Viggle Remake + FaceSwap", "Preset 1 (6+2 Split, beta)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2, 0.5MP->1080p)", "Preset 2 (lms 2-Step)", "BSAI Turbo 2nd Pass (beta 4-Step 0.55)", "BSAI SelfLift 2nd Pass (lcm + Refiner 0.7)", "BSAI Tiled 2nd Pass (n_tiles 2)", "BSAI Turbo v2.0 2nd (beta 3-Step 0.55)", "BSAI SelfLift v2.0 2nd (progressive 2+2)", "Preset 3 (euler 3-Step, 0.55)", "Preset 4 (SelfLift 3+1 Progressive)", "BSAI Tela 3-Step Dual-Pass (Tela Engine)", "pi-H3 1.5 4-Step (Adapter, Std VAE)", "pi-H3 1.5 4-Step DWD (Direct Pixels)"], tints: [{ color: "#94a3b8", border: "#475569" }, { color: "#a5b4fc", border: "#6366f1" }, { color: "#86efac", border: "#16a34a" }, { color: "#fdba74", border: "#ea580c" }, { color: "#fca5a5", border: "#dc2626" }, { color: "#fde047", border: "#ca8a04" }, { color: "#fb923c", border: "#ea580c" }, { color: "#f87171", border: "#b91c1c" }, { color: "#facc15", border: "#a16207" }, { color: "#22d3ee", border: "#0891b2" }, { color: "#a78bfa", border: "#7c3aed" }, { color: "#5eead4", border: "#0d9488" }, { color: "#4ade80", border: "#15803d" }, { color: "#38bdf8", border: "#0369a1" }, { color: "#c084fc", border: "#7e22ce" }, { color: "#4ade80", border: "#15803d" }, { color: "#f0abfc", border: "#a21caf" }, { color: "#f9a8d4", border: "#be185d" }, { color: "#fda4af", border: "#e11d48" }, { color: "#a3e635", border: "#4d7c0f" }, { color: "#fbbf24", border: "#b45309" }, { color: "#f472b6", border: "#be185d" }, { color: "#7dd3fc", border: "#0284c7" }, { color: "#a5b4fc", border: "#6366f1" }, { color: "#f9a8d4", border: "#be185d" }, { color: "#93c5fd", border: "#2563eb" }, { color: "#a7f3d0", border: "#059669" }, { color: "#e9d5ff", border: "#7e22ce" }, { color: "#f9a8d4", border: "#be185d" }, { color: "#bef264", border: "#65a30d" }, { color: "#c7d2fe", border: "#4338ca" }, { color: "#67e8f9", border: "#0e7490" }, { color: "#c4b5fd", border: "#6d28d9" }, { color: "#f97316", border: "#c2410c" }, { color: "#22d3ee", border: "#0e7490" }, { color: "#f0abfc", border: "#a21caf" }, { color: "#d8b4fe", border: "#6b21a8" }, { color: "#c084fc", border: "#7e22ce" }, { color: "#43e0d0", border: "#0e7490" }, { color: "#5eead4", border: "#0f766e" }, { color: "#fcd34d", border: "#d97706" }, { color: "#67e8f9", border: "#0e7490" }, { color: "#7dd3fc", border: "#0284c7" }, { color: "#93c5fd", border: "#2563eb" }, { color: "#a5b4fc", border: "#6366f1" }, { color: "#c7d2fe", border: "#4338ca" }, { color: "#818cf8", border: "#4f46e5" }, { color: "#a78bfa", border: "#7c3aed" }, { color: "#fcd34d", border: "#b45309" }, { color: "#c084fc", border: "#7e22ce" }, { color: "#f0abfc", border: "#a21caf" }, { color: "#5eead4", border: "#0d9488" }, { color: "#fca5a5", border: "#b91c1c" }] },
+        { key: "render_pipeline", en: "Pipeline", desc_en: "Render pipeline (all model recipes are selected here, v14.280): Sol-H3 Self-Lift dual-pass (default) -> MV Dual-Pass (v14.280: mirror of the Film Factory v3.2 MV example workflow (128-minute feature edition), node 250 widgets_values verbatim; first pass 8 steps euler/simple shift 12/3 denoise 1.0 + refine pass 4 steps denoise 0.45 + latent x2.0 with minimax_h3_latent_upscaler_3d_fp16.safetensors (SelfLift 3D latent upscale) + align_to=32px + tiled 4x256 overlap + audio_context_length=0 (pure lip-sync contract: audio sourced externally from lip_audio, no model-side latent audio chain; refine audio locked 0.0, no external audio redraw) -> FastH3-Trim (8+4) -> FastH3 4-step VSA (4+2) -> Turbo-v4 (6+4, shift 12/3) -> DMAD 4-step (4+2, lcm) -> action combo (8+4, euler) -> 4K direct secret sauce (self-lift 6+3, latent x2.0 -> DLSS5 pixel upscale to 4K) -> FastH3 Omni 8-step single-pass (skips refine; switch the loader to the Omni model + VSA) -> dual-pass 2K (8+4, latent not upscaled + HyperVAE 2x decode -> 2x pixels -> 2K, audio refine inherits w33 0.7) -> Live Commerce voice modes v14.220: 01 pure-text dubbing (all three audio ports ignored; model reads the storyboard lines with its default voice), 02 ref_audio timbre dubbing (model reads the lines but the voice follows ref_audio; lip_audio/lip_voice ignored), 03 lip_voice lip-sync (model does not generate audio; sound comes entirely from lip_voice driving the mouth; ref_audio ignored; lip_audio is MV-only, but once lip_audio is connected it takes TOP priority on every pipeline and mutes ref_audio/lip_voice, v14.270) -> live commerce fully automatic (12+4 one-click tier: audio_context_length=0 + context off from clip2; manual parameters are ignored) -> H25 Hybrid 8-Step Multi-Ref (v14.223, Bilibili BV1dygg6EE6W: H25 Hybrid = base FL2VA + overlay Ref2VA, Block Range Additive 25-49, + LightX2V 8-step FL2V accel LoRA; 8-step single-pass euler/simple shift 12/3 denoise 1.0, refine skipped; switch the Loader to minimax_h3_hybrid_fl2va_ref2va_b25-49-int8 and the accel-LoRA slot to minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16) -> 4K Regenerate OpenH3Regenerate2K (v14.229, Bilibili BV13uxT66EWq: NVLabs open model regenerates a 768P draft (1344x768) to 2560x1440 in 3 refine steps; tier = 4-step draft + 3-step regenerate (denoise 1.0) + latent x1.9; CFG 1.0 set on the sampler; Loader must use the merged LoRA: OpenH3 Refiner 0.7 + fl2v turbo 1.0 + lms sharp 1.0; region license excludes EU/UK/KR/US) -> PRISM 10-Step Motion Boost (v14.231, Bilibili BV1Vino6qE2F: Singularity v2 x 10Eros-Max merged Ref2VA model, HuggingFace OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM int8 20.3GB; euler/simple 10 steps denoise 1.0, no LoRA, single-pass, refine skipped; switch the Loader to Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors; 5-part prompt recommended) -> Transparent Single-Pass (v14.233, Bilibili BV1arJX69E7L: generate H3 over a flat solid backdrop (green/blue/pure black), 10-step single-pass euler/simple shift 12/3 denoise 1.0, refine skipped so the backdrop stays uniform for clean keying; pair with the 4-step turbo LoRA (~0.8, or ~20 steps without); then key with BSAI_H3_TransparentKey + export with BSAI_H3_SaveTransparentVideo to ProRes 4444 / WebM VP9 / RGBA PNG; prompt must state the flat backdrop, no floor/horizon) -> 4-in-1 Ultimate Accel (v14.234, Bilibili BV1WWxT6cEdY): DMAD 4-step LoRA (official 20 steps -> 8, -57.5%) + SegAttention 2.2.0 (KJNodes PatchSegAttentionKJ, -81% stacked) + reference-input half downscale (-93.25% stacked) + SelfLift dual-pass (6 half-res draft steps + 2 full-res refine steps = 8 NFE, latent x2.0); tier = 6+2, ref half forced, SegAttention co-detected; calm dialogue scenes recommended, dial back for high-motion). -> SolarRenderer Structure Control (v14.235, Bilibili BV1Phxu6PE93: FastH3-Omni + Singularity V2 base; control LoRA reads a structure video frame-by-frame (3D greybox/normal map/DW pose/OpenPose/depth/bbox = video ControlNet) + 4-step LoRA (sampling down to 4 steps); causal version generates block-by-block in real time, each block reads only the previous 5 blocks; tier = 4-step low-res SelfLift draft + 4-step full-res refine (latent x2.0) = 8 NFE, ref_image_size forced max (structure detail kept); Loader suggested: solarrenderer control LoRA + 4-step LoRA (~0.8, FastH3-Omni/Singularity V2 base); feed structure-video frame strips as reference input; prompt must describe camera cuts/landing/environment in detail or the model only outputs the greybox cubes; output can be followed by NVIDIA RTX VFX (Frame Generation 24->48FPS + Super Resolution 2K)). -> PDMD 4-Step SelfLift Dual-Pass (v14.258, UCSD x ByteDance, arXiv 2609.35768 published 2026-09-23/29): PDMD 4-step distillation LoRA - first pass 4 steps (paper 4-step contract, VideoGen-Eval total 83.17, beating all 4-step distillation baselines) + 2-step full-res refine (latent x2.0) = 6 NFE; Loader should mount the Kijai-converted LoRA minimax_h3_pdmd_4step_lora_avg_rank_57_bf16.safetensors (Kijai/MiniMax-H3-experimental, standard H3 LoRA path, no custom node needed; rank128 original on pdmd2026 HF); model card requires shift 12/3 + base-model scheduler config; student model targets 1344x768; positioned for fast output/drafting, final-picture quality still refers to dual-pass 2K / 8-step tiers. -> PDMD 2-Step Fast Draft Single (v14.258): PDMD 2-step distillation (pdmd_2NFE_lora, Kijai-converted minimax_h3_pdmd_2step_lora_avg_rank_38_bf16.safetensors) = 2 NFE single-pass direct output; positioned for rapid drafting / shot screening only, NOT for final footage (community note: low-step detail collapses easily, final work needs >=6 steps or dual-pass). -> PTD 4-Step Ref2VA Single-Pass (v14.258, Taobao Content-AI, released 2026-10-20/22, HF MiniMax-H3-Ref2VA-PTD-4Step rank128 bf16 5.58GB; author H20 measured 1344x768/243 frames/4 NFE end-to-end): PTD per-hop Ref2VA acceleration LoRA = reference-image-to-audiovideo 4-step single pass; requires the Ref2VA base model (unpruned ~140GB, or the community ComfyUI-PTD-Compact int8 build) - do not select this tier without a matching base; ref_image_size keeps the user value, not forced. -> PIKA H3 Flex 6+2 SelfLift Dual-Pass (v14.310, Bilibili BV1Dy4u67EJo, Pika-Labs Pika-H3-Flex adapters, 6-step distilled, strength 1.0, no second accel LoRA): 6-step single pass with lcm + ManualSigmas fixed knots 1000/750/500/250/100/40 (official distilled schedule, NOT simple linspace), shift 12/3, cfg 1.0; refine SKIPPED because per-step SelfLift on a 587k-token 10s clip costs 287s/step = 6 NFE direct to 960x544 latent, H3 VAE decodes natively to 1920x1088; keep the hybrid b25-49 base (chained hops need the FL2VA last-frame handoff - a pure ref2va base makes hop-2+ render the reference sheet); Ref2VA @image refs lock the face; full speed stack = SegAttention + Sol-Attn + Sol VAE. -> TaoMate HD Progressive Lift (v14.304, Bilibili BV1Ui4G6nEXs, slmonker/TaoMate-HD-preview-comfy 3-step distilled progressive-lift LoRA, strength 1.0, no second accel LoRA): 4-step half-res first pass (set the canvas to HALF the target: 960x544 for 1080p) + 3-step refine (denoise 0.45) with a real 3D latent upscaler at its trained x2.0 (auto-picked h3_clean_latent_upscaler...) = 7 NFE to 1920x1088; automatic temporal chunking disabled (per-chunk noise seeds cause seam flicker); cfg 1.0, euler+simple, shift 12/3. -> Singularity V2 + Pika H3 8-Step High-Motion (v14.322, Bilibili BV1y8446DExi): Singularity v2 base + Pika 8-step HD turbo LoRA (pika_h3_flex_turbo_8step_hd_ref2va, official contract 8 steps / CFG 1.0 / euler-simple / shift 12-3, Flex style 0.6 baked; LightX2V 8-step 768p as an alternative) = 8-step first pass + SelfLift progressive 3-step refine (denoise 0.40, latent x2.0, 3D latent upscaler, tiled 4x128) = 11 NFE, audio locked in refine (8 steps clear the ~6-step H3 audio floor); stage-1 carries ONE high-motion LoRA (Motion_Repair_V2 / H3_Fight_Flow_V1 / H3_Combat_V2, never stack all), stage-2 keeps it at 0.3-0.4; enable one_shot_mode + motion context for 27s / 30s chained long takes; optional +6-step audio LoRA off by default. TaoMate HD 8+4 (v14.323) = the same TaoMate HD tier with 8 first-pass + 4 refine steps = 12 NFE (same LoRA, same x2.0 lift, same 16-tile refine). -> HyperFlow H3 Flash 14B (v14.339, Bilibili BV13oWJ6uEQZ; Video Rebirth low-rank compressed 13.7B/13.9B, GGUF): the official 4/6/8-step fixed sigmas (flow shift 12 is baked in, do not stack the model shift on top) + euler + CFG 1.0 single forward pass + no negative prompt, single-pass direct output (all four official templates t2v/i2v/flf2v/ref2v ship without a second pass); load the weights with the HyperFlow GGUF Loader as minimax_h3_fl2va/ref2va_hyperflow_flash_14b-Q4_K_M.gguf, the full-size H3 acceleration LoRAs do not match its layer names and must not be stacked; 1344x768 / 124 frames (5.2s) / 24fps / 32kHz stereo by default, runs on a 24GB-class card, untested at 16GB.", cycle: ["Sol-H3 Self-Lift Dual-Pass (default)", "MV Dual-Pass (Film Factory v3.2 original)", "Live Dub HD (audio 12+ steps)", "FastH3-Trim", "FastH3 4-step VSA", "Turbo-v4", "DMAD 4-step", "Action Combo", "4K Direct Secret Sauce", "FastH3 Omni 8-step Single-Pass", "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2 8-step", "Live Commerce 01 Text Dubbing (no audio inputs)", "Live Commerce 02 ref_audio Voice Reference", "Live Commerce 03 lip_voice Lip-Sync", "Live Commerce (fully automatic)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "Transparent Video Single-Pass Keying (H3 Transparent)", "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "Dual-Pass 2K (official condition upscale)", "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2-step Turbo Draft (single-pass)", "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Video Remix (no-LoRA character swap + motion transfer)", "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4-step DWD (direct pixels)", "BSAI level_match", "LongVideo Inherit Chain (latent carry 22f)", "LongVideo Visual Cut (0f, chain reset)", "LongVideo Guide 22 (camera change)", "LongVideo Hard AV 39 (locked A/V seam)", "LongVideo Soft AV 39 (video exact, audio feather)"], cycleAliases: { "MV Dual-Pass (电影工厂 v3.2 原版)": "MV Dual-Pass (Film Factory v3.2 original)", "Sol-H3 Self-Lift 双采 (默认)": "Sol-H3 Self-Lift Dual-Pass (default)", "直播配音高清（音频≥12步）": "Live Dub HD (audio 12+ steps)", "FastH3-4步VSA": "FastH3 4-step VSA", "DMAD-4步": "DMAD 4-step", "武戏组合拳": "Action Combo", "4K直出 秘制酱料": "4K Direct Secret Sauce", "FastH3 Omni 8步单采": "FastH3 Omni 8-step Single-Pass", "双采2K（HyperVAE 2x 解码）": "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2-8步": "QAD-v2 8-step", "直播带货·01 纯文本配音（三口不接）": "Live Commerce 01 Text Dubbing (no audio inputs)", "直播带货·02 ref_audio音色参考配音（只接参考）": "Live Commerce 02 ref_audio Voice Reference", "直播带货·03 lip_voice对口型（只接现成主播音频）": "Live Commerce 03 lip_voice Lip-Sync", "直播带货（全自动）": "Live Commerce (fully automatic)", "FastH3 Omni × SelfLift 超分": "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8步 多参考单采": "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K重生成 OpenH3Regenerate2K (768P草稿直出2560)": "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10步 运动强化单采 (Singularity v2 × 10Eros-Max)": "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "透明视频 单采抠像 (H3 Transparent)": "Transparent Video Single-Pass Keying (H3 Transparent)", "4合1终极加速 (DMAD 8步 SelfLift 6+2 + 参考降分 + SegAttention)": "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer 结构控制 (控制LoRA + 4步LoRA 逐帧驱动)": "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director 极速双采 (MiniMaxH3 Director 移植)": "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "双采2K（官方条件放大）": "Dual-Pass 2K (official condition upscale)", "PDMD 4步 SelfLift 双采 (4+2)": "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2步 极速试稿 (单采)": "PDMD 2-step Turbo Draft (single-pass)", "PTD 4步 Ref2VA 单采 (参考图加速)": "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8步 SelfLift 双采 (8+4)": "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 双采 (Ref2VA 锁脸)": "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8步+2步 双采 (Ref2VA 锁脸)": "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3步 渐进放大双采 (2+1 1080p直出)": "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8步+4步 渐进放大双采 (8+4 1080p直出)": "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika 8步 高动态长视频 (导演台双采)": "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "视频替换 (V2V 人物替换)": "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B 单采 (4/6/8步 GGUF)": "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Viggle Remake 视频改写 (6步 换人/增删改)": "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake 视频改写+逐帧换脸 (6步 换人)": "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI6+2高低噪采样": "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "音乐卡点节奏": "Rhythm Music", "BSAI极速一采 (6+2高低噪, 0.5MP→3D放大x2→1080p)": "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI标准二采 (lms 低噪2步)": "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI极速二采 (euler beta 4步 0.55)": "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift二采 (lcm + refiner 0.7)": "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI分块二采 (n_tiles=2 pad128 batch4)": "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI极速二采 v2.0 (euler beta 3步 0.55)": "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0渐进二采 (低清腿 euler 2+2)": "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI高清二采3步 (euler3步 0.55)": "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift3+1二采 (euler渐进)": "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela三步双采": "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4步适配器 (标准VAE)": "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4步DWD (像素直出)": "pi-H3 1.5 4-step DWD (direct pixels)", "BSAI level_match 逐区域接缝对齐": "BSAI level_match" , "长视频·继承链路（latent 直承）": "LongVideo Inherit Chain (latent carry 22f)", "长视频·视觉切换（0帧换场）": "LongVideo Visual Cut (0f, chain reset)", "长视频·引导22帧（换机位）": "LongVideo Guide 22 (camera change)", "长视频·硬衔接39帧（锁音画）": "LongVideo Hard AV 39 (locked A/V seam)", "长视频·软衔接39帧（画面锁死·音频羽化）": "LongVideo Soft AV 39 (video exact, audio feather)"}, cycleLabels: ["Sol-H3 Self-Lift Dual-Pass (Default)", "MV Dual-Pass (v3.2 Original)", "Live Voice HD (Audio >=12 steps)", "FastH3-Trim", "FastH3 4-Step VSA", "Turbo-v4", "DMAD 4-Step", "Action Combo", "4K Direct (Secret Sauce)", "FastH3 Omni 8-Step Single-Pass", "Dual-Pass 2K (HyperVAE 2x)", "QAD-v2 8-Step", "Live Com. 01 Text Dubbing", "Live Com. 02 ref_audio Timbre", "Live Com. 03 lip_voice Lip-sync", "Live Commerce (Auto)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-Step Multi-Ref", "4K Regenerate (OpenH3Regenerate2K)", "PRISM 10-Step Motion Boost", "Transparent Single-Pass (H3 Keying)", "4-in-1 Ultimate Accel (DMAD 8-Step SelfLift 6+2)", "SolarRenderer Structure Control (4-Step LoRA + Control LoRA)", "Director Fast Dual-Pass (8+3, MiniMaxH3 Director Port)", "Dual-Pass 2K (Official Conditioning Upscale)", "PDMD 4-Step SelfLift Dual-Pass (4+2)", "PDMD 2-Step Fast Draft (Single)", "PTD 4-Step Ref2VA Single-Pass (Ref-Accel)", "ACC 8-Step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 (Ref2VA Face-Lock)", "PIKA H3 Flex 8+2 (Ref2VA Face-Lock)", "TaoMate HD (4+3, Half-Res Lift, 1080p)", "TaoMate HD (8+4, Half-Res Lift, 1080p)", "Singularity V2 + Pika 8-Step (High-Motion)", "Video Recast (V2V Character Swap)", "HyperFlow Flash 14B (4/6/8-Step)", "Video Remix (No-LoRA Swap)", "Viggle Remake 6-Step", "Viggle Remake + FaceSwap", "Preset 1 (6+2 Split, beta)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2, 0.5MP->1080p)", "Preset 2 (lms 2-Step)", "BSAI Turbo 2nd Pass (beta 4-Step 0.55)", "BSAI SelfLift 2nd Pass (lcm + Refiner 0.7)", "BSAI Tiled 2nd Pass (n_tiles 2)", "BSAI Turbo v2.0 2nd (beta 3-Step 0.55)", "BSAI SelfLift v2.0 2nd (progressive 2+2)", "Preset 3 (euler 3-Step, 0.55)", "Preset 4 (SelfLift 3+1 Progressive)", "BSAI Tela 3-Step Dual-Pass (Tela Engine)", "pi-H3 1.5 4-Step (Adapter, Std VAE)", "pi-H3 1.5 4-Step DWD (Direct Pixels)", "BSAI Level-Match (Seam Align)", "LongVideo Inherit (latent 22f)", "LongVideo Visual Cut (0f)", "LongVideo Guide 22 (re-angle)", "LongVideo Hard AV 39", "LongVideo Soft AV 39 (audio feather)"], tints: [{ color: "#94a3b8", border: "#475569" }, { color: "#a5b4fc", border: "#6366f1" }, { color: "#86efac", border: "#16a34a" }, { color: "#fdba74", border: "#ea580c" }, { color: "#fca5a5", border: "#dc2626" }, { color: "#fde047", border: "#ca8a04" }, { color: "#fb923c", border: "#ea580c" }, { color: "#f87171", border: "#b91c1c" }, { color: "#facc15", border: "#a16207" }, { color: "#22d3ee", border: "#0891b2" }, { color: "#a78bfa", border: "#7c3aed" }, { color: "#5eead4", border: "#0d9488" }, { color: "#4ade80", border: "#15803d" }, { color: "#38bdf8", border: "#0369a1" }, { color: "#c084fc", border: "#7e22ce" }, { color: "#4ade80", border: "#15803d" }, { color: "#f0abfc", border: "#a21caf" }, { color: "#f9a8d4", border: "#be185d" }, { color: "#fda4af", border: "#e11d48" }, { color: "#a3e635", border: "#4d7c0f" }, { color: "#fbbf24", border: "#b45309" }, { color: "#f472b6", border: "#be185d" }, { color: "#7dd3fc", border: "#0284c7" }, { color: "#a5b4fc", border: "#6366f1" }, { color: "#f9a8d4", border: "#be185d" }, { color: "#93c5fd", border: "#2563eb" }, { color: "#a7f3d0", border: "#059669" }, { color: "#e9d5ff", border: "#7e22ce" }, { color: "#f9a8d4", border: "#be185d" }, { color: "#bef264", border: "#65a30d" }, { color: "#c7d2fe", border: "#4338ca" }, { color: "#67e8f9", border: "#0e7490" }, { color: "#c4b5fd", border: "#6d28d9" }, { color: "#f97316", border: "#c2410c" }, { color: "#22d3ee", border: "#0e7490" }, { color: "#f0abfc", border: "#a21caf" }, { color: "#d8b4fe", border: "#6b21a8" }, { color: "#c084fc", border: "#7e22ce" }, { color: "#43e0d0", border: "#0e7490" }, { color: "#5eead4", border: "#0f766e" }, { color: "#fcd34d", border: "#d97706" }, { color: "#67e8f9", border: "#0e7490" }, { color: "#7dd3fc", border: "#0284c7" }, { color: "#93c5fd", border: "#2563eb" }, { color: "#a5b4fc", border: "#6366f1" }, { color: "#c7d2fe", border: "#4338ca" }, { color: "#818cf8", border: "#4f46e5" }, { color: "#a78bfa", border: "#7c3aed" }, { color: "#fcd34d", border: "#b45309" }, { color: "#c084fc", border: "#7e22ce" }, { color: "#f0abfc", border: "#a21caf" }, { color: "#5eead4", border: "#0d9488" }, { color: "#fca5a5", border: "#b91c1c" }, { color: "#6ee7b7", border: "#059669" }, { color: "#7c9cff", border: "#3b5bdb" }, { color: "#8d99ae", border: "#495057" }, { color: "#7ee0c8", border: "#0ca678" }, { color: "#ffb37a", border: "#e8590c" }, { color: "#f7a6d8", border: "#c2255c" }] },
         // v14.193: 视觉锚点已改为全自动（自动记录+自动注入）——
         // 不再有手动输入 widget（visual_anchor_notes 已移除），也不新增端口。
         // 每个分镜渲染时自动把"此前分镜正文的全部可见视觉元素状态"
@@ -8721,6 +8927,8 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     };
     runtime.renderGlobalAssetPanel = renderGlobalAssetPanel;
     runtime._gpOverlay = gpOverlay;
+    // v2.200: 注册到模块级表, 供 h3ResolveGraph 在图/轮询里找节点(不依赖 window.comfyAPI)
+    h3RegisterNode(node);
 
     renderGlobalAssetPanel();
 
@@ -8765,7 +8973,7 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
             if (newText === runtime._lastPromptSourceText) return;
             runtime._lastPromptSourceText = newText;
 
-            // Split at first [分镜N] marker
+            // Split at first storyboard marker ([段N]/[分镜N]/prompt_NN)
             const _h3src = h3SplitSource(newText);
             const globalText = _h3src.globalText;
             const storyboardText = _h3src.storyboardText;
@@ -8853,6 +9061,7 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
                             fresh.duration = String(seg.duration || fresh.duration);
                             fresh._storyboardFilled = true;
                             delete fresh.external_prompt;
+                            h3ApplySegmentName(fresh, seg);
                         }
                         runtime.state.clips.push(fresh);
                         changed = true;
@@ -8876,6 +9085,7 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
                             clip.duration = newDur;
                             changed = true;
                         }
+                        if (h3ApplySegmentName(clip, seg)) changed = true;
                         clip.validated = false;
                     }
                     // Remove excess CLIPs when storyboard has fewer segments
@@ -9175,7 +9385,7 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
             one_shot_mode: ["off (storyboard)","on (one-shot)"],
             one_shot_sampling: ["Single-pass seamless (recommended)","Dual-pass HD (seam risk)","Dual-pass seamless (8+4)","Dual-pass seamless 2K (8+4)"],
             refine_sampler: ["inherit","euler","res_multistep","dpmpp_2m","lcm","ddim"],
-            render_pipeline: ["Sol-H3 Self-Lift Dual-Pass (default)", "MV Dual-Pass (Film Factory v3.2 original)", "Live Dub HD (audio 12+ steps)", "FastH3-Trim", "FastH3 4-step VSA", "Turbo-v4", "DMAD 4-step", "Action Combo", "4K Direct Secret Sauce", "FastH3 Omni 8-step Single-Pass", "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2 8-step", "Live Commerce 01 Text Dubbing (no audio inputs)", "Live Commerce 02 ref_audio Voice Reference", "Live Commerce 03 lip_voice Lip-Sync", "Live Commerce (fully automatic)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "Transparent Video Single-Pass Keying (H3 Transparent)", "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "Dual-Pass 2K (official condition upscale)", "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2-step Turbo Draft (single-pass)", "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Video Remix (no-LoRA character swap + motion transfer)", "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4-step DWD (direct pixels)"],
+            render_pipeline: ["Sol-H3 Self-Lift Dual-Pass (default)", "MV Dual-Pass (Film Factory v3.2 original)", "Live Dub HD (audio 12+ steps)", "FastH3-Trim", "FastH3 4-step VSA", "Turbo-v4", "DMAD 4-step", "Action Combo", "4K Direct Secret Sauce", "FastH3 Omni 8-step Single-Pass", "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2 8-step", "Live Commerce 01 Text Dubbing (no audio inputs)", "Live Commerce 02 ref_audio Voice Reference", "Live Commerce 03 lip_voice Lip-Sync", "Live Commerce (fully automatic)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "Transparent Video Single-Pass Keying (H3 Transparent)", "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "Dual-Pass 2K (official condition upscale)", "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2-step Turbo Draft (single-pass)", "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Video Remix (no-LoRA character swap + motion transfer)", "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4-step DWD (direct pixels)", "BSAI level_match", "LongVideo Inherit Chain (latent carry 22f)", "LongVideo Visual Cut (0f, chain reset)", "LongVideo Guide 22 (camera change)", "LongVideo Hard AV 39 (locked A/V seam)", "LongVideo Soft AV 39 (video exact, audio feather)"],
         };
         function detect(w) {
             const n = w.length;
@@ -9250,7 +9460,7 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
             one_shot_mode: { "off (分镜模式)": "off (storyboard)", "on (一镜到底)": "on (one-shot)" },
             one_shot_sampling: { "单采无缝 (推荐)": "Single-pass seamless (recommended)", "双采高清 (接缝风险)": "Dual-pass HD (seam risk)", "双采无缝 (8+4)": "Dual-pass seamless (8+4)", "双采无缝 2K (8+4)": "Dual-pass seamless 2K (8+4)" },
             refine_sampler: { "inherit (跟随一采)": "inherit" },
-            render_pipeline: { "MV Dual-Pass (电影工厂 v3.2 原版)": "MV Dual-Pass (Film Factory v3.2 original)", "Sol-H3 Self-Lift 双采 (默认)": "Sol-H3 Self-Lift Dual-Pass (default)", "直播配音高清（音频≥12步）": "Live Dub HD (audio 12+ steps)", "FastH3-4步VSA": "FastH3 4-step VSA", "DMAD-4步": "DMAD 4-step", "武戏组合拳": "Action Combo", "4K直出 秘制酱料": "4K Direct Secret Sauce", "FastH3 Omni 8步单采": "FastH3 Omni 8-step Single-Pass", "双采2K（HyperVAE 2x 解码）": "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2-8步": "QAD-v2 8-step", "直播带货·01 纯文本配音（三口不接）": "Live Commerce 01 Text Dubbing (no audio inputs)", "直播带货·02 ref_audio音色参考配音（只接参考）": "Live Commerce 02 ref_audio Voice Reference", "直播带货·03 lip_voice对口型（只接现成主播音频）": "Live Commerce 03 lip_voice Lip-Sync", "直播带货（全自动）": "Live Commerce (fully automatic)", "FastH3 Omni × SelfLift 超分": "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8步 多参考单采": "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K重生成 OpenH3Regenerate2K (768P草稿直出2560)": "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10步 运动强化单采 (Singularity v2 × 10Eros-Max)": "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "透明视频 单采抠像 (H3 Transparent)": "Transparent Video Single-Pass Keying (H3 Transparent)", "4合1终极加速 (DMAD 8步 SelfLift 6+2 + 参考降分 + SegAttention)": "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer 结构控制 (控制LoRA + 4步LoRA 逐帧驱动)": "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director 极速双采 (MiniMaxH3 Director 移植)": "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "双采2K（官方条件放大）": "Dual-Pass 2K (official condition upscale)", "PDMD 4步 SelfLift 双采 (4+2)": "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2步 极速试稿 (单采)": "PDMD 2-step Turbo Draft (single-pass)", "PTD 4步 Ref2VA 单采 (参考图加速)": "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8步 SelfLift 双采 (8+4)": "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 双采 (Ref2VA 锁脸)": "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8步+2步 双采 (Ref2VA 锁脸)": "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3步 渐进放大双采 (2+1 1080p直出)": "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8步+4步 渐进放大双采 (8+4 1080p直出)": "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika 8步 高动态长视频 (导演台双采)": "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "视频替换 (V2V 人物替换)": "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B 单采 (4/6/8步 GGUF)": "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Viggle Remake 视频改写 (6步 换人/增删改)": "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake 视频改写+逐帧换脸 (6步 换人)": "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI6+2高低噪采样": "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "音乐卡点节奏": "Rhythm Music", "BSAI极速一采 (6+2高低噪, 0.5MP→3D放大x2→1080p)": "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI标准二采 (lms 低噪2步)": "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI极速二采 (euler beta 4步 0.55)": "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift二采 (lcm + refiner 0.7)": "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI分块二采 (n_tiles=2 pad128 batch4)": "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI极速二采 v2.0 (euler beta 3步 0.55)": "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0渐进二采 (低清腿 euler 2+2)": "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI高清二采3步 (euler3步 0.55)": "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift3+1二采 (euler渐进)": "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela三步双采": "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4步适配器 (标准VAE)": "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4步DWD (像素直出)": "pi-H3 1.5 4-step DWD (direct pixels)" },
+            render_pipeline: { "MV Dual-Pass (电影工厂 v3.2 原版)": "MV Dual-Pass (Film Factory v3.2 original)", "Sol-H3 Self-Lift 双采 (默认)": "Sol-H3 Self-Lift Dual-Pass (default)", "直播配音高清（音频≥12步）": "Live Dub HD (audio 12+ steps)", "FastH3-4步VSA": "FastH3 4-step VSA", "DMAD-4步": "DMAD 4-step", "武戏组合拳": "Action Combo", "4K直出 秘制酱料": "4K Direct Secret Sauce", "FastH3 Omni 8步单采": "FastH3 Omni 8-step Single-Pass", "双采2K（HyperVAE 2x 解码）": "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2-8步": "QAD-v2 8-step", "直播带货·01 纯文本配音（三口不接）": "Live Commerce 01 Text Dubbing (no audio inputs)", "直播带货·02 ref_audio音色参考配音（只接参考）": "Live Commerce 02 ref_audio Voice Reference", "直播带货·03 lip_voice对口型（只接现成主播音频）": "Live Commerce 03 lip_voice Lip-Sync", "直播带货（全自动）": "Live Commerce (fully automatic)", "FastH3 Omni × SelfLift 超分": "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8步 多参考单采": "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K重生成 OpenH3Regenerate2K (768P草稿直出2560)": "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10步 运动强化单采 (Singularity v2 × 10Eros-Max)": "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "透明视频 单采抠像 (H3 Transparent)": "Transparent Video Single-Pass Keying (H3 Transparent)", "4合1终极加速 (DMAD 8步 SelfLift 6+2 + 参考降分 + SegAttention)": "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer 结构控制 (控制LoRA + 4步LoRA 逐帧驱动)": "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director 极速双采 (MiniMaxH3 Director 移植)": "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "双采2K（官方条件放大）": "Dual-Pass 2K (official condition upscale)", "PDMD 4步 SelfLift 双采 (4+2)": "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2步 极速试稿 (单采)": "PDMD 2-step Turbo Draft (single-pass)", "PTD 4步 Ref2VA 单采 (参考图加速)": "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8步 SelfLift 双采 (8+4)": "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 双采 (Ref2VA 锁脸)": "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8步+2步 双采 (Ref2VA 锁脸)": "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3步 渐进放大双采 (2+1 1080p直出)": "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8步+4步 渐进放大双采 (8+4 1080p直出)": "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika 8步 高动态长视频 (导演台双采)": "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "视频替换 (V2V 人物替换)": "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B 单采 (4/6/8步 GGUF)": "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Viggle Remake 视频改写 (6步 换人/增删改)": "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake 视频改写+逐帧换脸 (6步 换人)": "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI6+2高低噪采样": "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "音乐卡点节奏": "Rhythm Music", "BSAI极速一采 (6+2高低噪, 0.5MP→3D放大x2→1080p)": "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI标准二采 (lms 低噪2步)": "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI极速二采 (euler beta 4步 0.55)": "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift二采 (lcm + refiner 0.7)": "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI分块二采 (n_tiles=2 pad128 batch4)": "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI极速二采 v2.0 (euler beta 3步 0.55)": "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0渐进二采 (低清腿 euler 2+2)": "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI高清二采3步 (euler3步 0.55)": "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift3+1二采 (euler渐进)": "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela三步双采": "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4步适配器 (标准VAE)": "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4步DWD (像素直出)": "pi-H3 1.5 4-step DWD (direct pixels)", "BSAI level_match 逐区域接缝对齐": "BSAI level_match" , "长视频·继承链路（latent 直承）": "LongVideo Inherit Chain (latent carry 22f)", "长视频·视觉切换（0帧换场）": "LongVideo Visual Cut (0f, chain reset)", "长视频·引导22帧（换机位）": "LongVideo Guide 22 (camera change)", "长视频·硬衔接39帧（锁音画）": "LongVideo Hard AV 39 (locked A/V seam)", "长视频·软衔接39帧（画面锁死·音频羽化）": "LongVideo Soft AV 39 (video exact, audio feather)"},
         };
         function norm(k, v, d) {
             if (ALIAS_CANON[k] && typeof v === "string" && ALIAS_CANON[k][v]) return ALIAS_CANON[k][v];
@@ -9689,6 +9899,7 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
                                 runtime.state.clips[i]._storyboardFilled = true;
                                 delete runtime.state.clips[i].external_prompt;
                                 runtime.state.clips[i].duration = String(segments[i].duration);
+                                h3ApplySegmentName(runtime.state.clips[i], segments[i]);
                             }
                             // Remove excess CLIPs when storyboard has fewer segments
                             if (runtime.state.clips.length > segments.length) {

@@ -281,3 +281,36 @@
 | 源「极速 SelfLift 二采」 | `BSAI SelfLift 5-step @0.5x` | `BSAI SelfLift 2nd (lcm)` | 5+2=7 |
 | 源「极速分块 2 采」 | `Follow` | `BSAI Tiled 2nd` | 6+2（2 tiles/pad128/batch4） |
 
+
+## II. 长视频 5 档（v2.202 · 跨段边界策略）
+
+`render_pipeline` 从 54 档变为 **59 档**，最后 5 档是「长视频」族：采样全部沿用 6+2（1 采 6 步 / 2 采 2 步），
+**只改段与段之间怎么接**。选它们不会改你的画布朝向、时长、帧数，只改边界语义。
+
+| # | 档位（写回值，英文规范值） | 中文别名 | 边界语义 | 段头锁 video | audio | context / audio ctx |
+|---|---|---|---|---|---|---|
+| 55 | `LongVideo Inherit Chain (latent carry 22f)` | 长视频·继承链路（latent 直承） | 钉住上一段已放大的 2x 尾 latent，等于现在工厂的默认接法 | 6 行（22 帧） | 6 行 | `22` / `24` |
+| 56 | `LongVideo Visual Cut (0f, chain reset)` | 长视频·视觉切换（0帧换场） | 整链复位：不带上段 motion context、不写锁尾缓存、掩码全放开 | 0 | 0 | `0` / `0` |
+| 57 | `LongVideo Guide 22 (camera change)` | 长视频·引导22帧（换机位） | 给 22 帧参考但不锁：机位/景别可以换，人物仍连续 | 0（只给引导） | 0 | `22` / `0` |
+| 58 | `LongVideo Hard AV 39 (locked A/V seam)` | 长视频·硬衔接39帧（锁音画） | 39 帧画面 + 音频一起锁死（11 行 / 62 tick），接缝完全不重画 | 11 行（39 帧） | 11 行 / 62 tick | `39` / `39` |
+| 59 | `LongVideo Soft AV 39 (video exact, audio feather)` | 长视频·软衔接39帧（画面锁死·音频羽化） | 画面与 58 一致锁死；音频前 54 tick 锁 0，末 8 tick 半余弦 0→1 羽化 | 11 行 | 54 锁 + 8 羽化 | `39` / `39` |
+
+**选档口诀**
+
+- 同一场景、同一镜位、想接着往下演 → **55 继承**（最省、最连贯）。
+- 换场景 / 换时间 / 换地点 → **56 切场**（一定要它，否则上段内容会渗进来）。
+- 同场景换机位、换景别 → **57 引导**（给参考不给锁，画面才敢动）。
+- 有对白 / 演唱、接缝不能有一帧抖动 → **58 硬衔接**（音画一起钉）。
+- 要「看不出接缝」的成片 → **59 软衔接**（画面钉死，只让音频淡入，规避爆音）。
+
+**硬约束（改这几档时必看）**
+
+1. **AV 前缀只允许 39 / 90 / 141 / 192 / 243 帧**：1 latent 行 = 3.4 帧、1 帧 = 5/3 audio tick，
+   只有这些长度能整除到整 tick。22 帧 → 36.7 tick 非整点，做音画锁会在接缝留半 tick 爆音，
+   所以 57 档只做视频引导不给音画锁；`snap_av_frames(22) = (39, True)` 会抬到 39 并报原因。
+2. 段头锁的掩码由 `bsai_h3_longvideo.override_masks()` 统一改写，**只动段头那几行**，其余帧的
+   mask 原样保留；切场档（56）会把整段掩码全放开（一采已跳过尾锁/上下文，这是兜底）。
+3. 这几档不参与时间分块（`_rp_no_temp_chunk = True`），全局屏蔽 `TEMPORAL_CHUNK_DISABLED=True` 不变。
+4. 想临时强制某个边界语义（不改档位）：`BSAI_H3_LONGVIDEO_MODE=inherit|cut|guide22|hard_av|soft_av`。
+
+**自检**：`python tools/check_long_video_boundary.py`（A 换算 / B 掩码数值 / C 接线 / D 与 084 期预设1 对齐）。

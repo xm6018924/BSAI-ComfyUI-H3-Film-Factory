@@ -44,6 +44,10 @@ import sys as _sys
 
 _TST_SKIP_KEY = "_BSAI_TST_TILE_SKIP"
 
+# v2.161: 进程级计数器, 标记当前处于空间分块 tile forward 段。供 PredCache 残差
+# 预测块缓存识别并直通(残差按整帧几何缓存, 跨 tile 复用会崩 dim0 形状)。
+_PRED_CACHE_TILE_KEY = "_BSAI_PRED_CACHE_TILE_ACTIVE"
+
 # v14.396: 默认仍在 tile forward 内暂停 SelfLift TST(与 v14.380 一致, 规避谱分解
 # 主机烧穿)。设 BSAI_H3_TST_IN_TILES=1/true/on 可保留 TST 在分块二采内生效, 用于
 # A/B 验证「恢复临时一致性校正」是否缓解成片帧间闪烁; 该路径未经实机性能验证,
@@ -615,6 +619,10 @@ def _tiled_model_call(
             "v14.396 BSAI_H3_TST_IN_TILES=1: 分块二采保留 SelfLift TST 注意力 override "
             "(A/B 模式, 未暂停临时一致性校正; 谱分解开销需实机观察)")
 
+    # v2.161: 标记进入 tile forward 段, PredCache 钩子据此直通(与 TST 同一 builtins 通道)。
+    _pred_cache_prev = int(getattr(_builtins, _PRED_CACHE_TILE_KEY, 0))
+    setattr(_builtins, _PRED_CACHE_TILE_KEY, _pred_cache_prev + 1)
+
     try:
         for _ti, (ax_start, ax_end, ov_left, ov_right) in enumerate(plan["regions"]):
             # v14.377: 每块前检查中断。此前分块二采是一个不可打断的长循环 ——
@@ -738,6 +746,7 @@ def _tiled_model_call(
             except Exception:
                 pass
         setattr(_builtins, _TST_SKIP_KEY, _tst_flag_prev)
+        setattr(_builtins, _PRED_CACHE_TILE_KEY, _pred_cache_prev)
         if device.type == "cuda":
             torch.cuda.empty_cache()
 

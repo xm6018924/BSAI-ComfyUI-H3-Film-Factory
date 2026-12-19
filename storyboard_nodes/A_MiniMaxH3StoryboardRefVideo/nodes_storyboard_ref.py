@@ -471,6 +471,13 @@ class A_MiniMaxH3StoryboardRefVideo:
                 "AUDIO",
                 {"tooltip": f"Standalone official <Audio N> reference; ordered after library audios."},
             )
+        optional["frame_bonus"] = (
+            "INT",
+            {
+                "forceInput": True,
+                "tooltip": "Extra frames requested on top of the segment's own frame count. PrefixStream native masked AV consumes the first continuation_frames pixels as handover context, so feeding continuation_frames here restores the full segment length instead of losing those frames at the tail.",
+            },
+        )
         optional["segment_marker"] = SEGMENT_MARKER_INPUT
         return {
             "required": {
@@ -540,7 +547,14 @@ class A_MiniMaxH3StoryboardRefVideo:
             external_video_audios,
             external_audios,
         )
-        frame_count = seconds_to_frames(duration_sec)
+        frame_bonus = int(kwargs.get("frame_bonus") or 0)
+        if frame_bonus > 0:
+            # Add the handover frames BEFORE snapping to the 17k+5 grid, so the
+            # aligned total is the smallest grid point that still holds the full
+            # segment after PrefixStream crops the wired-in context frames.
+            frame_count = align_frame_count(max(5, int(round(float(duration_sec) * FPS)) + frame_bonus))
+        else:
+            frame_count = seconds_to_frames(duration_sec)
         output = MiniMaxH3ReferenceToVideo.execute(
             clip=clip,
             prompt=selected_prompt,
@@ -557,7 +571,7 @@ class A_MiniMaxH3StoryboardRefVideo:
         )
         status = (
             f"Packed {segment_marker_text or 'single full prompt'} ({selected_index}/{segment_count}); "
-            f"this segment is {duration_sec:.3f}s ({duration_source}); "
+            f"this segment is {duration_sec:.3f}s ({duration_source}), requesting {int(frame_count)} frame(s); "
             f"{len(ref_images)} image(s), {len(ref_videos)} video(s), "
             f"{len(ref_audios) + len(ref_video_audios)} audio reference(s) (including {len(ref_video_audios)} paired video audio track(s))."
         )

@@ -42,6 +42,15 @@ FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 BUILD = "motion-context-ram-v14.23-native-api-compat-only"
 _LOG = logging.getLogger("minimax_h3_tail_from_latent.motion_context")
 
+# v14.595 (2026-12-16): 接缝逐区域 level_match 后处理开关。默认 False。
+# 后端「BSAI level_match」档在 extend() 分支内置 True(经本模块句柄), 其余档位 False;
+# 每轮 extend 入口由 extender 复位。disk 接缝校正流程只读此标志, 不反向 import extender。
+SEAM_LEVEL_MATCH = False
+# level_match 移植参数(对齐 NikoDemon80/ComfyUI-H3-Motion-Context level_match.py)。
+_LEVEL_MATCH_CELLS = 12
+_LEVEL_MATCH_GAIN_RANGE = (0.8, 1.25)
+
+
 
 def _native_guide_api_supported():
     """Detect ComfyUI's native arbitrary MiniMax H3 guide API.
@@ -494,6 +503,65 @@ def _photometric_match_segment(images, seam_frame, detect_window=4, end_frame=No
             ).clamp(0.0, 1.0).to(_tail.dtype)
             _i0 = _i1
 
+    return out
+
+
+def _level_match_segment(previous_raw, current_raw, tail_n=4, head_n=64):
+    """逐区域(粗网格)逐通道电平对齐接缝。
+
+    参考 = 上段尾 tail_n 帧平均帧; 当前 = 本段头 head_n 帧逐帧。在 12 格粗网格上
+    算 gain=ref/frame, 3x3 均值平滑, clip[0.8,1.25], 双线性放回原分辨率逐像素乘。
+    只改电平、不改画面/动作; 就地分块写回, 窗口外帧不重写。
+    移植自 NikoDemon80/ComfyUI-H3-Motion-Context level_match.py。
+    """
+    prev = previous_raw
+    curr = current_raw
+    pf = int(prev.shape[0])
+    cf = int(curr.shape[0])
+    tail = min(tail_n, pf)
+    head = min(head_n, cf)
+    if tail < 1 or head < 1:
+        return curr
+
+    ref = prev[pf - tail:].float().mean(dim=0)  # [H,W,C]
+    H, W, C = ref.shape
+    cells = _LEVEL_MATCH_CELLS
+    if H >= W:
+        gh, gw = cells, max(1, int(round(cells * W / H)))
+    else:
+        gw, gh = cells, max(1, int(round(cells * H / W)))
+
+    eps = 1e-3 * float(ref.max().item())
+    F = torch.nn.functional
+    ref_chw = ref.permute(2, 0, 1).contiguous()
+    ref_grid = F.adaptive_avg_pool2d(ref_chw.unsqueeze(0), (gh, gw))[0]
+    lo, hi = _LEVEL_MATCH_GAIN_RANGE
+    kernel = torch.ones(C, 1, 3, 3, device=ref.device, dtype=ref.dtype) / 9.0
+
+    out = curr
+    _blk = 8
+    _i0 = 0
+    while _i0 < head:
+        _i1 = min(head, _i0 + _blk)
+        seg = out[_i0:_i1]
+        rgb = seg[..., :3].float()
+        b = rgb.shape[0]
+        for f in range(b):
+            frame_chw = rgb[f].permute(2, 0, 1).contiguous()
+            src_grid = F.adaptive_avg_pool2d(frame_chw.unsqueeze(0), (gh, gw))[0]
+            gain = (ref_grid + eps) / (src_grid + eps)
+            gain = gain.clamp(lo, hi)
+            gain_p = gain.unsqueeze(0)
+            gain_p = F.pad(gain_p, (1, 1, 1, 1), mode="replicate")
+            gain_s = F.conv2d(gain_p, kernel, groups=C)[0]
+            gain_full = F.interpolate(
+                gain_s.unsqueeze(0), size=(H, W),
+                mode="bilinear", align_corners=False,
+            )[0]
+            gain_hwc = gain_full.permute(1, 2, 0).contiguous()
+            rgb[f] = (rgb[f] * gain_hwc).clamp(0.0, 1.0)
+        out[_i0:_i1, ..., :3] = rgb.to(seg.dtype)
+        _i0 = _i1
     return out
 
 

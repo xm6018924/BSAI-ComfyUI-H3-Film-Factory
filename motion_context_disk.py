@@ -59,11 +59,14 @@ from .motion_context_ram import (
     _audio_t_for_frames,
     _auto_early_seam_shift,
     _frames_from_video_t,
+    _level_match_segment,
     _photometric_match_segment,
     _pixel_frames,
     _steps_for_frames,
     _streams_from_latent,
 )
+# v14.595: 经模块句柄读 level_match 实时开关(名字导入会绑定导入时旧值, 不同步后端置位)。
+from . import motion_context_ram as _mc_ram
 
 BUILD = "motion-context-disk-v14.64-single-subject-ref+v2174-fast-lossless-merge"
 PREVIEW_AUDIO_MODE = "pcm_single_aac_gain_chain_v3_entry_ramp"
@@ -1535,6 +1538,13 @@ def _correct_current_segment(previous_raw, current_raw):
         end_frame=int(pair.shape[0]),
     )
     current_raw[:win] = pair[tail_n:]
+    # v14.595: 「BSAI level_match」档在全局光度匹配后追加逐区域电平精修(标志经
+    # 模块句柄读实时值); 其余档位 False, 行为与此前完全一致。精修在溶解之前做,
+    # 让 4 帧三角窗混合落在已对齐电平上。
+    if getattr(_mc_ram, "SEAM_LEVEL_MATCH", False):
+        current_raw[:win] = _level_match_segment(
+            previous_raw, current_raw[:win], tail_n=tail_n, head_n=win
+        )
     # v14.178 P0-4: 亮度匹配后再做 4 帧三角窗溶解, 接缝平滑。
     return _oneshoot_dissolve_current_head(previous_raw, current_raw)
 
