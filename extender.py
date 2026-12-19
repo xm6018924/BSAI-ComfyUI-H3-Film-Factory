@@ -5544,6 +5544,56 @@ def _ff_apply_refine_detail_lora(model, tag: str = "二采"):
         return model
 
 
+_FF_ANTIBURN_CACHE = {}
+
+
+def _ff_apply_chain_antiburn(model, lora_name: str, strength: float, tag: str = "续接"):
+    """v2.204: 长链续接 Anti-Burn LoRA（clip2 起挂载，抑制逐段人脸烧灼/硬化/色偏累积）。
+
+    社区权重 h3_antiburn_universal_v1.safetensors（Imagineer13/H3-Anti-Burn-LoRA）:
+    rank 32 / 416 张 BF16 / 覆盖 blocks 0-49 的 attn+MLP + token-refiner / 无 adaLN。
+    官方口径: 只挂续接段，首段不挂（首段没有可烧灼来源，挂了只会变软）；起点 0.5，
+    仍逐段变脆升到 0.6，出现发亮/蜡感/发糊降到 0.4。
+
+    与 _ff_apply_refine_detail_lora 的区别: 该 LoRA 作用于**整段续接采样**（一采+二采
+    都在挂载后的 model 上跑），不是只挂二采；因此调用点在每段采样前，且不写回
+    sampling_model 本体（下一段从干净 model 重新挂，不会累加强度）。
+    """
+    _nm = str(lora_name or "").strip()
+    if not _nm or float(strength) == 0.0:
+        return model
+    try:
+        import comfy.sd as _csd_ab
+        _path = folder_paths.get_full_path("loras", _nm)
+        if not _path:
+            _base = os.path.basename(_nm)
+            for _cand in folder_paths.get_filename_list("loras"):
+                if os.path.basename(_cand) == _base or \
+                        _cand.replace("\\", "/") == _nm.replace("\\", "/"):
+                    _path = folder_paths.get_full_path("loras", _cand)
+                    break
+        if not _path:
+            raise FileNotFoundError(f"loras 下找不到 {_nm}")
+        _key = (_path, round(float(strength), 4))
+        _cached = _FF_ANTIBURN_CACHE.get(_path)
+        if _cached is None:
+            _lora, _meta = comfy.utils.load_torch_file(_path, safe_load=True, return_metadata=True)
+            _FF_ANTIBURN_CACHE[_path] = (_lora, _meta)
+            print(f"[H3 Extender] v2.204 Anti-Burn LoRA 已载入: {os.path.basename(_path)} "
+                  f"({len(_lora)} 张量)", flush=True)
+        else:
+            _lora, _meta = _cached
+        _new_model, _ = _csd_ab.load_lora_for_models(model, None, _lora, float(strength), 0,
+                                                     lora_metadata=_meta)
+        print(f"[H3 Extender] v2.204 Anti-Burn 已挂载({tag}): "
+              f"{os.path.basename(_path)} strength={float(strength):.2f}", flush=True)
+        return _new_model
+    except Exception as _e_ab:
+        print(f"[H3 Extender] ⚠️ Anti-Burn LoRA 挂载失败(回退原 model): "
+              f"{type(_e_ab).__name__}: {_e_ab}", flush=True)
+        return model
+
+
 def _bsai_6plus2_split(model, tag: str = ""):
     """返回 (高噪段 σ, 低噪段 σ): 一条 8 步 beta 曲线在 step=6 处按 SplitSigmas 切开。"""
     _total = int(_BSAI6P2_TOTAL_STEPS)
@@ -16360,6 +16410,26 @@ class BSAIH3FilmFactory:
                 ["Lock lip-sync (recommended)", "Audio redraw 0.7", "Full audio redraw 1.0"],
                 {"default": "Lock lip-sync (recommended)", "tooltip": "Lip-sync × refine preset: Lock lip-sync = keep first-pass audio, no redraw (refine_audio_denoise=0); Audio redraw 0.7 = refine_audio_denoise=0.7; Full audio redraw 1.0 = refine_audio_denoise=1.0. Only effective when refine_enable is on."},
             ),
+            # v2.204 长链续接 Anti-Burn LoRA（clip2 起挂载，治逐段人脸烧灼/变硬/色偏累积）
+            "antiburn_enable": (
+                "BOOLEAN",
+                {"default": False, "tooltip": "Chain Anti-Burn LoRA (default OFF). When ON, the LoRA is mounted on EVERY continuation clip (from antiburn_from_clip onwards) for both the first and second pass, so cumulative face burning / hardening / color drift across the chain is suppressed. Clip 1 is never mounted (official contract: the first clip has nothing to burn, mounting it only softens). Independent from the render pipeline tier."},
+            ),
+            "antiburn_lora": (
+                "STRING",
+                {"default": "H3/H3特效/H3长链续接lora/h3_antiburn_universal_v1.safetensors", "multiline": False,
+                 "tooltip": "LoRA file under models/loras (Chinese subdirectories OK; basename fallback if the exact path misses). Default = community h3_antiburn_universal_v1.safetensors (rank 32, blocks 0-49, no adaLN)."},
+            ),
+            "antiburn_strength": (
+                "FLOAT",
+                {"default": 0.5, "min": 0.0, "max": 1.5, "step": 0.05,
+                 "tooltip": "Anti-Burn strength. Official starting point 0.5; raise to 0.6 if the chain still gets brittle/hard, lower to 0.4 if faces look waxy, glossy or soft. 0 = off. Merging the LoRA into an 8-bit checkpoint weakens it, so a merged base needs a higher value."},
+            ),
+            "antiburn_from_clip": (
+                "INT",
+                {"default": 2, "min": 2, "max": 64, "step": 1,
+                 "tooltip": "First clip (1-based) that carries the Anti-Burn LoRA. Default 2 = from the first continuation clip. Increase it when the burn only shows up later in the chain."},
+            ),
             # v14.83 像素超分旁支：per-clip 逐段超分 + final 全片超分（双开关，默认关）
             "upscale_per_clip": (
                 "BOOLEAN",
@@ -17395,6 +17465,22 @@ class BSAIH3FilmFactory:
         _viggle_faceswap_model = "128"   # inswapper_128: clip1 全段相似度 0.792, 实测最优
         # v14.83 对口型×二采组合预设（优先于 refine_audio_denoise 原始值）
         refine_lipsync_mode = str(kwargs.get("refine_lipsync_mode", "Lock lip-sync (recommended)"))
+        # v2.204: 长链续接 Anti-Burn LoRA 参数（节点内可选，默认关）
+        _antiburn_on = bool(kwargs.get("antiburn_enable", False))
+        _antiburn_lora = str(kwargs.get("antiburn_lora", "") or
+                             "H3/H3特效/H3长链续接lora/h3_antiburn_universal_v1.safetensors")
+        try:
+            _antiburn_strength = float(kwargs.get("antiburn_strength", 0.5) or 0.5)
+        except Exception:
+            _antiburn_strength = 0.5
+        try:
+            _antiburn_from = max(2, int(kwargs.get("antiburn_from_clip", 2) or 2))
+        except Exception:
+            _antiburn_from = 2
+        if _antiburn_on:
+            print(f"[H3 Extender] v2.204 Anti-Burn 已启用: clip{_antiburn_from} 起挂载 "
+                  f"{os.path.basename(_antiburn_lora)} @ {_antiburn_strength:.2f} "
+                  f"(首段 clip1 不挂，符合官方口径)", flush=True)
         if refine_lipsync_mode in ("Audio redraw 0.7", "音频参与重绘0.7"):
             refine_audio_denoise = 0.7
         elif refine_lipsync_mode in ("Full audio redraw 1.0", "音频全重绘1.0"):
@@ -22882,6 +22968,10 @@ class BSAIH3FilmFactory:
                     "seed": int(cfg.get("seed", 0) or 0),
                     "dur": round(float(cfg.get("duration", 0.0) or 0.0), 3),
                     "prompt": str(cfg.get("prompt", "") or "")[:2000],
+                    # v2.204: Anti-Burn 进签名 —— 换 LoRA/换强度/改起始段必须重渲，
+                    # 否则开关它拿到的还是上一版 blob（与 v2.189 同一类坑）。
+                    "ab": [bool(_antiburn_on), round(float(_antiburn_strength), 3),
+                           int(_antiburn_from), str(_antiburn_lora)],
                 })
             except Exception:
                 _sig_now = ""
@@ -24298,6 +24388,13 @@ class BSAIH3FilmFactory:
                 # 的硬切拦截门控判定(分镜模式不拦)。每段重置一次日志闸门。
                 globals()["_BSAI_ONE_SHOT_ACTIVE"] = bool(one_shot_enabled)
                 globals()["_BSAI_CUTGATE_LOGGED"] = False
+                # v2.204: Anti-Burn 只挂续接段(i+1 >= antiburn_from_clip)。每段都从
+                # 未叠加的 sampling_model 重新挂一次, 不累加强度; 首段恒不挂。
+                _ab_model = sampling_model
+                if _antiburn_on and (i + 1) >= _antiburn_from:
+                    _ab_model = _ff_apply_chain_antiburn(
+                        sampling_model, _antiburn_lora, _antiburn_strength,
+                        tag=f"clip{i + 1}")
                 sampled = (_tela_render_clip(
                     owner=owner,
                     clip_index=i,
@@ -24319,7 +24416,7 @@ class BSAIH3FilmFactory:
                     seed=int(cfg["seed"]),
                     lip_segment=(lip_audio_segments[i] if lip_audio_segments is not None else None),
                 ) if globals().get("_BSAI_TELA_ACTIVE") else _sample_h3(
-                    sampling_model,
+                    _ab_model,
                     positive,
                     latent,
                     cfg["seed"],

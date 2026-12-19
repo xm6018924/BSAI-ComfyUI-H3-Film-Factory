@@ -7,6 +7,36 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.204 长链续接 Anti-Burn LoRA：clip2 起可选挂载（2026-12-19）
+
+**为什么**：H3 长视频靠链式续接，每一段都把上一段的误差复制再叠加，几段之后人脸开始"烧"——皮肤线条变硬、对比变狠、色偏（偏暖偏绿、暗部压死）逐段累积。社区放的 `h3_antiburn_universal_v1.safetensors`（Imagineer13/H3-Anti-Burn-LoRA）就是专门抑制这个累积的纯画质修复 LoRA，之前只是躺在 `models/loras/H3/H3特效/H3长链续接lora/` 下，工厂代码零引用。
+
+**权重核对**（本地实测，不是照抄文档）：295.8 MB / 416 张量全 BF16 / rank 32 / 覆盖 `diffusion_model.blocks.0-49` 的 attn.qkv_proj+out_proj、mlp.fc1(+fc2) 与 2 个 token-refiner block / **无 adaLN** / 训练信息 ai-toolkit 0.13.20、step 300、epoch 1、`ss_output_name=h3_design_a_full` —— 与社区描述完全吻合，属于改名后入目录。
+
+**改成什么**：节点新增 4 个可选参数，默认全关（不改变任何现有档位行为）：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `antiburn_enable` | False | 总开关 |
+| `antiburn_lora` | `H3/H3特效/H3长链续接lora/h3_antiburn_universal_v1.safetensors` | loras 下路径，支持中文子目录与 basename 兜底 |
+| `antiburn_strength` | 0.5 | 官方起点 0.5；仍变脆升 0.6，发亮/蜡感/发糊降 0.4；0=关 |
+| `antiburn_from_clip` | 2 | 从第几段（1 基）开始挂；默认 2 = 第一个续接段 |
+
+**挂载口径**（与官方契约一致，也和工厂已有"续接细节 LoRA 只挂二采"的做法不同）：
+- 挂在**整段续接采样**上（一采 + 二采都跑在挂了 LoRA 的 model 上），调用点在每段采样前 `_ab_model`；
+- **clip 1 恒不挂**（首段没有可烧灼来源，挂了只会变软）；
+- 每段从**未叠加**的 `sampling_model` 重新挂一次，不累加等效强度；
+- Tela 分支不接管（Tela 自己有渲染链），只在工厂原生 `_sample_h3` 路径生效；
+- LoRA 字典按路径缓存复用，不重复读 300MB。
+
+**缓存正确性**：`antiburn_enable/strength/from_clip/路径` 已进 `_h3_render_sig`，开关它或改强度会作废旧段缓存重渲（否则会命中上一版 decoded_mp4_blob，与 v2.189 同一类坑）。
+
+**能治什么、不能治什么**：治的是逐段累积的烧灼/硬化/色偏；**不治段首模糊**（那是段头锁与二采重绘口径的问题），也不修复已经烧掉的前序段（只防继续恶化）。官方只在 masked context 续接 + 中近景说话人 + 8 步 CFG1 验证过，换底座/换步数要重试强度。
+
+**前端**：`antiburn_enable / antiburn_strength / antiburn_from_clip` 三个快捷按钮（AntiBurn / AB str / AB from），`antiburn_strength`、`antiburn_from_clip` 入 NUMERIC 表，`antiburn_enable` 入 BOOLS 表；未进 `KEYS/DEFAULTS` 位置表，避免打乱既有位置对应。
+
+**自检**：`check_quickbar_enum_sync` SYNC OK / `check_frontend_guard` GUARD OK / `check_pipeline_recipes` 全过 / `check_long_video_boundary` 全过；extender.py AST OK；extender.js `node --check` OK。
+
 ### v2.202 长视频 5 档：跨段续接的 5 种边界策略（2026-12-18）
 
 **为什么**：电影工厂一直是「按 12 秒 CLIP 逐段渲染 + 段间靠 latent 尾锁拼接」，段与段的接缝只有一种处理方式（继承）。参考 BV1SCUezDEj3 的 5 种续接语义后，把「边界怎么接」抽成可选策略：换场要能整链复位、换机位要能只给引导不给锁、要出对白/演唱长镜头时要能锁住音画接缝、而要绝对无痕时得让画面锁死只羽化音频。
