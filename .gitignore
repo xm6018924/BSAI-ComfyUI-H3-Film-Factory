@@ -35,3 +35,6 @@ bsai_autochain/**/watchdog_host.out
 
 # 用户手调参数（运行时状态，随机器不同，不提交）
 pipeline_user_params.json
+
+# 运行日志（插件运行时产物，不提交）
+logs/

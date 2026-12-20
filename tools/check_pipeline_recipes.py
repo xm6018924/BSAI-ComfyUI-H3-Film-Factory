@@ -132,7 +132,8 @@ def main():
     check("BSAI6+2: 中文内部值有对应的 elif 分支", bool(branch_body(src, b62_zh)), b62_zh)
 
     # 该档注释较长, 窗口放宽到 6000 字符, 否则判据落在窗口外会假 FAIL(首次即此)。
-    b62 = branch_body(src, b62_zh)[:6000]
+    # v2.207: 预设①② 锁定 2 步的告警/回填分支把块内行数推长, 窗口放宽到 7000。
+    b62 = branch_body(src, b62_zh)[:7000]
     check("BSAI6+2: 一采 6 步 + 二采 2 步", "steps, refine_steps = 6, 2" in b62)
     check("BSAI6+2: 一采走 8 步 beta 曲线的高噪段(切点在 6)",
           'scheduler = "bsai6plus2_high"' in b62)

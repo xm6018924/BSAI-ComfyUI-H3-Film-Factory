@@ -227,10 +227,10 @@ def main():
     check("C12 二采放大 x2.0 + align 32",
           "refine_upscale_factor = 2.0" in src and "refine_align_to = 32" in src)
 
-    # ── D. 预设1 对齐（BSAI第084期 V3 预设1：极速二采 euler 2 步）────────
-    # 逐项取证：一采步数 6 / 二采 2 / 同一条 beta 8 步在 6 切开 / 两段 euler /
-    # denoise 1.0 / shift 12-3 / 3D latent 放大 x2.0(1920x1088) align32 /
-    # 无 TST / 二采整帧不切块 / 优先 fp32 原版放大器。
+    # ── D. 预设1 对齐（v2.205 起改「19 号干净口径」：lms 放大 + lcm 2 步）──────
+    # 逐项取证：一采步数 6 / 二采 2 / 同一条 beta 8 步在 6 切开 / 一采 euler、
+    # 二采 lcm / denoise 1.0 / shift 12-3 / latent 放大 x2.0(1920x1088) align32 /
+    # 无 TST / 二采整帧不切块 / 放大器默认 lms 平滑放大(env 可回退 3D)。
     b62 = src
     check("D1 一采 6 步 / 二采 2 步", "steps, refine_steps = 6, 2" in b62)
     check("D2 两段共用 beta 8 步曲线(切点在 6)",
@@ -238,12 +238,82 @@ def main():
           and "_BSAI6P2_SPLIT_STEP = 6" in b62
           and "_BSAI6P2_TOTAL_STEPS = 8" in b62)
     check("D3 一采 euler", "sampler_name = \"euler\"" in b62)
-    check("D4 二采 euler(默认，可 env 覆盖)", 'os.environ.get("BSAI_H3_6P2_LOW_SAMPLER", "euler")' in b62)
+    check("D4 二采 euler(默认=工作流 #610，env BSAI_H3_6P2_LOW_SAMPLER=lcm 可回 19 号口径)",
+          'os.environ.get("BSAI_H3_6P2_LOW_SAMPLER", "euler")' in b62)
     check("D5 一采 denoise 1.0", "denoise = 1.0" in b62)
     check("D6 shift 12/3", "shift_video, shift_audio = 12.0, 3.0" in b62)
     check("D7 二采整帧不切块(默认)", 'os.environ.get("BSAI_H3_6P2_WHOLEFRAME", "1")' in b62)
     check("D8 TST 默认关", 'os.environ.get("BSAI_H3_6P2_TST", "0")' in b62)
-    check("D9 优先 fp32 3D 放大器", "minimax_h3_latent_upscaler_3d_fp32.pth" in b62)
+    check("D9 低噪腿严格 2 步(不再默认加密)",
+          'os.environ.get("BSAI_H3_6P2_LOW_EXTRA", "0")' in b62)
+    check("D10 放大器默认 lms 平滑放大(3D 保留可回退)",
+          '"BSAI_H3_LONGVIDEO_UPSCALER"' in b62
+          and 'h3_upscaler_lms_v0.1_fp32.safetensors' in b62)
+    check("D11 fp32 3D 放大器仍在(env=3d 回退路径)", "minimax_h3_latent_upscaler_3d_fp32.pth" in b62)
+    # v2.207: 预设①/预设② 二采步数硬锁 2 步 —— 任何来源(env 加密腿/外接 SIGMAS)都不得改。
+    check("D12 预设①②二采步数硬锁 2 步",
+          b62.count('globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = 2') >= 3
+          and 'globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = None' in b62,
+          "锁定点应覆盖 预设① / 预设② / 一镜到底双采高清 三处, 且每次入场清零")
+    check("D13 切分函数认锁(加密腿被压掉 + 步数兜底重采样)",
+          '_lock_low = globals().get("_BSAI_6P2_LOCK_LOW_STEPS")' in b62
+          and "if _lock_low:\n        _lo_extra = 0" in b62
+          and "重采样回" in b62)
+    check("D14 预设①②忽略外接 SIGMAS(端口不再优先)",
+          "🔒 预设① 锁定 2 步: 忽略外接 refine_sigmas" in b62
+          and "🔒 预设② 锁定 2 步: 忽略外接 refine_sigmas" in b62)
+    # v2.209: 预设① 一采 6 步硬锁 —— 一镜到底「单采无缝」(steps=8) 与 二采不重绘
+    # (归一成 beta 8 步) 都不得盖过用户显式选的预设①。
+    check("D15 预设①一采 6 步硬锁 + 末段最终钳制",
+          'globals()["_BSAI_6P2_LOCK_HI_STEPS"] = 6' in b62
+          and 'globals()["_BSAI_6P2_LOCK_HI_STEPS"] = None' in b62
+          and "_lock_hi = globals().get(\"_BSAI_6P2_LOCK_HI_STEPS\")" in b62
+          and "🔒 v2.209 预设① 一采硬锁 6 步" in b62,
+          "需要: 预设① 分支写 6 / 入场清零 / 末段按锁钳回(在所有覆盖之后)")
+    check("D16 一采钳制点在 one_shot 固定配方块之后",
+          b62.find("🔒 v2.209 预设① 一采硬锁 6 步")
+          > b62.find("v14.437 🎬 一镜到底内置固定配方已接管"),
+          "钳制必须晚于 one_shot 配方覆盖, 否则会被改回 8 步")
+    # v2.210: 一镜到底只开一采 -> 一采固定 20 步(绝对), 且优先级高于预设①。
+    check("D17 一镜到底·单采固定 20 步(权威定义 + 绝对钳制 + 入场清零)",
+          'steps, sampler_name, scheduler = 20, "euler", "beta"' in b62
+          and 'globals()["_BSAI_ONE_SHOT_SINGLE_STEPS"] = 20' in b62
+          and 'globals()["_BSAI_ONE_SHOT_SINGLE_STEPS"] = None' in b62
+          and '_os_lock_steps = globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS")' in b62
+          and "🔒 v2.210 一镜到底·单采 固定 20 步" in b62,
+          "需要: 单采分支写 20 / 入场清零 / 末段绝对钳制")
+    check("D18 单采 20 步优先级高于预设① 6 步(预设① 主动让位)",
+          "_lock_hi and _os_single_steps" in b62
+          and "预设① 的 6+2 让位" in b62,
+          "同时选预设① + one_shot 单采时必须跑 20 步, 不能拉回 6")
+    check("D19 单采 20 步的配方不污染被让位的档",
+          '_rec_key = ("一镜到底·单采 固定20步" if _os_lock_steps else _rp_mode)' in b62,
+          "实跑值要记到单采自己的 key, 否则预设① 下次回填成 20 步/单采")
+    # v2.211: 四预设再对齐 084 V3 工作流(编号1-4)
+    check("D20 预设③/④ 对齐 V3 工作流(#663 denoise 0.55 / 一采 6 步 / ④ 切点保留 3+1)",
+          'BSAI_H3_HD3_DENOISE", "0.55"' in b62
+          and 'BSAI_H3_SELF31_TRANS", "3"' in b62
+          and 'BSAI_H3_SELF31_FIRST_STEPS", "0"' in b62
+          and "_sl_first = 6" in b62,
+          "预设③ 二采 denoise=0.55、预设④ 一采 6 步(切点仍 3+1 以避开 2+2 重复档)")
+    # v2.213: 一镜到底里选预设① 就按预设① 跑(6+2), 三条"劝改步数"的提示必须让位。
+    check("D21 预设① 在手时不再劝提步/劝降步(三条提示被锁门控)",
+          'elif _os_steps < 20 and globals().get("_BSAI_6P2_LOCK_HI_STEPS")' in b62
+          and "v2.213 一镜到底·双采 + 预设①" in b62
+          and "v2.213 预设① 口径" in b62
+          and 'if _os_steps >= 20 and globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS")' in b62
+          and "v2.213 一镜到底·单采" in b62
+          and b62.find("v2.213 一镜到底·双采 + 预设①") < b62.find("⚠️ v14.178 一镜到底·双采"),
+          "需要: v14.178 提步警告 / v14.205 提步警告 / v14.185 劝降步 三处都被对应锁前置拦下")
+    # v2.214: 一镜到底下选了渲染管道 -> 管道说了算(内置固定配方整体让位)
+    check("D22 一镜到底下所选渲染管道优先于内置固定配方",
+          "if _rp_mode:\n            _rp_handled = True" in b62
+          and "if one_shot_enabled and not _rp_mode:" in b62
+          and "v2.214 一镜到底 + 所选渲染管道" in b62
+          and "if one_shot_enabled and i == 0 and not _rp_mode:" in b62
+          and "and not (one_shot_enabled and _rp_mode)" in b62,
+          "需要: 管道分派不再被 one_shot 短路 / 固定配方按 not _rp_mode 跳过 / "
+          "劝改提示与二采不重绘归一同样让位")
 
     if os.path.exists(JS):
         js = io.open(JS, encoding="utf-8").read()

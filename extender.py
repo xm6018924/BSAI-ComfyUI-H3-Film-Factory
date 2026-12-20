@@ -53,6 +53,65 @@ from aiohttp import web
 from PIL import Image, ImageEnhance, ImageOps
 from server import PromptServer
 
+
+# ============================================================
+# v2.208 (2026-12-20): 插件自带口径 —— 不再依赖启动脚本 / 环境变量
+# ------------------------------------------------------------
+# 原先口径靠 start_8181_*.ps1 里十几行 $env:BSAI_* 注入。脚本一漏写、一写错
+# (实测 084 那轮就是这样: 脚本里还留着 BSAI_H3_6P2_LOW_EXTRA=2 与
+# LOW_SAMPLER=euler, 直接把定稿的 2 步 lcm 顶回 4 步 euler), 出片画质就退化,
+# 而且从工作流/日志里看不出是谁改的口径。
+# 现在把这些键的缺省值集中放进同目录 plugin_env_defaults.json, 模块 import 时
+# 装进 os.environ。规则:
+#   * 外部已显式设置的键 -> 一律不动(仍可临时做 env 对照实验);
+#   * 没设置的键 -> 用 JSON 里的值;
+#   * 全插件 116 处 os.environ.get(...) 调用点无需改写, 读到的就是这套口径。
+# 改 JSON 后重启 ComfyUI 生效; 想验证实跑口径看启动日志的 "🧩 v2.208" 行。
+_FF_ENV_DEFAULTS_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "plugin_env_defaults.json")
+_FF_ENV_DEFAULTS_APPLIED = {}
+_FF_ENV_DEFAULTS_KEPT = []
+
+
+def _ff_install_env_defaults(path=None, verbose=True):
+    """把 plugin_env_defaults.json 的缺省口径装进 os.environ(外部值优先)。"""
+    global _FF_ENV_DEFAULTS_APPLIED, _FF_ENV_DEFAULTS_KEPT
+    _p = path or _FF_ENV_DEFAULTS_PATH
+    applied, kept = {}, []
+    try:
+        with open(_p, "r", encoding="utf-8") as _f:
+            _d = json.load(_f)
+        _defaults = _d.get("defaults") if isinstance(_d, dict) else None
+        if not isinstance(_defaults, dict):
+            raise ValueError("plugin_env_defaults.json 缺少 defaults 字典")
+        for _k, _v in _defaults.items():
+            _key = str(_k).strip()
+            if not _key:
+                continue
+            _val = "" if _v is None else str(_v)
+            if _key in os.environ:
+                # 外部显式设置优先 —— 只记录, 不覆盖
+                kept.append(f"{_key}={os.environ.get(_key)}")
+                continue
+            os.environ[_key] = _val
+            applied[_key] = _val
+        _FF_ENV_DEFAULTS_APPLIED = applied
+        _FF_ENV_DEFAULTS_KEPT = kept
+        if verbose:
+            print(f"[H3 Extender] 🧩 v2.208 插件自带口径已安装: "
+                  f"{len(applied)} 项来自 plugin_env_defaults.json"
+                  f"{f', {len(kept)} 项沿用外部 env' if kept else ', 零外部 env'}", flush=True)
+            if kept:
+                print(f"[H3 Extender]   外部覆盖(仅对照实验应有): {', '.join(kept)}", flush=True)
+    except Exception as _e:
+        print(f"[H3 Extender] ⚠️ v2.208 插件口径表读取失败, 退回代码默认值: "
+              f"{type(_e).__name__}: {_e}", flush=True)
+    return applied, kept
+
+
+_ff_install_env_defaults()
+
+
 # ==== BSAI 插件协同 SDK：可选依赖（未安装 BSAI-ComfyUI-Orchestrator 时静默跳过） ====
 # 说明：本块只做"装了编排插件就注册能力"的可选挂接。没装时降级为空实现：
 # 不 print、不抛错、不影响节点逻辑；采样/推理仍走原路径（空租约 ok=True）。
@@ -194,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -5606,16 +5665,41 @@ def _bsai_6plus2_split(model, tag: str = ""):
         _sig = torch.flip(_sig, dims=[0])
     _hi = _sig[:_split + 1].clone()
     _lo = _sig[_split:].clone()
-    # v14.547 (2026-12-01): 低噪段默认加密 2 步。
-    # 实测: 2 步 euler 从 σ=0.7207 直落 0, 3D 放大在 latent 里留下的棋盘纹
-    # 恰好落在这个噪声档位, 2 步抹不掉 -> 成片整屏交叉网纹(结构对、全局细颗粒)。
-    # 起点 σ 与曲线头完全不变(不改变"承接一采切点"的语义), 只在 0.7207->0
-    # 之间按余弦插值多切两刀, 给低噪段足够的步数把放大器纹理还原成真细节。
-    # env BSAI_H3_6P2_LOW_EXTRA=0 可回退严格 2 步(参考 #610 原样)。
+    # v14.547 (2026-12-01): 低噪段曾默认加密 2 步。
+    # 当时的判断: 2 步 euler 从 σ=0.7207 直落 0, 3D 放大在 latent 里留下的棋盘纹
+    # 恰好落在这个噪声档位, 2 步抹不掉 -> 成片整屏交叉网纹。
+    # v2.205 (2026-12-20) 改回严格 2 步(默认 0): 39 帧同源对照(09/11/16/19)说明
+    # 加密并没有"把放大器纹理还原成真细节", 而是把织纹画实 ——
+    #   2 步: 平坦区 45° 谱峰比 R≈42, flatHF 0.70, 干净;
+    #   4 步(EXTRA=2): R≈55~127, 周期 3.3px 满屏细织纹, acut 虚高、flatHF 掉一半;
+    #   6 步(EXTRA=4): 满屏(11 号), 边缘发硬像刻出来。
+    # 真正消纹靠换 lms 平滑放大器(见 6+2/长视频档放大器默认), 不靠堆低噪步数。
+    # env BSAI_H3_6P2_LOW_EXTRA=N 可回到加密腿做对照。
     try:
-        _lo_extra = int(str(os.environ.get("BSAI_H3_6P2_LOW_EXTRA", "2")).strip() or "2")
+        _lo_extra = int(str(os.environ.get("BSAI_H3_6P2_LOW_EXTRA", "0")).strip() or "0")
     except Exception:
-        _lo_extra = 2
+        _lo_extra = 0
+    # v2.206 (2026-12-20): CLEAN19 是「绝对口径」开关 —— 启动脚本里遗留的
+    # BSAI_H3_6P2_LOW_EXTRA=2/4/8 若不在这里压掉, 低噪腿会先被加密成 4/6/10 步
+    # 再交给 CLEAN19, 接着 refine 侧按"外接 SIGMAS 段数"实跑(实测 084 那轮
+    # 5 段 σ = 4 步就是这么来的), 于是开关看着生效其实仍是脏口径。
+    if _lo_extra > 0 and str(os.environ.get("BSAI_H3_CLEAN19", "0")).strip().lower() in (
+            "1", "true", "on", "yes"):
+        print(f"[H3 Extender] 🧼 v2.206 CLEAN19: 忽略 BSAI_H3_6P2_LOW_EXTRA={_lo_extra}, "
+              f"低噪腿强制 {int(_lo.shape[0]) - 1} 步(严格不加步)", flush=True)
+        _lo_extra = 0
+    # v2.207 (2026-12-20): 「预设1 / 预设2」二采步数硬锁 —— 谁也不许改。
+    # 用户口径: 这两档的二采固定 2 步。任何来源都不得改变段数:
+    #   BSAI_H3_6P2_LOW_EXTRA=N(加密腿) / 外接 refine_sigmas 端口 / 其它自动提步。
+    # 锁定值由档位分支写入 globals()["_BSAI_6P2_LOCK_LOW_STEPS"], 每次 extend 入口清零。
+    _lock_low = globals().get("_BSAI_6P2_LOCK_LOW_STEPS")
+    if _lock_low is not None:
+        try:
+            _lock_low = max(1, int(_lock_low))
+        except Exception:
+            _lock_low = None
+    if _lock_low:
+        _lo_extra = 0
     if _lo_extra > 0 and float(_lo[0]) > 0.0:
         _lo_dense = _bsai_h3_sigma_refiner(_lo, _lo_extra, float(_lo[0]), 0.0, "cosine")
         print(f"[H3 Extender] v14.547 二采低噪段加密({_lo_extra} 步加分): "
@@ -5638,10 +5722,20 @@ def _bsai_6plus2_split(model, tag: str = ""):
                       f"{_s0_orig:.4f} -> {_s0_tgt:.4f} (整条按比例缩放)", flush=True)
         except Exception as _e_s0:
             print(f"[H3 Extender] v14.5xx 低噪腿 σ0 压档失败(保持切点): {_e_s0}", flush=True)
+    if _lock_low and int(_lo.shape[0]) - 1 != int(_lock_low):
+        # 兜底: 切分常量被人改过时, 按等距重采样把低噪腿压回锁定步数(首尾 σ 不变)。
+        _n_lo = int(_lo.shape[0]) - 1
+        _want = int(_lock_low) + 1
+        _idx = sorted({int(round(i * _n_lo / (_want - 1))) for i in range(_want)})
+        _lo_fix = _lo[torch.tensor(_idx, dtype=torch.long)]
+        print(f"[H3 Extender] 🔒 预设锁定: 低噪腿 {_n_lo} 步 -> 重采样回 {_lock_low} 步 "
+              f"σ={[round(float(v), 4) for v in _lo_fix.tolist()]}", flush=True)
+        _lo = _lo_fix
     print(f"[H3 Extender] v14.401 SplitSigmas{(' ' + tag) if tag else ''}: "
           f"beta {_total} 步在 step={_split} 切开 -> 高噪 {_split} 步 "
           f"σ={[round(float(v), 4) for v in _hi.tolist()]} / 低噪 {int(_lo.shape[0]) - 1} 步 "
-          f"σ={[round(float(v), 4) for v in _lo.tolist()]}", flush=True)
+          f"σ={[round(float(v), 4) for v in _lo.tolist()]}"
+          f"{'  🔒预设锁定 2 步(忽略任何加密/外接)' if _lock_low else ''}", flush=True)
     return _hi, _lo
 
 
@@ -6915,12 +7009,16 @@ def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model="
             # 该格纹在 latent 里等价于每个 2x2 块的棋盘分量 k=(a-b-c+d)/4，
             # 成片就是满屏 12-16px 斜织纹；实测加到 10 步低噪腿也不会消失
             # （模型把它当织物纹理画实了），只能在放大后立刻只扣掉这一项。
-            # env BSAI_H3_6P2_DELATTICE = 强度 0~1（0=关，默认 1.0）
+            # env BSAI_H3_6P2_DELATTICE = 强度 0~1（0=关）。
+            # v2.205 (2026-12-20): 默认 1.0 -> 0.0。这一项只针对 3D 放大器的
+            # 2x2 Nyquist 棋盘分量; 默认放大器已换成 lms 平滑放大(见档内
+            # BSAI_H3_6P2_AMP), 没有该棋盘分量, 继续扣等于削掉真实细节
+            # (19 号干净版就是 DELATTICE=0)。用 env 置 1.0 可回退旧行为。
             try:
-                _dl_env = os.environ.get("BSAI_H3_6P2_DELATTICE", "1.0")
-                _dl_lam = float(_dl_env) if str(_dl_env).strip() != "" else 1.0
+                _dl_env = os.environ.get("BSAI_H3_6P2_DELATTICE", "0.0")
+                _dl_lam = float(_dl_env) if str(_dl_env).strip() != "" else 0.0
             except Exception:
-                _dl_lam = 1.0
+                _dl_lam = 0.0
             if _dl_lam > 0.0 and out.ndim == 5:
                 try:
                     _B, _C, _T, _H, _W = out.shape
@@ -8332,8 +8430,13 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     # (mask=0), 步数不影响音频, 不提升(保持档位速度与画质)。
     if _has_audio and not _lip_locked and _audio_quality_on and int(steps) < 12 and not hyperflow_mode and not pih3_mode:
         if honor_manual_steps:
-            print(f"[H3 Extender] v14.205 custom 手动步数优先: 一采 {int(steps)} 步 < 音频 12 步下限, "
-                  f"按用户设置执行(配音质量可能下降; 要干净配音请接 lip_voice 或设 12 步)")
+            if globals().get("_BSAI_6P2_LOCK_HI_STEPS"):
+                # v2.213 一镜到底/普通档走预设① 时, 6 步是既定口径, 不再喊"提到 12 步"。
+                print(f"[H3 Extender] ℹ️ v2.213 预设① 口径: 一采 {int(steps)} 步 = 预设① 定值(6+2 硬锁), "
+                      f"低于音频 12 步下限属该档既定取舍, 配音若需干净请单独接 lip_voice")
+            else:
+                print(f"[H3 Extender] v14.205 custom 手动步数优先: 一采 {int(steps)} 步 < 音频 12 步下限, "
+                      f"按用户设置执行(配音质量可能下降; 要干净配音请接 lip_voice 或设 12 步)")
         else:
             print(f"[H3 Extender] v14.195 音频生成保护: 一采 {int(steps)} 步 < 官方音频 "
                   f"12 步下限, 自动提升到 12 步(根治低频轰鸣/含混配音; 如须回退 "
@@ -17459,6 +17562,13 @@ class BSAIH3FilmFactory:
         if _recipe_bypass:
             _rp_mode = ""
         globals()["_rp_mode_diag"] = _rp_mode
+        # v2.207: 每次入场先清掉上一次的步数锁 —— 只有命中 预设①/预设②(及一镜到底
+        # 双采高清)的档位分支才会重新写 2, 其它档保持自由(env 加密腿照旧可用)。
+        globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = None
+        # v2.209: 同理清掉一采步数锁 —— 只有 预设① 会重新写 6。
+        globals()["_BSAI_6P2_LOCK_HI_STEPS"] = None
+        # v2.210: 一镜到底·单采的 20 步锁 —— 只有 one_shot 单采分支会写 20。
+        globals()["_BSAI_ONE_SHOT_SINGLE_STEPS"] = None
         # v14.360: 换脸工序由**档位**决定，不占 widget、不改参数位置、不读环境变量。
         # 选「Viggle Remake + 逐帧换脸」档 → 每段出片后换脸；选普通 Viggle 档 → 绝不换脸。
         _viggle_faceswap_on = (_rp_mode == _VIGGLE_RP_FS_LABEL)
@@ -17867,7 +17977,12 @@ class BSAIH3FilmFactory:
                   "latent 3D 卷积放大 x2.0 -> 2采 = Tela refine euler 3步 denoise 0.20 + TaoMate 0.75 (1920x1088 原生直出); "
                   "后置逐段超分已关 (不再二次重采样)。采样不经过 ComfyUI (tela 子进程), 工厂仍管分镜/参考图/磁盘缓存/拼接。"
                   "注意: Tela 无 keyframe/mask 接口, 一镜到底 motion context 链路在该档不参与。", flush=True)
-        if _rp_mode and not one_shot_enabled:
+        # v2.214 (2026-12-20): 用户口径「一镜到底模式下选了预设N / 选了某条渲染管道,
+        # 就严格按它执行」—— 旧逻辑 `_rp_mode and not one_shot_enabled` 会在 one_shot=on
+        # 时把整条 render_pipeline 分派(含「1采/2采管线」两个下拉)整体短路, 于是选中
+        # 预设①-④ 也等于没选, 只剩 v14.437 内置固定配方。现改为: 只要选了管道就跑管道,
+        # one_shot 让位(内置固定配方在下方按 `not _rp_mode` 跳过)。
+        if _rp_mode:
             _rp_handled = True
             if _rp_mode in ("pi-H3 1.5 4步适配器 (标准VAE)",
                             "pi-H3 1.5 4步DWD (像素直出)"):
@@ -18663,6 +18778,15 @@ class BSAIH3FilmFactory:
                 refine_enable = True
                 refine_upscale_factor = 2.0
                 refine_align_to = 32
+                # v2.207: 预设① 二采步数硬锁 2 步 —— 谁也不许改。
+                globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = 2
+                # v2.209 (2026-12-20): 预设① 一采硬锁 6 步 —— 同样谁也不许改。
+                # 事故现场: 工作流 one_shot_mode=on 且 one_shot_sampling=「单采无缝」时,
+                # 后面 v14.437 一镜到底内置固定配方块会把这里刚设好的 6 步改成 8 步
+                # beta 并关掉二采; _FF_REFINE_NO_REDRAW 分支也会归一成 8 步。
+                # 两处都不该盖过用户显式选的预设① -> 在 extend() 末段(所有覆盖之后)
+                # 按这个锁再钳一次, 见「v2.209 预设① 一采 6 步最终钳制」块。
+                globals()["_BSAI_6P2_LOCK_HI_STEPS"] = 6
                 # v14.557 (2026-12-03): 二采由「整段直采」改回「空间分块」。
                 # 实测(23:44 与 00:0x 两轮): 1984x1088 整帧 817,904 tokens 在 24GB 卡上
                 # 走 DynamicVRAM 逐层流式, 每步要重搬 19.5GB 权重, 激活过大把换页窗口
@@ -18700,41 +18824,65 @@ class BSAIH3FilmFactory:
                     sampler_name = "euler"
                     print("[H3 Extender] v14.401 BSAI6+2(渲染管道): 一采强制 euler "
                           "(beta 切分契约, 与参考工作流 KSamplerSelect 一致)")
-                # v14.556 (2026-12-02): 二采采样器 euler -> lms(默认)。
-                # 对齐参考《BSAI极速二采2步》链路(#641 -> #638 KSamplerSelect=lms)
-                # 与本厂「BSAI标准二采(lms 低噪2步)」档。euler 在 σ0=0.7207 的
-                # 2~4 步低噪腿上是硬收敛, 欠采样把一采的半噪状态固化成彩噪/糊;
-                # lms 是多步线性求解器, 同一张 σ 表 2 步即可把噪声还原成细节。
-                # env BSAI_H3_6P2_LOW_SAMPLER=lms 可回到旧行为。
-                # v14.568 (2026-12-03): 默认改回 euler —— 参考工作流 #609/#506
-                # 两个 SamplerCustomAdvanced 都是 euler; 之前的 lms 默认是 v14.556
-                # 照「极速二采2步」档抄来的, 属于未对齐参考的偏离。
+                # v2.205 (2026-12-20): 定稿 lcm。同一条 σ 表(切点 0.7207 -> 0)下
+                # 39 帧同源对照: euler 2 步把一采半噪状态硬收敛成 3px 周期织纹
+                # (R=127, flatHF 0.345, 平坦区只剩方向性划痕), lcm 2 步 R≈42、
+                # flatHF 0.70 —— lcm 是线性多步求解器, 同一 σ 表 2 步即可把噪声
+                # 还原成细节。
+                # v2.212 (2026-12-20): 用户指令「预设① 所有参数完全对齐工作流」——
+                # 默认回到参考工作流 #610 / #506 的 euler。
+                # lcm 仍可一键取回: BSAI_H3_6P2_LOW_SAMPLER=lcm。
                 refine_sampler = str(os.environ.get("BSAI_H3_6P2_LOW_SAMPLER", "euler")).strip() or "euler"
-                # 二采直接吃切点之后的低噪 σ 段; 用户外接了 refine_sigmas 端口时
-                # 以用户为准(端口优先级高于档内配方, 与既有档一致)。
-                if refine_sigmas is None:
-                    try:
-                        _b62_hi, _b62_lo = _bsai_6plus2_split(model, tag="二采注入")
-                        refine_sigmas = _b62_lo
-                        # denoise 只作日志/预算口径: 真实起点是切点 σ(<lo[0]>),
-                        # 本档不受 0.55 内容锁夹取(_FF_SPLIT_SIGMA_MODE)。
-                        refine_denoise = float(_b62_lo[0])
-                    except Exception as _s62_err:
-                        print(f"[H3 Extender] v14.401 BSAI6+2: 切分曲线计算失败"
-                              f"({type(_s62_err).__name__}: {_s62_err}), 回退内部 beta 链路")
+                # 二采直接吃切点之后的低噪 σ 段。
+                # v2.207: 预设① 固定 2 步 —— 外接 refine_sigmas 端口一律不采信(打印告警),
+                # 只用锁定后的切分低噪腿; 低噪加密由 _bsai_6plus2_split 的锁定分支压掉。
+                if refine_sigmas is not None:
+                    print("[H3 Extender] 🔒 预设① 锁定 2 步: 忽略外接 refine_sigmas "
+                          f"({int(getattr(refine_sigmas, 'shape', [0])[0]) if hasattr(refine_sigmas, 'shape') else '?'} 段)",
+                          flush=True)
+                try:
+                    _b62_hi, _b62_lo = _bsai_6plus2_split(model, tag="二采注入(预设①锁2步)")
+                    refine_sigmas = _b62_lo
+                    # denoise 只作日志/预算口径: 真实起点是切点 σ(<lo[0]>),
+                    # 本档不受 0.55 内容锁夹取(_FF_SPLIT_SIGMA_MODE)。
+                    refine_denoise = float(_b62_lo[0])
+                    refine_steps = max(1, int(_b62_lo.shape[0]) - 1)
+                except Exception as _s62_err:
+                    print(f"[H3 Extender] v14.401 BSAI6+2: 切分曲线计算失败"
+                          f"({type(_s62_err).__name__}: {_s62_err}), 回退内部 beta 链路")
                 _FF_SPLIT_SIGMA_MODE = True
                 print("[DIAG] 6+2块已置位 SPLIT=True", flush=True)
                 # 3D latent 放大优先用参考工作流那只 fp16 权重(target dimensions 由
                 # refine_upscale_factor + refine_align_to 换算, 工作流里是 1280x704/32)。
                 _b62_pick = ""
+                # v2.205 (2026-12-20): 默认放大器 3D latent -> lms 平滑放大。
+                # 3D 放大器自己的高频先验会在 latent 里烙进 2x2 棋盘/草秆状微纹理,
+                # 恰恰落在低噪腿噪声档位, 2 步抹不掉、4 步把它画实(整屏细织纹)、
+                # 6 步边缘发硬。lms 是平滑放大, 不注入该先验(19 号干净版就是它)。
+                # v2.212 (2026-12-20): 用户指令「预设① 所有参数完全对齐工作流」——
+                # 默认回到参考工作流 #606 原配 minimax_h3_latent_upscaler_3d_fp32.pth。
+                # lms 仍可一键取回: BSAI_H3_6P2_AMP=lms。
+                _b62_amp_env = str(os.environ.get("BSAI_H3_6P2_AMP", "3d")).strip().lower()
                 try:
                     _b62_all = list(_ff_get_upscaler_models())
+                    if _b62_amp_env not in ("3d", "latent", "latent3d", "off", "0", "none"):
+                        for _nm in _b62_all:
+                            if str(_nm).lower().endswith("h3_upscaler_lms_v0.1_fp32.safetensors"):
+                                _b62_pick = _nm
+                                break
+                        if _b62_pick:
+                            print(f"[H3 Extender] v2.205 BSAI6+2 放大器: lms 平滑放大 "
+                                  f"{_b62_pick} (env BSAI_H3_6P2_AMP=3d 可回退 3D)", flush=True)
+                        else:
+                            print("[H3 Extender] v2.205 BSAI6+2: 未找到 "
+                                  "h3_upscaler_lms_v0.1_fp32.safetensors, 回落 3D 放大器",
+                                  flush=True)
                     # v14.538 (fix): 严格对齐参考工作流 #606 —— 优先精确锁定
                     # minimax_h3_latent_upscaler_3d_fp32.pth(原版 3D 放大器)。
                     # 旧逻辑遍历 "bf16|fp32" 时先命中 conv_v1_bf16(完全不同的卷积版网络),
                     # 放大产物偏糊, 二采在糊 latent 上微调 -> 成片整屏发糊(实测)。
                     # conv 版只在用户没有原版权重时才兜底, 不再抢占首选。
-                    for _nm in _b62_all:
+                    for _nm in ([] if _b62_pick else _b62_all):
                         if str(_nm).lower().endswith("minimax_h3_latent_upscaler_3d_fp32.pth"):
                             _b62_pick = _nm
                             break
@@ -18764,7 +18912,7 @@ class BSAIH3FilmFactory:
                             if "latent_upscaler_3d" in str(_nm).lower():
                                 _b62_pick = _nm
                                 break
-                    if _b62_pick:
+                    if _b62_pick and "latent_upscaler_3d" in str(_b62_pick).lower():
                         print(f"[H3 Extender] v14.538 BSAI6+2 3D放大器选定: {_b62_pick} "
                               f"(优先参考工作流原配 3d_fp32.pth)", flush=True)
                 except Exception:
@@ -18787,13 +18935,13 @@ class BSAIH3FilmFactory:
                     _b62_sig0 = 0.0
                 _b62_extra_note = (", 其中 %d 步为 v14.547 低噪加密" % (_b62_lo_nfe - int(refine_steps))
                                    if _b62_lo_nfe > int(refine_steps) else "")
-                print("[H3 Extender] 🔀 v14.401 BSAI6+2高低噪采样 (渲染管道): "
+                print("[H3 Extender] 🔀 v2.205 BSAI6+2高低噪采样 (渲染管道): "
                       f"beta 8 步在 step=6 切开 = 高噪 {steps} 步 + 低噪 {_b62_lo_nfe} 步"
                       f"{_b62_extra_note} "
                       f"(总 {steps + _b62_lo_nfe} NFE, 放大不计步); "
-                      f"euler + BasicGuider CFG 1.0, shift 12/3; "
+                      f"一采 euler / 二采 {refine_sampler} + BasicGuider CFG 1.0, shift 12/3; "
                       f"二采起点 σ={_b62_sig0:.4f}(切点直送, 不做 denoise 夹取), "
-                      f"3D latent 放大 x{float(refine_upscale_factor):.1f} "
+                      f"latent 放大 x{float(refine_upscale_factor):.1f} "
                       f"(align {int(refine_align_to)}px, upscaler={refine_upscaler_model}); "
                       "模型侧照参考工作流挂 DMAD v4 step600 类加速 LoRA(0.8) + hybrid b25-49")
             elif _rp_mode == "音乐卡点节奏":
@@ -18996,14 +19144,20 @@ class BSAIH3FilmFactory:
                 refine_sampler = "lms"
                 _dff_first_mp, _dff_target_mp = 0.5, 2.0
                 _director_fast_active = True
-                if refine_sigmas is None:
-                    try:
-                        _st_hi, _st_lo = _bsai_6plus2_split(model, tag="标准二采 低噪段")
-                        refine_sigmas = _st_lo
-                        refine_denoise = float(_st_lo[0])
-                    except Exception as _st_err:
-                        print(f"[H3 Extender] v14.407 BSAI标准二采: 切分曲线计算失败"
-                              f"({type(_st_err).__name__}: {_st_err}), 回退内部 beta 链路")
+                # v2.207: 预设② 二采步数硬锁 2 步 —— 谁也不许改。
+                globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = 2
+                if refine_sigmas is not None:
+                    print("[H3 Extender] 🔒 预设② 锁定 2 步: 忽略外接 refine_sigmas "
+                          f"({int(getattr(refine_sigmas, 'shape', [0])[0]) if hasattr(refine_sigmas, 'shape') else '?'} 段)",
+                          flush=True)
+                try:
+                    _st_hi, _st_lo = _bsai_6plus2_split(model, tag="标准二采 低噪段(预设②锁2步)")
+                    refine_sigmas = _st_lo
+                    refine_denoise = float(_st_lo[0])
+                    refine_steps = max(1, int(_st_lo.shape[0]) - 1)
+                except Exception as _st_err:
+                    print(f"[H3 Extender] v14.407 BSAI标准二采: 切分曲线计算失败"
+                          f"({type(_st_err).__name__}: {_st_err}), 回退内部 beta 链路")
                 _FF_SPLIT_SIGMA_MODE = True
                 print("[H3 Extender] 🧱 v14.407 BSAI标准二采 (渲染管道): "
                       f"6 步高噪(euler) + {refine_steps} 步低噪(lms, 切点 σ 直送); "
@@ -19187,10 +19341,14 @@ class BSAIH3FilmFactory:
                     _hd3_steps2143 = int(os.environ.get("BSAI_H3_HD3_STEPS", "3"))
                 except Exception:
                     _hd3_steps2143 = 3
+                # v2.211 (2026-12-20): 对齐 084 V3 工作流第 3 套 #663
+                # BasicScheduler(beta, **3**, denoise **0.55**) —— 原 v2.143 为了补
+                # 内容锁夹取把默认抬到 0.70, 与工作流口径不一致; 现按工作流回到 0.55,
+                # 0.70 仍可用 BSAI_H3_HD3_DENOISE=0.70 取回。
                 try:
-                    _hd3_dn2143 = float(os.environ.get("BSAI_H3_HD3_DENOISE", "0.70"))
+                    _hd3_dn2143 = float(os.environ.get("BSAI_H3_HD3_DENOISE", "0.55"))
                 except Exception:
-                    _hd3_dn2143 = 0.70
+                    _hd3_dn2143 = 0.55
                 steps, refine_steps = 6, max(1, _hd3_steps2143)
                 tile_count, refine_denoise = 16, _hd3_dn2143
                 refine_enable = True
@@ -19223,6 +19381,11 @@ class BSAIH3FilmFactory:
                 # transition_step=3 → 低清腿 3 步 / 高清腿 1 步(与 v2.0 的 2+2 同引擎)。
                 # 与二采下拉 _SP_SELF31 同口径。
                 # v14.551: 总步数/切点可用 env 覆盖(默认 4/3 保持不变)。
+                # v2.211 (2026-12-20): 对齐 084 V3 工作流第 4 套 #679 —— 一采默认步数
+                # 0(跟随 transition)→**6**(与源共用一采 Int#600=6 一致)。
+                # 切点默认保留 **3**(3+1 定位), 不改成源 #679 的 transition_step=2:
+                # 2+2 已经由既有档「BSAI SelfLift v2.0 渐进二采 (低清腿 euler 2+2)」
+                # 独占, 各档定位不许重复。要完全照源: BSAI_H3_SELF31_TRANS=2。
                 _sl_trans = max(1, int(os.environ.get("BSAI_H3_SELF31_TRANS", "3") or 3))
                 _sl_total = int(os.environ.get("BSAI_H3_SELF31_TOTAL", "0") or 0)
                 if _sl_total <= 0:
@@ -19235,7 +19398,10 @@ class BSAIH3FilmFactory:
                 # 切点 σ=0.2278, 2MP 高清腿只剩 1 步轻描 -> 锐度反降)。参考流第 4 套是
                 # 「一采 8 步 @0.5MP + 二采 denoise 0.55 起 3 NFE」, 两者互不相干。
                 _sl_first = int(os.environ.get("BSAI_H3_SELF31_FIRST_STEPS", "0") or 0)
-                steps = int(_sl_first) if _sl_first > 0 else int(_sl_trans)
+                if _sl_first <= 0:
+                    # v2.211: 缺省一采 = 6 步(对齐源共用一采 #600)
+                    _sl_first = 6
+                steps = int(_sl_first)
                 refine_steps = int(_sl_total) - int(_sl_trans)
                 tile_count = 16
                 refine_enable = True
@@ -19909,6 +20075,8 @@ class BSAIH3FilmFactory:
                 denoise = 1.0
                 scheduler = "bsai6plus2_high"
                 sampler_name = "euler"
+                # v2.212 (2026-12-20): 默认回到工作流 #610/#506 的 euler（与预设① 同步）。
+                # 19 号口径(lcm 2 步)仍可一键取回: BSAI_H3_6P2_LOW_SAMPLER=lcm。
                 refine_sampler = str(os.environ.get("BSAI_H3_6P2_LOW_SAMPLER", "euler")).strip() or "euler"
                 selflift_tst_enable = False
                 selflift_tst_tau = 0.2
@@ -19927,8 +20095,13 @@ class BSAIH3FilmFactory:
                 # v14.596 (2026-12-18): 潜空间放大方式可选 —— 3D 放大器会把棋盘格
                 # 织纹烙进 latent(低噪腿要 6 步才勉强压掉, 且残留可见), 想彻底
                 # 干净可用平滑放大。
-                #   env BSAI_H3_LONGVIDEO_UPSCALER=3d(默认) | bislerp | <放大器文件名>
-                _lv_up_env = str(os.environ.get("BSAI_H3_LONGVIDEO_UPSCALER", "3d")).strip()
+                #   env BSAI_H3_LONGVIDEO_UPSCALER=3d | bislerp | <放大器文件名>
+                # v2.205 (2026-12-20): 默认 3d -> lms 平滑放大。3D 放大器自造
+                # 2x2 棋盘/草秆状高频, 低噪腿再少步也压不掉(实测 14 号 VSR 同类),
+                # 而 19 号干净成片用的正是 lms。env 置 3d 可回退。
+                _lv_up_env = str(os.environ.get(
+                    "BSAI_H3_LONGVIDEO_UPSCALER",
+                    "h3_upscaler_lms_v0.1_fp32.safetensors")).strip()
                 if _lv_up_env.lower() in ("bislerp", "off", "none", "0"):
                     refine_upscaler_model = ""
                     print("[H3 LongVideo] 潜空间放大 = bislerp 平滑放大(不启用 3D 放大器), "
@@ -20392,7 +20565,9 @@ class BSAIH3FilmFactory:
         # 二采仅超分放大, 不喂低噪段 σ 表。
         if _FF_REFINE_NO_REDRAW and str(scheduler) in (
                 "bsai_selflift_high", "bsai_selflift_low",
-                "bsai6plus2_high", "bsai6plus2_low"):
+                "bsai6plus2_high", "bsai6plus2_low") and not (one_shot_enabled and _rp_mode):
+            # v2.214: 一镜到底 + 显式选中渲染管道时不由本归一改写配方(否则 ②③④ 的
+            # 切分调度器会被压成 8 步 beta, 与"严格按所选管道"相悖)。
             _FF_SPLIT_SIGMA_MODE = False
             scheduler = "beta"
             steps = 8
@@ -20428,15 +20603,25 @@ class BSAIH3FilmFactory:
         # 其他渲染管线影响。二采倍率 / 空间分块 / 显存模式 / 分辨率画布不由本块接管:
         # 2K 档走自身 180k token 预算折减 + global 全上下文(16258 块), 其余档沿用
         # 面板设定, 外部档不得改写。
-        if one_shot_enabled:
+        if one_shot_enabled and _rp_mode:
+            # v2.214 (2026-12-20): 一镜到底 + 显式选择的渲染管道 -> 严格按所选管道执行,
+            # 内置固定配方(20/8 步、euler、二采开关)整体让位, 一个采样参数都不改。
+            print(f"[H3 Extender] 🎬 v2.214 一镜到底 + 所选渲染管道: 采样配方严格按「{_rp_mode}」执行"
+                  f"(一镜到底内置固定配方让位, 不改步数/采样器/二采开关/调度器); "
+                  f"「1采/2采管线」两个下拉同样按所选值执行", flush=True)
+        if one_shot_enabled and not _rp_mode:
             if one_shot_single_pass:
-                # 单采无缝(推荐) —— Motion Context V2 标准: 8 步蒸馏 + beta + euler +
-                # shift 12/3, denoise 1.0 完整去噪, 跳过二采, 链式 latent 不重绘零漂移。
-                steps, sampler_name, scheduler = 8, "euler", "beta"
+                # 单采无缝(推荐) —— 用户口径(v2.210, 2026-12-20): 一镜到底只开一采时
+                # **一采固定 20 步, 谁也不许改**。官方链建议 20-25 步(音频 ≥12 可用),
+                # 旧的 8 步是蒸馏底模那套口径, 在半噪/纹理上明显吃不住。
+                # 这里是权威定义点; 末段还有一道绝对钳制兜底(见「v2.210 一镜到底·单采
+                # 固定 20 步」块), 任何后续覆盖(预设①②/不重绘归一/手调参数)都不得改它。
+                steps, sampler_name, scheduler = 20, "euler", "beta"
                 denoise = 1.0
                 shift_video, shift_audio = 12.0, 3.0
                 refine_enable = False
                 refine_audio_denoise = 0.0
+                globals()["_BSAI_ONE_SHOT_SINGLE_STEPS"] = 20
             elif one_shot_seamless_dual or (one_shot_sampling.startswith("双采")
                                             and not one_shot_single_pass):
                 if one_shot_sampling.startswith("双采高清"):
@@ -20466,16 +20651,22 @@ class BSAIH3FilmFactory:
                     selflift_tst_tau = 0.2
                     _rp_no_temp_chunk = True
                     refine_sampler = "euler"
-                    if refine_sigmas is None:
-                        try:
-                            _b62_hi, _b62_lo = _bsai_6plus2_split(model, tag="one-shot 6+2 续算")
-                            refine_sigmas = _b62_lo
-                            # denoise 仅作日志/预算口径: 真实起点是切点 σ(<lo[0]>),
-                            # 本档不受 0.55 内容锁夹取(_FF_SPLIT_SIGMA_MODE)。
-                            refine_denoise = float(_b62_lo[0])
-                        except Exception as _s62_err:
-                            print(f"[H3 Extender] one-shot 6+2 切分曲线计算失败"
-                                  f"({type(_s62_err).__name__}: {_s62_err}), 回退内部 beta 链路")
+                    # v2.207: 一镜到底「双采高清」= 预设① 的同源 6+2 续算, 二采同样硬锁 2 步。
+                    globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = 2
+                    if refine_sigmas is not None:
+                        print("[H3 Extender] 🔒 一镜到底双采高清 锁定 2 步: 忽略外接 refine_sigmas "
+                              f"({int(getattr(refine_sigmas, 'shape', [0])[0]) if hasattr(refine_sigmas, 'shape') else '?'} 段)",
+                              flush=True)
+                    try:
+                        _b62_hi, _b62_lo = _bsai_6plus2_split(model, tag="one-shot 6+2 续算(锁2步)")
+                        refine_sigmas = _b62_lo
+                        # denoise 仅作日志/预算口径: 真实起点是切点 σ(<lo[0]>),
+                        # 本档不受 0.55 内容锁夹取(_FF_SPLIT_SIGMA_MODE)。
+                        refine_denoise = float(_b62_lo[0])
+                        refine_steps = max(1, int(_b62_lo.shape[0]) - 1)
+                    except Exception as _s62_err:
+                        print(f"[H3 Extender] one-shot 6+2 切分曲线计算失败"
+                              f"({type(_s62_err).__name__}: {_s62_err}), 回退内部 beta 链路")
                     _FF_SPLIT_SIGMA_MODE = True
                     # 运动上下文对齐完美片 22 帧(旧 39 过长, 加重前序帧拖尾/残影)。
                     context_length = "22"
@@ -20494,6 +20685,95 @@ class BSAIH3FilmFactory:
                   f"shift={float(shift_video):g}-{float(shift_audio):g} | "
                   f"二采 enable={refine_enable} steps={int(refine_steps)} "
                   f"denoise={float(refine_denoise):.2f} audio={float(refine_audio_denoise):.2f}")
+        # ===== v2.209 (2026-12-20): 预设① 一采 6 步最终钳制 =====
+        # 用户口径: 预设① = 6+2, 一采 6 步 / 二采 2 步, 谁也不许改。
+        # v2.210 优先级修正: **一镜到底·单采(20 步) 高于预设①** —— 用户明确"一镜到底
+        # 只开一采就固定 20 步, 谁也不许改", 所以单采时本块直接让位(下面绝对钳制接管),
+        # 不再把 20 拉回 6。
+        # 为什么必须放在这里(所有覆盖之后):
+        #   * v14.437 一镜到底内置固定配方块对「单采无缝」写 steps=20/euler/beta 并关二采
+        #     —— 工作流 one_shot_mode=on 时它盖过上面刚设好的 6 步;
+        #     pipeline_recipes.json 里 `BSAI6+2高低噪采样` 被记成
+        #     steps=8 / scheduler=beta / refine_enable=false 就是这轮留下的物证。
+        #   * v14.414 二采不重绘分支也把切分腿归一成「完整 beta 8 步」。
+        # 两者都是为自己那套口径服务的归一化, 不该盖过用户显式选的预设①。这里统一
+        # 钳回: 6 步 / euler / bsai6plus2_high(8 步 beta 在 6 处切) / denoise 1.0 /
+        # 二采开 + 切分低噪腿(2 步, 由 LOW 锁再压一次) / 二采采样器 lcm。
+        _lock_hi = globals().get("_BSAI_6P2_LOCK_HI_STEPS")
+        _os_single_steps = globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS")
+        if _lock_hi and _os_single_steps:
+            print(f"[H3 Extender] 🔒 v2.210 一镜到底·单采 固定 {int(_os_single_steps)} 步 优先: "
+                  f"预设① 的 6+2 让位(同一次运行里只能有一套一采口径)", flush=True)
+            _lock_hi = None
+        if _lock_hi:
+            try:
+                _lock_hi = max(1, int(_lock_hi))
+            except Exception:
+                _lock_hi = 6
+            _lock_hi_acc = []
+            if int(steps) != _lock_hi:
+                _lock_hi_acc.append(f"一采步数 {int(steps)}→{_lock_hi}")
+                steps = _lock_hi
+            if str(scheduler) != "bsai6plus2_high":
+                _lock_hi_acc.append(f"调度 {scheduler}→bsai6plus2_high(同一 8 步 beta 在 6 处切)")
+                scheduler = "bsai6plus2_high"
+            if str(sampler_name) != "euler":
+                _lock_hi_acc.append(f"一采采样器 {sampler_name}→euler")
+                sampler_name = "euler"
+            if abs(float(denoise) - 1.0) > 1e-6:
+                _lock_hi_acc.append(f"一采 denoise {float(denoise):.2f}→1.00")
+                denoise = 1.0
+            if not refine_enable:
+                _lock_hi_acc.append("二采 enable False→True(6+2 的高噪腿必须接低噪腿)")
+                refine_enable = True
+            _FF_SPLIT_SIGMA_MODE = True
+            globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = 2
+            _lk_low_sampler = str(os.environ.get("BSAI_H3_6P2_LOW_SAMPLER", "euler")).strip() or "euler"
+            if str(refine_sampler) != _lk_low_sampler:
+                _lock_hi_acc.append(f"二采采样器 {refine_sampler}→{_lk_low_sampler}")
+                refine_sampler = _lk_low_sampler
+            try:
+                _lk_hi_sig, _lk_lo_sig = _bsai_6plus2_split(model, tag="预设① 最终钳制")
+                refine_sigmas = _lk_lo_sig
+                refine_denoise = float(_lk_lo_sig[0])
+                refine_steps = max(1, int(_lk_lo_sig.shape[0]) - 1)
+            except Exception as _lk_e:
+                print(f"[H3 Extender] ⚠️ v2.209 预设① 切分曲线重算失败(保持既有 σ 表): "
+                      f"{type(_lk_e).__name__}: {_lk_e}", flush=True)
+            if _lock_hi_acc:
+                print("[H3 Extender] 🔒 v2.209 预设① 一采硬锁 6 步: 已覆盖 "
+                      + "; ".join(_lock_hi_acc), flush=True)
+            print(f"[H3 Extender] 🔒 v2.209 预设① 定稿: 一采 {int(steps)} 步 "
+                  f"{sampler_name}/{scheduler} denoise={float(denoise):.2f} | 二采 "
+                  f"{int(refine_steps)} 步 {refine_sampler} 起点σ={float(refine_denoise):.4f}", flush=True)
+        # ===== v2.206 (2026-12-20): 「19 号干净口径」一键开关 =====
+        # env BSAI_H3_CLEAN19=1
+        #   -> 二采采样器 lcm / 放大器 lms 平滑放大 / 低噪腿严格 2 步 / 3D 棋盘抑制关。
+        # 位置关键: 必须放在 一镜到底内置固定配方(上面 one_shot 块, 会把 refine_sampler
+        # 硬写成 euler) **之后**。v2.205 版本放在 render_pipeline 分派之后就被
+        # one_shot 块重写回来了 —— 084 那轮 one_shot=on + Dual-pass HD 实跑仍是
+        # euler/3D, 正是这个原因(日志 `v14.238 使用外接 SIGMAS (5 段 = 4 步)` 与
+        # `Refine 3D upscaler ... model=minimax_h3_latent_upscaler_3d_fp32.pth`)。
+        # 低噪腿加密由 _bsai_6plus2_split 内部同步压掉(它先于本块被调用)。
+        # 只改采样口径, 不动 steps / σ 切点 / 续接锁 / 音频。
+        if str(os.environ.get("BSAI_H3_CLEAN19", "0")).strip().lower() in (
+                "1", "true", "on", "yes"):
+            _c19_amp = ""
+            try:
+                for _nm in _ff_get_upscaler_models():
+                    if str(_nm).lower().endswith("h3_upscaler_lms_v0.1_fp32.safetensors"):
+                        _c19_amp = _nm
+                        break
+            except Exception:
+                _c19_amp = ""
+            refine_sampler = "lcm"
+            if _c19_amp:
+                refine_upscaler_model = _c19_amp
+            os.environ["BSAI_H3_6P2_LOW_EXTRA"] = "0"
+            os.environ["BSAI_H3_6P2_DELATTICE"] = "0"
+            print(f"[H3 Extender] 🧼 v2.206 CLEAN19 干净口径已接管(置于一镜到底配方之后): "
+                  f"二采采样器=lcm, 放大器={refine_upscaler_model or '(未找到 lms, 保持原样)'}, "
+                  f"低噪腿严格 2 步, 3D 棋盘抑制=0", flush=True)
         # v2.187: 档位 = 预设，参数栏 = 真值 —— 但"官方固定配方档"一律锁定。
         # 锁定判定见 _ff_tunable()：只有 pipeline_tunable.json 的 tunable 列表里
         # 明确写了的档才允许参数栏压过档位常量；其余档（含全部官方蒸馏/固定配方档）
@@ -20527,6 +20807,43 @@ class BSAIH3FilmFactory:
             steps, denoise = 4, 1.0
             sampler_name, scheduler = "euler", "simple"
             shift_video, shift_audio = 12.0, 3.0
+        # ===== v2.210 (2026-12-20): 一镜到底·单采 固定 20 步(绝对钳制) =====
+        # 用户口径: "一镜到底只开一采, 就固定一采 20 步, 谁也不许更改"。
+        # 权威定义在 v14.437 单采分支(steps=20), 这里再兜一道 —— 因为后面还有
+        # 手调参数/配方回填两步(虽都带 `not one_shot_enabled` 守卫, 但守卫写法一变
+        # 就会漏), 而且二采不重绘归一、speed_preset 等都可能在中间插进来。
+        # 20 步必须配完整去噪曲线: 单采跑 beta 到 σ=0, 不能停在高噪切分腿(半噪马赛克)。
+        _os_lock_steps = globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS")
+        if _os_lock_steps:
+            try:
+                _os_lock_steps = max(1, int(_os_lock_steps))
+            except Exception:
+                _os_lock_steps = 20
+            _os_fix = []
+            if int(steps) != _os_lock_steps:
+                _os_fix.append(f"一采步数 {int(steps)}→{_os_lock_steps}")
+                steps = _os_lock_steps
+            if str(sampler_name) != "euler":
+                _os_fix.append(f"采样器 {sampler_name}→euler")
+                sampler_name = "euler"
+            if str(scheduler) != "beta":
+                _os_fix.append(f"调度 {scheduler}→beta(完整曲线跑满 {_os_lock_steps} 步到 σ=0)")
+                scheduler = "beta"
+            if abs(float(denoise) - 1.0) > 1e-6:
+                _os_fix.append(f"denoise {float(denoise):.2f}→1.00")
+                denoise = 1.0
+            if refine_enable:
+                _os_fix.append("二采 enable True→False(单采零漂移, 链式 latent 不重绘)")
+                refine_enable = False
+            refine_audio_denoise = 0.0
+            _FF_SPLIT_SIGMA_MODE = False
+            refine_sigmas = None
+            if _os_fix:
+                print("[H3 Extender] 🔒 v2.210 一镜到底·单采 固定 20 步: 已覆盖 "
+                      + "; ".join(_os_fix), flush=True)
+            print(f"[H3 Extender] 🔒 v2.210 一镜到底·单采 定稿: 一采 {int(steps)} 步 "
+                  f"{sampler_name}/{scheduler} denoise={float(denoise):.2f} shift="
+                  f"{float(shift_video):g}-{float(shift_audio):g} 二采关(单采出片)", flush=True)
         # v2.190: 锁定档(官方固定配方)的 widgets 必须记"实跑值", 不能记面板原值 ——
         # 否则探针/旧工作流带着 steps=8 / refine=0 发一次, 就把预设的参数栏基线写成
         # 8/0/0, 前端回填出来跟真跑的 4/4/0.25 不一致(实测踩过)。
@@ -20542,7 +20859,10 @@ class BSAIH3FilmFactory:
             "refine_denoise": round(float(refine_denoise), 4),
             "refine_upscale_factor": round(float(refine_upscale_factor), 4),
         }
-        _ff_recipe_record(_rp_mode, {
+        # v2.210: 一镜到底·单采固定 20 步时, 实跑值属于「一镜到底·单采」这套口径,
+        # 不能写进被让位的档(如预设①)的配方里 —— 否则下次预设①回填会变成 20 步/单采。
+        _rec_key = ("一镜到底·单采 固定20步" if _os_lock_steps else _rp_mode)
+        _ff_recipe_record(_rec_key, {
             "steps": int(steps),
             "sampler_name": str(sampler_name),
             "scheduler": str(scheduler),
@@ -20560,7 +20880,8 @@ class BSAIH3FilmFactory:
         try:
             try:
                 _en = str(kwargs.get("render_pipeline", "") or "")
-                if _en and _en != _rp_mode and _en not in _ff_recipes_load():
+                if _en and _en != _rp_mode and not _os_lock_steps \
+                        and _en not in _ff_recipes_load():
                     _ff_recipe_record(_en, dict(_ff_recipe_get(_rp_mode)))
             except Exception:
                 pass
@@ -20671,6 +20992,23 @@ class BSAIH3FilmFactory:
             steps, denoise = 4, 1.0
             sampler_name, scheduler = "euler", "simple"
             shift_video, shift_audio = 12.0, 3.0
+        # v2.210: 一镜到底·单采 20 步是绝对口径 —— 手调保存/配方回填/pi-H3 钳制都在
+        # 这一层, 谁把它改了就再拉回来一次, 保证「EFFECTIVE-RECIPE 声明 == 实跑」。
+        _os_lock_steps2 = globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS")
+        if _os_lock_steps2:
+            _os_lock_steps2 = max(1, int(_os_lock_steps2))
+            if (int(steps) != _os_lock_steps2 or str(sampler_name) != "euler"
+                    or str(scheduler) != "beta" or abs(float(denoise) - 1.0) > 1e-6
+                    or refine_enable):
+                print("[H3 Extender] 🔒 v2.210 一镜到底·单采 固定 20 步: 复查又被动过 "
+                      f"(steps={steps}/{sampler_name}/{scheduler}/denoise={denoise}/"
+                      f"refine={refine_enable}) → 已拉回", flush=True)
+            steps, sampler_name, scheduler = _os_lock_steps2, "euler", "beta"
+            denoise = 1.0
+            shift_video, shift_audio = 12.0, 3.0
+            refine_enable = False
+            refine_audio_denoise = 0.0
+            refine_sigmas = None
         # v14.279: 唯一权威配方日志 —— 打印在所有管道/速度档覆盖之后, 保证
         # "日志声明 == 实际实跑", 不再出现渲染管道档声明 12/6 实跑 8/4 的分歧。
         print(f"[H3 Extender] v14.279 EFFECTIVE-RECIPE: pipeline={_rp_mode or '(none)'} "
@@ -22561,6 +22899,22 @@ class BSAIH3FilmFactory:
             ff_seq_threshold=4096,
             attn_head_chunks=4,
         )
+        # v2.205 (2026-12-20): 质量档禁止「残差预测块缓存」。
+        # 该缓存命中步只跑前 25/50 个 DiT block, 尾部用上一步残差补回 —— 省的是
+        # 算力, 代价是结构/平坦区由近似值填入。084 出片实测: 一采 6 步里 4 步、
+        # 二采 4 步里 1 步是半模型跑出来的(Δσ 达 0.354), 成片平坦区塌成块、
+        # 鬼影、材质发空(flatHF 掉一半)。6+2 与长视频续接档按质量口径出片,
+        # 不再允许该近似; env BSAI_FF_ALLOW_BLOCK_CACHE_ON_QUALITY=1 可强行恢复。
+        _bc_block_pipe = (str(_rp_mode or "").startswith("长视频·")
+                          or "6+2" in str(_rp_mode or ""))
+        if (bool(int(block_cache)) and _bc_block_pipe
+                and str(os.environ.get("BSAI_FF_ALLOW_BLOCK_CACHE_ON_QUALITY", "0")).strip().lower()
+                not in ("1", "true", "on", "yes")):
+            print("[H3 Extender] v2.205 质量档已关闭残差预测块缓存(block_cache=on 被忽略): "
+                  f"rendering pipeline「{_rp_mode}」按全量 block 出片; "
+                  "确需加速请改用其它档, 或 env BSAI_FF_ALLOW_BLOCK_CACHE_ON_QUALITY=1",
+                  flush=True)
+            block_cache = 0
         if sampling_model is not None and int(cache_dit):
             sampling_model = _apply_cache_dit(
                 model,
@@ -22845,12 +23199,18 @@ class BSAIH3FilmFactory:
             # + 6-8 步; 蒸馏链 steps≥20 过采样会烧穿上下文一致性(历史诊断: 接缝
             # PSNR 18.95dB)。双采高清档保留旧 ≥20 校验(非蒸馏底模思路)。
             # steps/scheduler 由本节点 INPUT_TYPES 传入, 此处校验+显式警告, 不强制改写。
-            if one_shot_enabled and i == 0:
+            if one_shot_enabled and i == 0 and not _rp_mode:
                 try:
                     _os_steps = int(steps)
                     _os_sched = str(scheduler)
                     if one_shot_single_pass:
-                        if _os_steps >= 20:
+                        if _os_steps >= 20 and globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS"):
+                            # v2.213 单采 20 步是用户硬令(v2.210), 不再按 6-8 步口径劝降。
+                            print(
+                                f"[H3 Extender] ℹ️ v2.213 一镜到底·单采: steps={_os_steps} 按固定 20 步口径执行"
+                                f"(用户硬锁), 不适用 6-8 步建议"
+                            )
+                        elif _os_steps >= 20:
                             print(
                                 f"[H3 Extender] ⚠️ v14.185 一镜到底·单采: 当前 steps={_os_steps} ≥ 20 —— "
                                 f"turbo 蒸馏链过采样会烧穿上下文一致性(接缝劣化), "
@@ -22900,6 +23260,13 @@ class BSAIH3FilmFactory:
                         if not bool(refine_enable):
                             print("[H3 Extender] ⚠️ v14.215 一镜到底·双采无缝: refine 开关当前是关闭的, "
                                   "二采不会跑(该档不自动改写 refine 开关), 请手动打开 refine 再重渲")
+                    elif _os_steps < 20 and globals().get("_BSAI_6P2_LOCK_HI_STEPS"):
+                        # v2.213 一镜到底模式下选了预设①, 就按预设① 执行(6+2),
+                        # 不再按"官方链 20-25 步"口径喊提步(用户已定该取舍)。
+                        print(
+                            f"[H3 Extender] ℹ️ v2.213 一镜到底·双采 + 预设①: 一采 {_os_steps} 步 + 二采 "
+                            f"{int(refine_steps)} 步 按预设① 定值执行(6+2 硬锁), 不适用 20 步建议"
+                        )
                     elif _os_steps < 20:
                         print(
                             f"[H3 Extender] ⚠️ v14.178 一镜到底·双采: 当前一采 steps={_os_steps} < 20 "

@@ -7,6 +7,252 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.214 一镜到底下所选预设/渲染管道说了算（内置固定配方让位）（2026-12-20）
+
+**用户指令**：「保证未来一镜到底模式下，一旦选择预设N，就严格按照预设N来进行；或者选择其他渲染管线就严格按照选择的渲染管线来进行。」
+
+**根因（架构级，不是某条参数）**：`extend()` 里那条 `if _rp_mode and not one_shot_enabled:` 会在 `one_shot=on` 时把整条 render_pipeline 分派 **整体短路**——四套预设、以及「1采管线 / 2采管线」两个下拉全部跳过，随后 v14.437「一镜到底内置固定配方」按 `one_shot_sampling` 写死 20 / 8+4 / 6+2。所以一镜到底下选预设①，实际只是靠 v2.209 的"事后钳制"救回来；预设②③④ 则完全没有救，选中等于没选。
+
+**改动（4 处）**：
+
+1. 分派门：`if _rp_mode and not one_shot_enabled:` → `if _rp_mode:` —— 选了管道就跑管道。
+2. v14.437 内置固定配方：`if one_shot_enabled:` → `if one_shot_enabled and not _rp_mode:`；选中管道时改播 `🎬 v2.214 一镜到底 + 所选渲染管道: 采样配方严格按「X」执行(内置固定配方让位…)`。
+3. 二采不重绘归一（`v14.414`，会把切分调度器压成 8 步 beta）：加 `and not (one_shot_enabled and _rp_mode)`，不再改写所选管道的配方。
+4. 一镜到底步数劝改提示块：`if one_shot_enabled and i == 0:` → 追加 `and not _rp_mode`（选了管道就不再按 20 / 6-8 步口径劝改，v2.213 那三条提示只在未选管道时出现）。
+
+**优先级变更（明说）**：v2.210 曾定「一镜到底·单采 20 步 优先于 预设① 6 步」。按本轮指令改为 **所选预设/管道 > 一镜到底内置配方**：一镜到底 + 预设① + 单采 → 跑 6+2（不再被拉成 20 步）；20 步只在"一镜到底但没选任何渲染管道"时生效。若要退回旧优先级，把第 2 条的 `not _rp_mode` 去掉即可（只改插件内部一处）。
+
+**自检**：`check_long_video_boundary.py` 新增 **D22**（分派不再被 one_shot 短路 / 固定配方按 `not _rp_mode` 跳过 / 劝改提示与不重绘归一同样让位）PASS；五套回归全绿；`py_compile` OK。
+
+### v2.213 一镜到底里选预设① 就按预设① 跑（三条劝改提示让位）（2026-12-20）
+
+**用户指令**：「一镜到底模式下，一旦选择预设1，就是按预设1来进行。」—— 选中即执行，不再用官方链 / 音频下限口径劝用户改步数。
+
+v2.212 首轮真渲已证实锁生效（日志 `v14.401 … 高噪 6 步 … 低噪 2 步 … 🔒预设锁定 2 步`、`Recast Probe σ0=1.0000 steps=6`），但同时刷出三条与既定口径相撞的提示：
+
+| 提示 | 原话要点 | v2.213 处理（预设① 锁在手时） |
+|---|---|---|
+| `⚠️ v14.178 一镜到底·双采` | 一采 6 < 20，请手动提到 ≥20 | 改为 `ℹ️ v2.213 一镜到底·双采 + 预设①: … 按预设① 定值执行(6+2 硬锁), 不适用 20 步建议` |
+| `v14.205 custom 手动步数优先` | 6 < 音频 12 步下限，配音质量可能下降，请设 12 步 | 改为 `ℹ️ v2.213 预设① 口径: 一采 6 步 = 预设① 定值 … 属该档既定取舍, 配音若需干净请单独接 lip_voice` |
+| `⚠️ v14.185 一镜到底·单采` | steps ≥ 20 会烧穿接缝，请降到 6-8 步 | 单采 20 步锁（`_BSAI_ONE_SHOT_SINGLE_STEPS`）在手时改为 `ℹ️ v2.213 一镜到底·单采: … 按固定 20 步口径执行(用户硬锁)` |
+
+**实现**：三处均为「锁前置判断 + 原提示降为 else」，不动任何数字——预设① 仍 6+2，单采仍 20，双采无缝仍 8+4，双采 2K 仍按配方档。门控变量用既有的 `_BSAI_6P2_LOCK_HI_STEPS` / `_BSAI_ONE_SHOT_SINGLE_STEPS`，与 v2.209/v2.210 的钳制同源，不会出现"提示按 A 口径、执行按 B 口径"。
+
+**自检**：`check_long_video_boundary.py` 新增 D21（三处提示的门控存在、且 ℹ️ 分支排在 ⚠️ 之前）PASS；五套回归全绿；`py_compile` OK。
+
+**未改**：`v14.389 双采高清 denoise 夹到 0.55` 与 `v14.401 SplitSigmas` 两行保持原样（它们是执行事实回报，不是劝改）。
+
+### v2.212 预设① 全部参数对齐 084 V3 工作流（euler + 3D fp32）（2026-12-20）
+
+**用户指令**：「预设1所有参数完全对齐工作流」—— 撤销 v2.211 里预设① 的两处保留项。
+
+| 项 | v2.211（保留 19 号口径） | v2.212（=工作流） | 工作流出处 |
+|---|---|---|---|
+| 二采采样器 | lcm | **euler** | #610 SamplerCustomAdvanced + #506 KSamplerSelect |
+| 二采放大器 | h3_upscaler_lms_v0.1_fp32 | **minimax_h3_latent_upscaler_3d_fp32.pth** | #606 MinimaxH3LatentUpscaler3D |
+
+改动点（同一改动在 3 处 `BSAI_H3_6P2_LOW_SAMPLER` 读取 + 1 处 `BSAI_H3_6P2_AMP` 读取，全部改默认值，env 覆盖逻辑不变）：
+
+1. 预设① 分支（`elif _rp_mode in ("BSAI6+2高低噪采样", "BSAI level_match …")`）：`refine_sampler` 默认 `lcm→euler`；`_b62_amp_env` 默认 `lms→3d`（3D 分支内部优先精确锁 `minimax_h3_latent_upscaler_3d_fp32.pth`，不会落到 conv_v1_bf16）。
+2. 长视频 6+2 续接档：同上（**仅预设①**；长视频档的 `BSAI_H3_LONGVIDEO_UPSCALER` 仍 lms 不动）。
+3. v2.209 预设① 末段钳制：`_lk_low_sampler` 默认改成 euler，保证"钳制后的定稿"与档位分支一致，不会再被拉回 lcm。
+4. `plugin_env_defaults.json`：`BSAI_H3_6P2_LOW_SAMPLER=euler`、`BSAI_H3_6P2_AMP=3d`；`_source` 说明同步改写。
+5. `tools/check_plugin_env_defaults.py`：EXPECT 改 euler/3d，FORBID 从「LOW_SAMPLER=euler」换成「AMP=lms」。
+
+**保留的一键回退**（不靠启动脚本，只在需要对照时临时设）：`BSAI_H3_6P2_LOW_SAMPLER=lcm` + `BSAI_H3_6P2_AMP=lms` = 19 号干净口径；`BSAI_H3_CLEAN19=1` 仍是一次性整档切回（该块本身未动）。
+
+**已知代价（明说）**：这组合就是 39 帧对照里出 3px 周期织纹的那套（euler 2 步 R≈127、3D 放大器注入各向异性高频先验；19 号 lcm+lms 为 R≈42 / flatHF 0.70）。要出片干净，仍需付出一道后处理（全幅亮度 unsharp 1.0）或改用 `CLEAN19` / lcm+lms。参数对齐与画质取舍是两件事，本版只做对齐。
+
+**自检**：`check_plugin_env_defaults.py`（A3 断言 euler/3d + FORBID 拒 lms）全绿；`check_long_video_boundary.py` D15/D16（钳制仍在、仍晚于 one_shot 块）全绿；其余三套回归全绿；`extender.py` py_compile OK。
+
+### v2.211 四预设再对齐 084 V3 工作流（4预设完整版一镜到底-5090）（2026-12-20）
+
+**参照物**：`BSAI+PrefixStream 潜空间接力 · 统一连续解码（V3 抗劣化主线）+4预设完整版一镜到底-5090.json`（98 节点，2026-12-20 01:58）。该工作流没有电影工厂节点，四预设 = `easy anythingIndexSwitch`(#726) 的编号 1-4 四条二采支；一采四条共用 #502。
+
+**工作流事实（逐节点核过，含接线）**：
+
+| 部位 | 节点 | 值 |
+|---|---|---|
+| 一采画布 | #115 ResolutionSelector | 16:9 / **0.5MP**（960×544）/ align 32 |
+| 二采画布 | #611 ResolutionSelector | 16:9 / **2.0MP**（1920×1088）/ align 32 |
+| 一采调度 | #507 BasicScheduler | **beta / 8 步 / denoise 1**，steps=#602(a+b)=#600(6)+#601(2) |
+| 切分 | #604 SplitSigmas | step=**6**（高噪 6 步给一采，低噪 2 步给二采） |
+| 一采采样 | #502 + #503 + #506 | **euler** + BasicGuider(CFG 1.0) + RandomNoise |
+| 3D 放大 | #606 MinimaxH3LatentUpscaler3D | **minimax_h3_latent_upscaler_3d_fp32.pth** / target dimensions / tile 32 / cuda / fp16 |
+| 编号1 二采 | #610 | **euler** + #604 低噪段（2 步）→ #488「标准极速2采2步」 |
+| 编号2 二采 | #639 + #638 | **lms** + #604 低噪段（2 步）→ #641「极速二采2步」 |
+| 编号3 二采 | #676 + #663 | **euler** + BasicScheduler(**beta, 3, denoise 0.55**) → #678「高清二采3步」 |
+| 编号4 二采 | #679 + #669 + #672 | SelfLift：cfg **1** / transition_step **2** / lowres_scale 0.5 / rho 0 / w_min 0.5 / w_max 1 / upscaler **h3_upscaler_lms_v0.1_fp32** / highres_tiling false / global_stream / token_chunk 4096 / weight_cache 4GB；σ = beta(**3**,0.55) + H3SigmaRefiner(**1, 0.7, 0, cosine**) = **4 步** |
+| 模型侧（共用） | #462/#465/#463/#464/#468/#469 | hybrid fl2va_ref2va b25-49 int8 + DMAD v4 step600 LoRA **0.8** + sol-attn **1.3/0.2** + SigmaShift **12/3** + ChunkFF **2,4096** + LowVRAM attn **4** |
+
+**本轮改动**（2 处，其余原本已对齐）：
+
+| 档 | 项 | 原 | 现（=工作流） |
+|---|---|---|---|
+| 预设③ 高清二采3步 | 二采 denoise 默认 | `0.70`（v2.143 抬的） | **`0.55`**（#663 原值） |
+| 预设④ SelfLift3+1 | 一采步数默认 | 跟随 transition（=3） | **`6`**（共用一采 #600=6） |
+
+配套：`plugin_env_defaults.json` 增 7 键（`BSAI_H3_HD3_STEPS=3`、`HD3_DENOISE=0.55`、`SELF31_TRANS=3`、`SELF31_FIRST_STEPS=6`、`SELF31_BASE_STEPS=3`、`SELF31_DENOISE=0.55`、`SELF31_EXTRA=1`），口径仍只由插件提供；`BSAI_H3_HD3_DENOISE=0.70` 可回退 v2.143 的高重绘档。
+
+**逐档对齐结论（对齐后）**：
+
+| 项 | 预设① 6+2 | 预设② 标准二采 | 预设③ 高清二采3步 | 预设④ SelfLift |
+|---|---|---|---|---|
+| 一采 | 6 步 euler / beta 8 步切 6 / denoise 1 | 同 | 6 步 euler / beta / 1 | **6 步** euler / beta / 1 || 一采→二采 | 3D 放大 x2.0 align32 | 0.5MP→2.0MP x2.0 align32 | 同 | 同（SelfLift 自带 lms） |
+| 二采采样器 | **lcm**（工作流 #610 是 euler）⚠ | lms ✓ | euler ✓ | euler ✓ |
+| 二采步数 | 2（#604 低噪段）✓ | 2 ✓ | 3（beta 3）✓ | **3+1**（工作流 #679 是 2+2）⚠ |
+| 二采 denoise | 切点 σ=0.7207 ✓ | 切点 σ=0.7207 ✓ | **0.55** ✓ | 0.55 ✓ |
+| 放大器 | **lms**（工作流 #606 是 3d_fp32）⚠ | 3d_fp32 ✓ | 3d_fp32 ✓ | lms（=#679）✓ |
+
+**⚠ 三处有意不对齐（不是漏改）**：
+
+> 其中第 1、2 条已被 **v2.212 覆盖**：用户下达「预设① 所有参数完全对齐工作流」，① 的二采采样器与放大器已改回 euler / 3D fp32。第 3 条（预设④ 3+1）仍保留。
+
+1. ~~预设① 二采采样器 lcm~~ → v2.212 已改为 **euler**（=#610）。工作流那套 euler 2 步是 39 帧对照里测出 3px 周期织纹的组合（R≈127、flatHF 0.345），如要回到 19 号干净口径：`BSAI_H3_6P2_LOW_SAMPLER=lcm`。
+2. ~~预设① 放大器 lms~~ → v2.212 已改为 **3D fp32**（=#606 `minimax_h3_latent_upscaler_3d_fp32.pth`）。要回到 lms：`BSAI_H3_6P2_AMP=lms`。
+3. **预设④ 切点保留 3+1**（工作流 #679 是 transition_step=2，即 2+2）。2+2 已由既有档「BSAI SelfLift v2.0 渐进二采 (低清腿 euler 2+2)」独占，按"各预设档互不重复定位"的规矩不再让第二档撞同一配方。要完全照源：`BSAI_H3_SELF31_TRANS=2`。曲线本身（beta 3/0.55 + H3SigmaRefiner 1/0.7/cosine = 4 步）、放大器（lms）、CFG 1.0、lowres 0.5、w 0.5~1 逐项与 #679 一致。
+
+**未对齐项（结构差异，非参数）**：工作流一采走「#604 高噪段 → 只取 #605 denoised(x0) 估计 → #606 放大」，插件各档一采是**完整曲线跑到 σ=0** 再放大/二采，等价物是干净 x0，不产生半噪 latent；预设③/④ 因此保持 `beta` 全曲线，不改成 `bsai6plus2_high`（改了会把半噪 latent 直接喂给独立 0.55 曲线 = 过噪糊）。另外工作流 #736 续写 39f/22f、#730 几何守卫 off 是节点级开关，插件对应 `context_length` 与几何守卫 widget，不属预设参数。
+
+**自检**：`check_long_video_boundary.py` 新增 D20（③ denoise 0.55 / ④ transition 2 / ④ 一采 6 步）全绿；`check_plugin_env_defaults.py`（新增 7 键后）全绿；`extender.py` py_compile OK。
+
+### v2.210 一镜到底·单采固定 20 步（2026-12-20）
+
+**用户口径**：一镜到底只开一采时，一采**固定 20 步，谁也不许更改**；并且这条规矩优先于预设① 的 6 步。
+
+**原来为什么会变 8 步**：v14.437 一镜到底内置固定配方块对「单采无缝」写的是 `steps=8 / euler / beta / 二采关`（那是 Motion Context V2 的蒸馏 8 步口径），它盖过 render_pipeline 里预设① 的 6 步 —— 于是用户看到一采 8 步。8 步配 24GB 上的 int8 DiT，纹理/细节本来就吃不住（官方链对一镜到底的建议是 20-25 步，音频 ≥12 步）。
+
+**改成什么**：
+
+| 机制 | 改动 |
+|---|---|
+| 权威定义点 | v14.437 单采分支：`steps, sampler_name, scheduler = 20, "euler", "beta"`，`denoise=1.0`、二采关、`refine_audio_denoise=0`，并置 `globals()["_BSAI_ONE_SHOT_SINGLE_STEPS"] = 20` |
+| 绝对钳制 | 两处：① 在「手调参数/配方回填」之前把 `steps` 钉回 20、`euler`、`beta`、`denoise=1.0`、二采强制关、摘掉 `refine_sigmas`、`_FF_SPLIT_SIGMA_MODE=False`；② 在 `pi-H3` 钳制之后、`EFFECTIVE-RECIPE` 打印之前再复查一次（谁改了就拉回并打印）。改动过打 `🔒 v2.210 一镜到底·单采 固定 20 步: 已覆盖 …`，再跟一行定稿横幅 |
+| 优先级 | **一镜到底·单采(20) > 预设①(6)**：同时命中时 v2.209 的预设① 钳制主动让位，打印 `🔒 v2.210 一镜到底·单采 固定 20 步 优先: 预设① 的 6+2 让位` |
+| 口径隔离 | 实跑值记到独立 key `一镜到底·单采 固定20步`，不写进被让位的 `预设①` 配方，避免下次预设①回填成 20 步/单采；单采锁生效时也不再镜像到英文档名 key |
+| 入场清零 | `extend()` 入口把 `_BSAI_ONE_SHOT_SINGLE_STEPS` 清零，只有单采分支会写 20 |
+
+**为什么必须 `beta` 跑满到 σ=0**：单采没有低噪二采腿来接，若停在高噪切分腿（半噪 σ≈0.72）就直进 VAE，会解码成整屏彩噪马赛克（v14.414/v14.436 都踩过）。20 步是「完整去噪曲线」的步数，不是切分点。
+
+**代价（明说）**：单采 20 步 = 20 NFE。参考实测 544p + 24GB 流式约 38.7s/步（v2.206 那轮日志），一段 12s 约 13 分钟一采；比 8 步多 2.5 倍时间，换来的是细节和纹理不再被 8 步口径压扁。
+
+**自检**：`check_long_video_boundary.py` 新增 D17（权威定义/入场清零/绝对钳制三件套）、D18（单采 20 优先于预设① 6）、D19（配方 key 隔离防污染），全绿；`extender.py` py_compile OK。
+
+### v2.209 预设① 一采 6 步硬锁（2026-12-20）
+
+**现象**：选预设①（`BSAI 6+2 High/Low-Noise Split Sampling`）出片，一采跑成 **8 步**（进度条 `0/8`，`H3 Recast Probe σ0=1.0000 steps=8`），用户问"一采默认 6 步哪去了"。
+
+**物证**：`pipeline_recipes.json` 里 `BSAI6+2高低噪采样` 这条（12:00 那次运行写的）是 `steps:8 / scheduler:"beta" / refine_enable:false / refine_denoise:0.45`，而同一档的英文标签 key 仍是 `steps:6 / bsai6plus2_high / refine:true`。也就是说档位分支确实先设了 6+2，**之后被另一个块按它自己的口径改写了**。
+
+**根因（覆盖顺序问题，与 v2.206 同一类）**：
+
+| 覆盖者 | 位置 | 干了什么 |
+|---|---|---|
+| v14.437 一镜到底内置固定配方块 | `one_shot_enabled` 分支 | 工作流 `one_shot_mode=on` + `one_shot_sampling=「单采无缝」` → 写死 `steps=8 / euler / beta / refine_enable=False`（Motion Context V2 的 8 步单采标准），完全盖过预设① 的 6+2 |
+| v14.414 二采不重绘分支 | `_FF_REFINE_NO_REDRAW` | 把切分腿归一成"完整 beta **8** 步全曲线"，也把 6 变成 8 |
+
+这两块都是为各自口径服务的归一化，本身没错，但**不该盖过用户在 `render_pipeline` 里显式选的预设①**。之前 presets 的锁只锁了二采步数（v2.207），一采没人管，所以这里漏了。
+
+**改成什么**：
+
+| 机制 | 改动 |
+|---|---|
+| 一采锁位 | 新增 `globals()["_BSAI_6P2_LOCK_HI_STEPS"]`，`extend()` 入场清零，只有 预设① 分支写 `6` |
+| 末段最终钳制 | 在所有覆盖之后（one_shot 固定配方 / 二采不重绘 之后、CLEAN19 之前）按锁钳回：`steps=6`、`scheduler="bsai6plus2_high"`（同一 8 步 beta 在 6 处切）、`euler`、`denoise=1.0`、`refine_enable=True`、二采采样器取 `BSAI_H3_6P2_LOW_SAMPLER`（默认 lcm）、并按切分曲线重算 `refine_sigmas / refine_steps / refine_denoise` |
+| 可观测 | 被改过就打印 `🔒 v2.209 预设① 一采硬锁 6 步: 已覆盖 一采步数 8→6; …`，随后一行 `🔒 v2.209 预设① 定稿: 一采 6 步 euler/bsai6plus2_high … 二采 2 步 lcm 起点σ=…` |
+
+**边界**：只锁预设①（预设②只有二采语义，一采不归它管，v2.207 的 2 步锁不动）。一镜到底「双采高清」本身就是 6+2，不受影响。**优先级已被 v2.210 改写**：一镜到底只开一采时，一采固定 20 步且**优先于**预设①，本块的 6 步钳制在那种情况下主动让位（见 v2.210）。
+
+**自检**：`tools/check_long_video_boundary.py` 新增 D15（锁位写入/入场清零/末段钳制三件套）、D16（钳制点必须晚于 `v14.437 一镜到底内置固定配方` 横幅，否则又会被改回 8 步），全绿；`extender.py` py_compile OK。
+
+### v2.208 口径内置化：不再依赖启动脚本 / 环境变量（2026-12-20）
+
+**用户口径**：取消所有启动脚本里的环境变量，以后只靠电影工厂插件自身解决问题。
+
+**为什么必须做**：v2.205 把 `BSAI_H3_6P2_LOW_EXTRA` 的代码默认值从 2 改成 0、把二采采样器默认改成 lcm，但 084 那轮实跑仍是 4 步 euler —— 因为 `os.environ` 里早就被启动脚本 `start_8181_lms2.ps1` 写了 `LOW_EXTRA='2'` 与 `LOW_SAMPLER='euler'`，而**环境变量优先级高于代码默认值**。同一份代码，换个启动脚本就换个口径，出片画质随脚本漂移，从工作流和日志里看不出是谁改的。
+
+**改成什么**：
+
+| 层 | 做法 |
+|---|---|
+| 口径表 | 新增插件根目录 `plugin_env_defaults.json`，25 个键的缺省值集中一处（6+2 口径 / lms 放大 / 整帧二采 / 显存预留 / 参考图长边 / Detail LoRA 等） |
+| 装载 | `extender.py` 顶部新增 `_ff_install_env_defaults()`，**模块 import 时**即执行：`k not in os.environ` 才写入。全插件 116 处既有 `os.environ.get(...)` 调用点一行未改 |
+| 优先级 | 外部显式设置的 env 仍然优先（保留临时对照实验能力），但不再是日常口径来源；启动日志会打一行 `🧩 v2.208 插件自带口径已安装: N 项…` 并把被外部覆盖的键列出来 |
+| 容错 | JSON 缺失 / 损坏只打一行告警并退回代码默认值，不抛错、不影响启动 |
+| 启动脚本 | `C:\BSAI\_probe_lv5\` 下 12 个 `start_8181*.ps1` 里的 `$env:BSAI_*` 行**全部删除**（仅保留编码 / 分配器 / 调试类解释器 env），原件备份在 `_env_backup_20261220\`。12 个脚本现在注入口径完全相同，选哪个都一样 |
+| 主程序根启动器 | `BSAI-Python3.13.12+pytorch2.11+Cu130-8181/8182/8183.bat` 三个正式启动器同样清零（8181 删 29 行 / 27 键，8182 删 14 行 / 13 键，8183 删 19 行 / 18 键），只留 `PYOPENGL_USE_ACCELERATE / PYTHONIOENCODING / PYTHONUTF8 / PYTHONWARNINGS / TORCH_DISTRIBUTED_DEBUG / HF_ENDPOINT / PYTORCH_CUDA_ALLOC_CONF / VDN_H3_WINDOW_SDPA / TRANSFORMERS_DISABLE_DOCSTRING_VALIDATION / PYTHONFAULTHANDLER`；`set BSAI_RC` 改名 `set RC`；CLI 参数一个未动。备份同目录 |
+| 同类包装脚本 | 顺带发现 `_run_8181_gate.cmd` / `_run_8181_gate5.cmd` 两个包装器仍在注入**旧口径**（`LOW_SAMPLER=euler` + `LOW_EXTRA=2` + `DUMP=1`），等于绕开插件把二采又顶回 4 步 euler —— 一并清零（26 / 25 行），备份同目录 |
+| .bat 编码 | 三个启动器里夹带的非 ASCII 历史注释会被 cmd 解析成半条命令（原版干跑即报 `'6-09-15' is not recognized...`）；已删除非 ASCII 注释并补 ASCII 说明，三个启动器现在**纯 ASCII、干跑零报错**。理由与细节留在本文件，不在启动器里 |
+
+**口径表关键值**（= 19 号干净口径 + 084 已跑通的整帧/显存口径）：`6P2_WHOLEFRAME=1`、`6P2_TST=0`、`6P2_LOW_SAMPLER=lcm`、`6P2_LOW_EXTRA=0`、`6P2_DELATTICE=0`、`6P2_AMP=lms`、`6P2_CLEAN_UPSCALE=1`、`LONGVIDEO_UPSCALER=h3_upscaler_lms_v0.1_fp32.safetensors`、`REFINE_WHOLEFRAME=1`、`REFINE_KF_MAX=1`、`REFINE_KF_HIRES=1`、`PIN_HEADROOM=6.0`、`STEP_RECLAIM=1`、`FIRSTPASS_RESERVE=4.0`、`REF_MAX_EDGE=896`、`DETAIL_LORA_STRENGTH=0.5`、`CHAIN_ONLY=1`。
+
+**边界**：`6P2_DUMP` 取 0（不落 latent 到 `%TEMP%\h3dump`；诊断时临时改 1）；`REFINE_AUDIO_REDRAW` 取 1（维持原有"允许音频参与二采重绘"行为，与 084 实跑一致）。设了 `BSAI_H3_CLEAN19=1` 之外的键仍可临时覆盖，**但改口径的正确做法是改这张表**，不是再加脚本 env。
+
+**自检**：新增 `tools/check_plugin_env_defaults.py`（A 口径表存在/可解析/关键值正确且不含旧值 · B 装载时机在模块 import 且早于第一处 env 读取 · C 扫主程序根 + 调试目录共 25 个启动脚本零注入（含 `.bat`/`.cmd`/`.ps1`）· C2 ComfyUI 启动器纯 ASCII · **D 把真实装载函数体抽出来在假 env 里真跑一遍**：零外部 env 时装载出定稿口径、外部 env 不被覆盖且记入 kept、缺表静默降级），全绿；另加 `check_long_video_boundary` / `check_pipeline_recipes` / `check_pred_cache_tile_skip` / `check_refine_sigma_start` 四套回归全绿，`extender.py` py_compile OK。三个启动器 + 两个 gate 包装器另做「替身干跑」（把 python 行换成 `cmd /c exit 0`，其余原样执行）全部 exit 0、零 stderr。
+
+### v2.207 预设①/预设② 二采步数硬锁 2 步（2026-12-20）
+
+**用户口径**：预设 1（`BSAI 6+2 High/Low-Noise Split Sampling`）与预设 2（`BSAI Standard 2nd Pass (lms low-sigma 2-step)`）的二采步数**固定 2 步，谁也不许更改**。
+
+**为什么需要锁**：084 那轮实跑日志里二采是 4 步 —— `v14.238 Director极速二采: 使用外接 SIGMAS (5 段 = 实跑 4 步)`。5 段 σ 不是任何"外接工作流曲线"，而是启动脚本里的 `BSAI_H3_6P2_LOW_EXTRA='2'` 把切分低噪腿 `[0.7207, 0.4249, 0]` 加密成 `[0.7207, 0.6152, 0.3604, 0.1055, 0]` 的结果。refine 侧按"曲线段数"实跑，档内的 `refine_steps=2` 只是个标签，压不住加密腿。
+
+**改成什么**：
+
+| 机制 | 改动 |
+|---|---|
+| 步数锁全局位 | 新增 `globals()["_BSAI_6P2_LOCK_LOW_STEPS"]`，每次 `extend()` 入场清零，只由 预设①/预设②/一镜到底双采高清 三处写 2 |
+| `_bsai_6plus2_split` | 认锁：`_lo_extra` 恒为 0（无视 `BSAI_H3_6P2_LOW_EXTRA`）；若切分常量被人改过导致段数≠2，按等距重采样压回并打印；横幅追加 `🔒预设锁定 2 步` |
+| 预设① 分支 | 写锁 2；**不再采信外接 `refine_sigmas` 端口**（有接线则告警并丢弃）；`refine_steps` 由实际曲线长度回填 |
+| 预设② 分支 | 同上 |
+| 一镜到底「双采高清」块 | 同上（084 实际走的就是这一块，它在 `render_pipeline` 分派之后把 `refine_sampler` 重写成 euler） |
+
+**边界**：只锁"步数"。采样器（预设① lcm / 预设② lms）与放大器（lms，`BSAI_H3_6P2_AMP=3d` 可回退）仍受各自 env 控制；其它渲染档不受影响，`BSAI_H3_6P2_LOW_EXTRA` 在非锁定档照旧可用。
+
+**自检**：`tools/check_long_video_boundary.py` 新增 D12/D13/D14（三处锁定点 + 入场清零 / 切分函数认锁 + 兜底重采样 / 预设①②忽略外接 SIGMAS），全绿；`extender.py` py_compile OK。
+
+### v2.205 6+2 / 长视频档回到「19 号干净口径」：lms 放大 + lcm 2 步 + 低噪腿不加密 + 质量档禁块缓存（2026-12-20）
+
+**为什么**：084 期一镜到底出片（`h3_clip_2242_1_1797734428.mp4`，6 步一采 + 4 步二采 @σ0=0.7207 + 3D latent 放大）画质比 39 帧验收的 09/19 号差一档。同源抽帧度量：
+
+| 指标 | 084 出片 | 19 号（干净口径） |
+|---|---|---|
+| 平坦区 45° 谱峰比 R（越小越干净） | 127.0 | 42.2 |
+| 网纹周期 | 3.35 px | 3.03 px |
+| 平坦区高频 flatHF（越大材质越多） | 0.345 | 0.697 |
+| 边缘锐度 acut（假锐会虚高） | 5.04 | 2.71 |
+
+即"硬边 + 3px 周期织纹"刷出来的假锐，真实材质只有一半。根因不是一采 960×544（19 号同为一采 960 + 二采 1920），而是二采方言：低噪腿被 v14.547 加密成 4 步、3D 放大器的 2×2 先验、euler 硬收敛、以及残差预测块缓存只跑半个模型（一采 6 步里 4 步、二采 4 步里 1 步是 25/50 block，Δσ 0.354）。
+
+**改成什么**（全部可用 env 回退，不动档位序号与既有标签）：
+
+| 项 | 旧默认 | 新默认 | 回退 env |
+|---|---|---|---|
+| 低噪腿加密步数 | 2（→ 实跑 4 步） | 0（严格 2 步） | `BSAI_H3_6P2_LOW_EXTRA=2` |
+| 6+2 档放大器 | `minimax_h3_latent_upscaler_3d_fp32.pth` | `h3_upscaler_lms_v0.1_fp32.safetensors` | `BSAI_H3_6P2_AMP=3d` |
+| 6+2 / 长视频 二采采样器 | euler | lcm | `BSAI_H3_6P2_LOW_SAMPLER=euler` |
+| 3D 棋盘格抑制 λ | 1.0 | 0.0 | `BSAI_H3_6P2_DELATTICE=1.0` |
+| 长视频潜空间放大 | `3d` | `h3_upscaler_lms_v0.1_fp32.safetensors` | `BSAI_H3_LONGVIDEO_UPSCALER=3d` |
+| 质量档块缓存 | 跟随 widget | 6+2 与「长视频·*」强制关闭 | `BSAI_FF_ALLOW_BLOCK_CACHE_ON_QUALITY=1` |
+
+**一键口径开关 `BSAI_H3_CLEAN19=1`**：084 那轮的日志显示实际生效的是 `MV Dual-Pass (电影工厂 v3.2 原版)` 档（`v14.281 MV 双采` 那行），而那条档的定位就是 3D 放大 + euler，不在上面六项覆盖范围内。为此加了一个总开关：置 1 时无论选哪档，二采采样器强制 lcm、放大器强制 lms、低噪腿严格 2 步、3D 棋盘抑制归零，只改采样口径（steps / σ 曲线 / 续接锁 / 音频一律不动）。启动脚本加一行即可：
+
+```powershell
+$env:BSAI_H3_CLEAN19='1'
+```
+
+v2.206 修正两处（084 实测暴露）：
+
+1. **位置**：v2.205 放在 `render_pipeline` 分派之后，会被「一镜到底内置固定配方」块（`one_shot=on` 时把 `refine_sampler` 硬写成 euler）重写回去 —— 084 实跑 `one_shot=on` + `Dual-pass HD`，日志里二采仍是 euler/3D。现移到该块**之后**。
+2. **低噪腿加密**：启动脚本里的 `BSAI_H3_6P2_LOW_EXTRA=2` 会让切分函数先加密成 5 个 σ 点（=4 步）再交给 refine，refine 按"曲线段数"实跑，`refine_steps=2` 只是标签。现在 `_bsai_6plus2_split` 内部发现 CLEAN19 就无视该 env，强制 2 步。
+
+
+**不改的部分（有意识保留）**：切点 σ=0.7207 是"承接一采半噪骨架"的语义，二采起点必须等于它；`refine_denoise` 在该档只是日志/预算口径，单独压到 0.5 会在 latent 里留下 0.72→0.5 之间没被采过的残噪，因此不提供"把 denoise 改 0.5"的开关。要降重绘请用 lcm 2 步（本次已默认），不要动 σ0。
+
+**同时清掉的坑**：`v2.205` 的档内横幅改为打印真实二采采样器与真实放大器名（旧文案写死 "euler + BasicGuider"、"3D latent 放大"，与实际不符）；lms 命中时不再重复打印"3D放大器选定"。
+
+**自检**：`extender.py` py_compile OK；`check_long_video_boundary`（18 项，含新增 D9 低噪腿严格 2 步 / D10 lms 默认 / D11 3D 回退路径）、`check_pipeline_recipes`、`check_pred_cache_tile_skip`、`check_refine_sigma_start` 全过；`check_refine_no_redraw` 仍有 4 条 FAIL —— 已用 `git show HEAD:extender.py` 跑同一脚本复核，HEAD 上同样 4 条 FAIL（`_FF_REFINE_LOCK_DENOISE` 夹取分支后来被重构，脚本断言未跟上），与本次改动无关。
+
+
 ### v2.204 长链续接 Anti-Burn LoRA：clip2 起可选挂载（2026-12-19）
 
 **为什么**：H3 长视频靠链式续接，每一段都把上一段的误差复制再叠加，几段之后人脸开始"烧"——皮肤线条变硬、对比变狠、色偏（偏暖偏绿、暗部压死）逐段累积。社区放的 `h3_antiburn_universal_v1.safetensors`（Imagineer13/H3-Anti-Burn-LoRA）就是专门抑制这个累积的纯画质修复 LoRA，之前只是躺在 `models/loras/H3/H3特效/H3长链续接lora/` 下，工厂代码零引用。
