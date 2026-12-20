@@ -7,6 +7,24 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.215 修 `KeyError: nan`：shift_video=0 让 sigma_max=0/0=nan（2026-12-20）
+
+**现象**：老工作流（节点标题 `v2.131·v14.171`）跑一采直接崩，报错落在 ComfyUI 主程序 `comfy/ldm/minimax/model.py` 的 `rows_to_mod_index` → `KeyError: nan`。节点包本身没有任何一行在 traceback 顶部，看起来像"别人的错"。
+
+**根因（插件侧，一条参数）**：该工作流的 `shift_video` widget 存的是 `0.0`（那个年代 0.0 表示"不注入视频 shift"，`pipeline_recipes.json` 里 `"2"` 档也留着 `shift_video: 0.0 / shift_audio: 8.0`）。0 进 `ModelSamplingAV.set_parameters(shift=0)` 后：`time_snr_shift(0, 1.0) = 0/(1-1) = 0/0 = nan` → `model_sampling.sigma_max = nan`、`sigma_min = 0` → beta 调度按 `sigmas` 缓冲取点（`beta_scheduler` 直接索引 `model_sampling.sigmas`）→ 整条 σ 表 `[nan, 0, 0, ...]` → `x0`/`timestep` nan → `denoise_mask` 行值 nan → 主程序 `t_row = {t: i ...}` 建表后拿 `nan` 去查（`nan != nan`）只能抛 `KeyError: nan`。同一份 0 还会写进 `transformer_options`，模型侧 `pdd_grid(shift_v)=0` 再算一次 `0/0`。
+
+**改动（3 处，全在 `extender.py`，不碰主程序）**：
+
+1. 入口归一（`extend()` 取 widget 处）：`shift_video` 非有限或 `<=0` → 钉回官方 `12.0` 并打印来源；`shift_audio` 的 `<=0 → None` 补上 nan/inf 判定；两者都加了 `float()` 容错。
+2. 注入层硬闸（`_apply_h3_dual_track_shift`）：shift 非法一律先归一（**不能"沿用原 model_sampling.shift"**——H3 原生采样器的 shift 是 1.0，官方 12/3 只在模型实例与 `transformer_options` 上）；注入后复查 `ms.sigmas` 全有限，否则整块回退原采样器。
+3. 落盘前二次归一 + 采样前 σ 闸门：覆盖层（💾手调 / 参数栏手改 / 旧速度档回填）可能把 0.0 写回来，`EFFECTIVE-RECIPE` 之前再钉一次，保证"日志声明 == 实跑"；`_sample_h3` 在进 `guider.sample` 前检查 σ 表，非有限就抛出带 `scheduler/steps/shift/σ前8` 的可读错误，不再让 nan 掉进主程序变成 `KeyError: nan`。
+
+**离线复算（ComfyUI 自己的 `ModelSamplingAV` + `beta_scheduler` 同式）**：`shift=0` → `sigma_min=0.0 / sigma_max=nan`、6 步 β=`[nan,0,0,0,0,0,0]`（与实机 `σ0=nan` 逐位一致）；`shift=12` → `sigma_min=0.01187 / sigma_max=1.0`，8 步 β=`[1.0,0.99499,0.98251,0.96074,0.92336,0.85529,0.72073,0.42491,0.0]`，与仓库既有记录逐位相同，证明复算口径未走偏。
+
+**兼容说明**：`shift_audio=8.0`（老工作流值）合法，保持原样（`audio_scale=12/8=1.5`）；要回官方口径就在参数栏改成 `12/3`（`audio_scale=4.0`）。另：该工作流 `render_pipeline` 存的是历史数字 `"2"`，当前档位表按名字匹配，数字值命中不到任何档位 → 整条配方分派被跳过、只吃参数栏原值（本次 6+2/euler/beta 恰好对上），不影响出图，但换档请重选下拉里的名字。
+
+**自检**：新增 `tools/check_shift_nan_gate.py`（16 条：shift=0 必 nan / shift=12 的 6·8 步 β 逐位等于仓库既有记录 / 四道闸门源码在位）**16/16 PASS**；`py_compile` OK；`check_pipeline_recipes.py` / `check_long_video_boundary.py` / `check_pdmd_sigma_schedule.py` / `check_plugin_env_defaults.py` / `check_storyboard_formats.py` / `check_pred_cache_tile_skip.py` 全绿。
+
 ### v2.214 一镜到底下所选预设/渲染管道说了算（内置固定配方让位）（2026-12-20）
 
 **用户指令**：「保证未来一镜到底模式下，一旦选择预设N，就严格按照预设N来进行；或者选择其他渲染管线就严格按照选择的渲染管线来进行。」

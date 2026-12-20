@@ -5300,8 +5300,36 @@ def _apply_h3_dual_track_shift(model, shift_video, shift_audio):
     if model is None:
         return model
     try:
+        # v14.590 (2026-12-20 实机 KeyError: nan 根治): shift 必须先过合法性闸。
+        # shift_video = 0 时 time_snr_shift(0, 1.0) = 0/(1-1) = 0/0 = nan 落进
+        # sigmas 缓冲的 sigma_max(sigma_min 也是 0), beta 调度按 sigma_min/max 展开
+        # → 整条 σ 表 nan → x0/timestep nan → denoise_mask 行值 nan → core
+        # comfy/ldm/minimax/model.py:rows_to_mod_index 里 t_row[nan]（nan != nan）
+        # 只会抛 KeyError: nan，完全看不出是 shift 配错。
+        # 同一份 0 还会进 transformer_options → 模型侧 pdd_grid(shift_v)=0 再次 0/0。
+        # 老工作流(v2.131 时代)把 shift_video 存成 0.0 表示"不注入视频 shift"，
+        # 这里一律钉回官方 12.0 兜底（为什么不能沿用原 model_sampling.shift 见下）。
+        original = model.get_model_object("model_sampling")
+        try:
+            _sv = float(shift_video)
+        except (TypeError, ValueError):
+            _sv = float("nan")
+        if not math.isfinite(_sv) or _sv <= 0.0:
+            # 兜底只能是 12.0：H3 的 model_sampling 原生 shift 是 1.0
+            # (MiniMaxH3*Sampling 调 set_parameters(multiplier=...) 时 shift 取默认 1.0,
+            #  注释里写明 "the flow shift is unused")，官方的 12/3 只存在模型实例的
+            # sigma_shift_video/audio 与 transformer_options 上。所以"沿用原 shift"
+            # 会拿到 1.0(等于不 shift), 与所有档位的 12 口径不符, 必须钉 12.0。
+            _fb = 12.0
+            print(f"[H3 Extender] v14.590 shift_video={shift_video} 非法(<=0/非有限) → "
+                  f"改用官方 {_fb:g} (注入 0 会让 sigma_max=0/0=nan 并崩在 KeyError: nan)", flush=True)
+            _sv = _fb
+        shift_video = _sv
         # v14.152: shift_audio 可为 None（老工作流 0.0 的映射）→ 关闭音频 shift
         _sa = None if shift_audio is None else float(shift_audio)
+        if _sa is not None and (not math.isfinite(_sa) or _sa <= 0.0):
+            print(f"[H3 Extender] v14.590 shift_audio={shift_audio} 非法(<=0/非有限) → 关闭音频 shift", flush=True)
+            _sa = None
         to = model.model_options.get("transformer_options", {}) or {}
         if (to.get("minimax_h3_sigma_shift_video") == float(shift_video)
                 and to.get("minimax_h3_sigma_shift_audio") == _sa
@@ -5311,9 +5339,17 @@ def _apply_h3_dual_track_shift(model, shift_video, shift_audio):
         m = model.clone()
         class _MSAV(_cms.ModelSamplingAV, _cms.CONST):
             pass
-        original = m.get_model_object("model_sampling")
         ms = _MSAV(m.model.model_config)
         ms.set_parameters(shift=float(shift_video), audio_shift=_sa)
+        # v14.590: 注入后的 σ 表必须是有限值，否则整块回退（绝不把 nan 交给采样器）
+        try:
+            _msig = getattr(ms, "sigmas", None)
+            if _msig is None or not bool(torch.isfinite(_msig).all()):
+                print(f"[H3 Extender] v14.590 双轨迹注入回退: σ 表含 nan/inf "
+                      f"(shift_video={shift_video}, shift_audio={_sa}) → 保持原采样器", flush=True)
+                return model
+        except Exception as _sge:
+            print(f"[H3 Extender] v14.590 σ 表自检跳过: {_sge}", flush=True)
         if hasattr(original, "noise_scale"):
             try:
                 ms.set_noise_scale(original.noise_scale)
@@ -8994,6 +9030,31 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                    "bsai_first_step_probe", _ff_first_forward_probe198)
     except Exception as _e198:
         print(f"[H3 Extender] v14.198 首步探针安装失败(忽略): {_e198}")
+
+    # v14.590 (2026-12-20 实机取证): σ 表非有限闸门。shift 配错（尤其 shift_video=0）
+    # 会让 sigma_max = 0/0 = nan，beta 调度按 sigma_min/max 展开 → 整表 nan；nan 一路
+    # 传到 comfy/ldm/minimax/model.py 的 rows_to_mod_index，那里拿 nan 去查 dict
+    # （nan != nan）只会给一句 KeyError: nan，看不出任何原因。这里在进采样器前拦下，
+    # 把 shift / 调度 / 步数 / 前 8 个 σ 一次报全，渲染直接给出可操作信息。
+    try:
+        _sg_in = sigmas if isinstance(sigmas, torch.Tensor) else torch.as_tensor(sigmas)
+        if not bool(torch.isfinite(_sg_in).all()):
+            _ms_g = model.get_model_object("model_sampling")
+            _sv_g = getattr(_ms_g, "shift", "?")
+            _sa_g = getattr(_ms_g, "audio_shift", "?")
+            _head_g = [round(float(v), 4) for v in list(sigmas)[:8]]
+            raise RuntimeError(
+                "H3 sigma 表出现 nan/inf，已在采样前拦下（不拦就会崩成 core 的 "
+                "KeyError: nan）。"
+                f" scheduler={scheduler} steps={len(sigmas) - 1} "
+                f"shift_video={_sv_g} shift_audio={_sa_g} σ前8={_head_g}。"
+                " 排查：shift_video 必须是有限正数（12 是官方值，0 会让 σmax=0/0=nan）；"
+                " 老工作流请在参数栏把 shift 改成 12/3 后重跑。"
+            )
+    except RuntimeError:
+        raise
+    except Exception as _sge590:
+        print(f"[H3 Extender] v14.590 σ 闸门自检异常(忽略): {_sge590}", flush=True)
 
     # v14.340 一次性诊断: 视频替换(半重绘)掩码探针。BSAI_H3_RECAST_PROBE=0 可关。
     # 目的: 确认送达采样器的 noise_mask 与 sigmas[0] 是否与代码预期一致
@@ -17472,12 +17533,27 @@ class BSAIH3FilmFactory:
         scheduler = kwargs.get("scheduler")
         # P0/P2 (2026-10-17): 双轨迹采样 + TST 少步数补偿参数
         dual_track_shift = bool(kwargs.get("dual_track_shift", True))
-        shift_video = float(kwargs.get("shift_video", 12.0))
-        shift_audio = float(kwargs.get("shift_audio", 3.0))
+        # v14.590 (2026-12-20 实机 KeyError: nan 根治): shift_video 必须 >0。
+        # 老工作流(v2.131 时代)会把 shift_video 存成 0.0 表示"不注入视频 shift"；
+        # 但 ModelSamplingAV(shift=0) 的 time_snr_shift(0, 1.0) = 0/0 = nan 会变成
+        # sigma_max，beta 调度整条 σ 表 nan，最终崩在 core 的 rows_to_mod_index
+        # (t_row[nan] → KeyError: nan)。这里按官方默认 12.0 兜底并打印来源。
+        try:
+            shift_video = float(kwargs.get("shift_video", 12.0))
+        except (TypeError, ValueError):
+            shift_video = 12.0
+        if not math.isfinite(shift_video) or shift_video <= 0.0:
+            print(f"[H3 Extender] v14.590 shift_video={shift_video!r} 非法(<=0/非有限) → "
+                  f"按官方默认 12.0 兜底（旧工作流 0.0 = 当时表示不注入视频 shift）", flush=True)
+            shift_video = 12.0
+        try:
+            shift_audio = float(kwargs.get("shift_audio", 3.0))
+        except (TypeError, ValueError):
+            shift_audio = 3.0
         # v14.152: 老工作流可能存 0.0（旧版 min 允许 0），ModelSamplingAV.audio_scale
         # = shift/audio_shift 会除零。<=0 一律映射为 None（audio_scale=1.0，关闭音频
-        # shift，即最低档），保证兼容且不崩。
-        if shift_audio <= 0.0:
+        # shift，即最低档），保证兼容且不崩。v14.590 补上 nan/inf 判定。
+        if not math.isfinite(shift_audio) or shift_audio <= 0.0:
             shift_audio = None
             print(f"[H3 Extender] shift_audio<=0 已映射为 None（关闭音频 shift，最低档）", flush=True)
         selflift_tst_enable = bool(kwargs.get("selflift_tst_enable", True))
@@ -21009,6 +21085,17 @@ class BSAIH3FilmFactory:
             refine_enable = False
             refine_audio_denoise = 0.0
             refine_sigmas = None
+        # v14.590: 落盘/打印前最后一道 shift_video 归一。上面的覆盖层(💾 保存的手调、
+        # 参数栏手改、旧速度档回填)都可能把 0.0 重新写回来，而 0.0 会让
+        # sigma_max = 0/0 = nan（见 _apply_h3_dual_track_shift 顶部注释）。
+        # 只动视频 shift：audio 的 None 语义另有下游 float() 打印点，不在此处掺和。
+        try:
+            if not math.isfinite(float(shift_video)) or float(shift_video) <= 0.0:
+                print(f"[H3 Extender] v14.590 覆盖层把 shift_video 改成 {shift_video!r} → "
+                      f"钉回官方 12.0（0 会让 σmax=nan）", flush=True)
+                shift_video = 12.0
+        except (TypeError, ValueError):
+            shift_video = 12.0
         # v14.279: 唯一权威配方日志 —— 打印在所有管道/速度档覆盖之后, 保证
         # "日志声明 == 实际实跑", 不再出现渲染管道档声明 12/6 实跑 8/4 的分歧。
         print(f"[H3 Extender] v14.279 EFFECTIVE-RECIPE: pipeline={_rp_mode or '(none)'} "
