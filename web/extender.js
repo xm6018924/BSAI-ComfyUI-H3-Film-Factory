@@ -2106,16 +2106,26 @@ function parseStoryboard(text) {
             const start = segMarks[i].pos + segMarks[i].markerLen;
             const end = i + 1 < segMarks.length ? segMarks[i + 1].pos : raw.length;
             const body = raw.slice(start, end).trim();
-            // 时长优先级：显式「本段时长 N 秒」→ 段内最后一个 "A-B秒" 区间的末值 → 15
+            // 时长优先级（v14.x 根治 2026-12-21）：段头时间码 00:36–00:48 → 显式「本段时长 N 秒」
+            //   → 段内最后一个 "A-B秒" 区间的末值 → 15
+            // 段头时间码必须先取：一镜到底脚本的子弹时间会写 "0.9–1.5s"、"2.1–2.6s"，
+            // 只按"最后一个区间"取会把卡片压成 1.5 秒 / 2.6 秒（2026-12-20 线上实测）。
             let duration = 15;
-            const dCn = /(?:本段时长|时长)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/.exec(body);
+            const headLine = body.split("\n", 1)[0] || "";
+            const headTc = /^[\s：:]*(?:\[[^\]\n]{1,16}\][\s：:]*)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[-–—~至到]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(headLine);
+            const headCn = /(?:本段时长|时长)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/.exec(body);
             const timeRe = /(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec)/gi;
             let lastTimeMatch = null;
             let tm;
             while ((tm = timeRe.exec(body)) !== null) {
                 lastTimeMatch = tm;
             }
-            if (dCn) duration = parseFloat(dCn[1]);
+            const toSec = (a, b, c) => (c == null ? Number(a) * 60 + Number(b) : Number(a) * 3600 + Number(b) * 60 + Number(c));
+            if (headTc) {
+                const s0 = toSec(headTc[1], headTc[2], headTc[3]);
+                const s1 = toSec(headTc[4], headTc[5], headTc[6]);
+                duration = s1 > s0 ? s1 - s0 : s1;
+            } else if (headCn) duration = parseFloat(headCn[1]);
             else if (lastTimeMatch) duration = parseFloat(lastTimeMatch[2]);
             segmentsV3.push({
                 num: segMarks[i].num,
@@ -2145,13 +2155,25 @@ function parseStoryboard(text) {
         // Extract the last time range like "N-Ns" or "N-N秒" from the segment
         // e.g. "0-3秒...3-6秒...6-9秒" → 9
         let duration = 15; // default
+        // 段头时间码优先（v14.x 根治 2026-12-21）：[分镜4] 00:36–00:48 → 12。
+        // 否则子弹时间的 "0.9–1.5s" 会成为最后一个区间，把卡片压成 1.5 秒。
+        const headLine = segmentText.split("\n", 1)[0] || "";
+        const headTc = /^[\s：:]*(?:\[[^\]\n]{1,16}\][\s：:]*)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[-–—~至到]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(headLine);
+        const headCn = /(?:本段时长|时长)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/.exec(segmentText);
         const timeRe = /(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec)/gi;
         let lastTimeMatch;
         let tm;
         while ((tm = timeRe.exec(segmentText)) !== null) {
             lastTimeMatch = tm;
         }
-        if (lastTimeMatch) {
+        const toSec = (a, b, c) => (c == null ? Number(a) * 60 + Number(b) : Number(a) * 3600 + Number(b) * 60 + Number(c));
+        if (headTc) {
+            const s0 = toSec(headTc[1], headTc[2], headTc[3]);
+            const s1 = toSec(headTc[4], headTc[5], headTc[6]);
+            duration = s1 > s0 ? s1 - s0 : s1;
+        } else if (headCn) {
+            duration = parseFloat(headCn[1]);
+        } else if (lastTimeMatch) {
             duration = parseFloat(lastTimeMatch[2]);
         }
         // Clean up: remove the segment title line (e.g. "初始的觊觎\n")

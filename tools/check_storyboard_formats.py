@@ -372,6 +372,22 @@ ok("空名填入", h3ApplySegmentName(c2, {name: "雪夜赛博街区-起步"}) =
 const c3 = {name: "老脚本场景名"};
 ok("老工作流无 _autoName 时跟新脚本", h3ApplySegmentName(c3, {name: "新脚本场景名"}) === true && c3.name === "新脚本场景名");
 
+console.log("段时长: 段头时间码优先(子弹时间不再把卡片压成 1.5s)");
+// 2026-12-21: 一镜到底脚本的段头写成「[段4]：00:36–00:48 舞池卡座（子弹时间 1）」，
+// 段内还会写 "0.9–1.5s" / "2.1–2.6s"。旧口径只取"最后一个 A-B 区间"→ 卡片被压成
+// 1.5 / 2.6 秒。现口径: 段头时间码 > 显式「本段时长 N 秒」> 最后一个区间。
+const gBullet = parseStoryboard(h3SplitSource(
+  "[段1]：00:36–00:48 舞池卡座（子弹时间 1）\n0-3s 玻璃还在落…0.9–1.5s 时间降速\n\n" +
+  "[段2]：01:48–02:00 回廊栏杆\n3-6s …2.1–2.6s 只在这一拍\n").storyboardText);
+ok("段头时间码 00:36–00:48 -> 12s / 01:48–02:00 -> 12s",
+   JSON.stringify(durs(gBullet)) === JSON.stringify([12, 12]), durs(gBullet));
+const gBullet2 = parseStoryboard(h3SplitSource(
+  "[段1]：本段时长 8 秒\n0-3秒 打…3-5.1秒\n").storyboardText);
+ok("无时间码时回到「本段时长 N 秒」", JSON.stringify(durs(gBullet2)) === JSON.stringify([8]), durs(gBullet2));
+const gBullet3 = parseStoryboard(h3SplitSource(
+  "[段1]：无声场景\n0-3秒…3-5.1秒\n").storyboardText);
+ok("两者都无时仍取最后一个区间末值", JSON.stringify(durs(gBullet3)) === JSON.stringify([5.1]), durs(gBullet3));
+
 console.log(fails === 0 ? "=== STORYBOARD FORMATS OK ===" : ("=== FAILED " + fails + " 项 ==="));
 process.exit(fails === 0 ? 0 : 1);
 """

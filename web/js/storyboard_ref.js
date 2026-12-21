@@ -245,11 +245,24 @@ function splitSegmentBlocks(raw) {
 
 // 段内最后一个 "A-B秒" 区间的末值 = 本段时长（0-3/3-6/6-9/9-12秒 → 12；尾段 4-5.1秒 → 5.1）。
 // 段正文里的拍内节拍就是靠这条读出来的，别改成"第一个区间"或"最大区间"。
+// v14.x 根治 2026-12-21：段头时间码（00:36–00:48）优先。一镜到底脚本的子弹时间会写
+// "0.9–1.5s" / "2.1–2.6s"，只认最后一个区间会把卡片压成 1.5 秒 / 2.6 秒。
 function segmentBlockSeconds(text) {
+    const raw = String(text || "");
+    const head = raw.split("\n", 1)[0] || "";
+    const tc = /^[\s：:]*(?:\[[^\]\n]{1,16}\][\s：:]*)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[-–—~至到]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(head);
+    if (tc) {
+        const toSec = (a, b, c) => (c == null ? Number(a) * 60 + Number(b) : Number(a) * 3600 + Number(b) * 60 + Number(c));
+        const s0 = toSec(tc[1], tc[2], tc[3]);
+        const s1 = toSec(tc[4], tc[5], tc[6]);
+        return s1 > s0 ? s1 - s0 : s1;
+    }
+    const cn = /(?:本段时长|时长)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/.exec(raw);
+    if (cn) return Number(cn[1]);
     const re = /(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec)/gi;
     let last = null;
     let match;
-    while ((match = re.exec(String(text || ""))) !== null) last = match;
+    while ((match = re.exec(raw)) !== null) last = match;
     return last ? Number(last[2]) : null;
 }
 
