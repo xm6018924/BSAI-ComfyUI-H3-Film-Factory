@@ -3080,6 +3080,53 @@ function sanitizeNumberWidgets(node) {
     }
 }
 
+// v2.216: 长链续接 Anti-Burn 四参数的类型/枚举自愈。
+// 触发场景：
+//   ① v2.204~v2.215 保存的工作流按位置还原时把 upscale 值灌进这几格
+//      （实机症状：antiburn_strength = true、antiburn_from_clip = 字符串、
+//       antiburn_lora = false），核心校验会把 float(True) 当 1.0 跑；
+//   ② LoRA 文件被删/改名后，旧路径不在扫盘枚举里 → 服务端 "Value not in list"
+//      直接拒跑整条 prompt。
+// 规则：布尔位非布尔 → false；数值位非有限数 → 默认并夹紧；枚举位不在
+// options.values → 回默认项（默认项本身不在列表时退回列表第一项）。
+const AB_SANITIZE_SPEC = {
+    antiburn_enable: { kind: "bool", def: false },
+    antiburn_strength: { kind: "num", def: 0.5, min: 0.0, max: 1.5, int: false },
+    antiburn_from_clip: { kind: "num", def: 2, min: 2, max: 64, int: true },
+    antiburn_lora: { kind: "enum", def: null },
+};
+function sanitizeAntiburnWidgets(node) {
+    try {
+        if (!node || !Array.isArray(node.widgets)) return;
+        for (const w of node.widgets) {
+            if (!w || !AB_SANITIZE_SPEC[w.name]) continue;
+            const d = AB_SANITIZE_SPEC[w.name];
+            const v = w.value;
+            if (d.kind === "bool") {
+                if (typeof v !== "boolean") w.value = d.def;
+                continue;
+            }
+            if (d.kind === "num") {
+                let n = (typeof v === "number") ? v : Number(String(v === null || v === undefined ? "" : v).trim());
+                if (typeof v === "boolean" || !Number.isFinite(n)) n = d.def;
+                n = Math.max(d.min, Math.min(d.max, n));
+                if (d.int) n = Math.round(n);
+                if (w.value !== n) w.value = n;
+                continue;
+            }
+            // enum：只接受扫盘列表内的值
+            const vals = (w.options && Array.isArray(w.options.values)) ? w.options.values : null;
+            if (!vals || !vals.length) continue;
+            if (vals.indexOf(v) >= 0) continue;
+            const dflt = (w.options && typeof w.options.default === "string") ? w.options.default : null;
+            w.value = (dflt && vals.indexOf(dflt) >= 0) ? dflt : vals[0];
+            console.warn("[H3] antiburn_lora 旧值不在扫盘列表，已回退到", w.value);
+        }
+    } catch (e) {
+        console.warn("[H3] antiburn widget sanitize failed", e);
+    }
+}
+
 function applyProjectPayload(node, runtime, projectPayload) {
     const extender = projectPayload?.extender || {};
     const settings = extender?.settings || {};
@@ -7173,9 +7220,13 @@ abortBtn.addEventListener("click", (e) => { e.preventDefault(); sendRenderContro
         { key: "speed_preset", en: "Speed", desc_en: "Speed preset (7 tiers): custom -> Turbo -> Balanced -> Fine -> Turbo-VDN -> Balanced-VDN -> Fine-VDN. Model recipes now live in Render Pipeline (v14.172).", cycle: ["custom", "Turbo", "Balanced", "Fine", "Turbo-VDN", "Balanced-VDN", "Fine-VDN"], cycleLabels: ["Custom", "Turbo", "Balanced", "Fine", "Turbo-VDN", "Balanced-VDN", "Fine-VDN"], cycleAliases: { "极速": "Turbo", "均衡": "Balanced", "精细": "Fine", "极速-VDN": "Turbo-VDN", "均衡-VDN": "Balanced-VDN", "精细-VDN": "Fine-VDN" }, tints: [{ color: "#94a3b8", border: "#475569" }, { color: "#5eead4", border: "#14b8a6" }, { color: "#2dd4bf", border: "#0d9488" }, { color: "#34d399", border: "#059669" }, { color: "#e879f9", border: "#c026d3" }, { color: "#d8b4fe", border: "#a21caf" }, { color: "#c084fc", border: "#7c3aed" }] },
         { key: "refine_lipsync_mode", en: "Lipsync", desc_en: "Lip-sync x refine presets: lock lip-sync -> audio redraw 0.7 -> full audio redraw 1.0.", cycle: ["Lock lip-sync (recommended)", "Audio redraw 0.7", "Full audio redraw 1.0"], cycleLabels: ["Lock lip-sync (recommended)", "Audio redraw 0.7", "Full audio redraw 1.0"], cycleAliases: { "锁定保口型(推荐)": "Lock lip-sync (recommended)", "音频参与重绘0.7": "Audio redraw 0.7", "音频全重绘1.0": "Full audio redraw 1.0" } },
         // v2.204 长链续接 Anti-Burn（clip2 起挂载，治逐段人脸烧灼/变硬/色偏累积）
-        { key: "antiburn_enable", en: "AntiBurn", desc_en: "Chain Anti-Burn LoRA (default OFF). ON = mount the LoRA on every continuation clip (antiburn_from_clip onwards, first AND second pass); clip 1 is never mounted. Suppresses cumulative face burning / hardening / color drift across the chain." },
-        { key: "antiburn_strength", en: "AB str", desc_en: "Anti-Burn strength: official start 0.5, raise to 0.6 if the chain still gets brittle, lower to 0.4 when faces turn waxy/glossy. 0 = off." },
-        { key: "antiburn_from_clip", en: "AB from", desc_en: "First clip (1-based) that carries the Anti-Burn LoRA; default 2 = first continuation clip." },
+        // v2.216: AB str / AB from 改 numeric（点开是数值输入框，不再布尔翻转）；
+        //         AB LoRA 新增 dynamicCycle（菜单现读后端扫盘枚举，换版本/换 LoRA
+        //         不用改前端表）。这三项 + 开关都带 keepRow，参数行同时保留可见。
+        { key: "antiburn_enable", en: "AntiBurn", keepRow: true, desc_en: "Chain Anti-Burn LoRA (default OFF). ON = mount the LoRA on every continuation clip (antiburn_from_clip onwards, first AND second pass); clip 1 is never mounted. Suppresses cumulative face burning / hardening / color drift across the chain." },
+        { key: "antiburn_strength", en: "AB str", numeric: true, keepRow: true, desc_en: "Anti-Burn strength: official start 0.5, raise to 0.6 if the chain still gets brittle, lower to 0.4 when faces turn waxy/glossy. 0 = off." },
+        { key: "antiburn_from_clip", en: "AB from", numeric: true, keepRow: true, desc_en: "First clip (1-based) that carries the Anti-Burn LoRA; default 2 = first continuation clip." },
+        { key: "antiburn_lora", en: "AB LoRA", dynamicCycle: true, keepRow: true, desc_en: "Anti-Burn LoRA file. The dropdown is scanned from models/loras at load time (continuation folder H3/H3特效/H3长链续接lora first, then every other H3 LoRA), so a new version or an alternative LoRA shows up after a restart without touching any code." },
         { key: "upscale_mode", en: "UpxMode", desc_en: "Upscale mode: Balanced (quality+speed) -> Quality first -> Speed first -> Custom.", cycle: ["Balanced (quality+speed)", "Quality first", "Speed first", "Custom"], cycleLabels: ["Balanced (quality+speed)", "Quality first", "Speed first", "Custom"], cycleAliases: { "平衡(质量+速度)": "Balanced (quality+speed)", "质量优先": "Quality first", "速度优先": "Speed first", "自定义": "Custom" } },
         // v14.394: 放大引擎快捷按钮（与 BSAI-H3-upscale-4K 的放大模式逐项对齐，17 项）
         // cycle 必须与后端 upscale_engine 枚举逐字一致；cycleLabels 是按钮显示名，两份同增同删。
@@ -7382,6 +7433,116 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     return menu;
 }
 
+// ── v2.216: 数值快捷按钮的输入框 ─────────────────────────────────────────
+// 背景：v2.204 把 antiburn_strength(FLOAT 0.5) / antiburn_from_clip(INT 2) 直接
+// 塞进快捷条，而快捷条对"没有 cycle 的按钮"一律执行 w.value = !w.value —— 对
+// 数值控件就是写入 true（服务端 float(True)=1.0 / int(True)=1），强度翻倍、
+// 起点被后端 max(2,…) 兜回，UI 上还显示成 "ON"，用户既看不到输入框也改不回 0.5。
+// 这里补上 numeric 形态：点击弹数值输入框，min/max/step 取 widget.options，
+// Enter/失焦提交、Esc 取消、越界夹紧、按 step 对齐。
+let _h3qkNBox = null;
+function _h3qkCloseNumberBox() {
+    if (_h3qkNBox) { try { _h3qkNBox.remove(); } catch (e) {} }
+    _h3qkNBox = null;
+}
+function _h3qkMakeNumberBox(w, C, btn, commit, keyName) {
+    _h3qkCloseNumberBox();
+    const o = w.options || {};
+    const min = Number.isFinite(Number(o.min)) ? Number(o.min) : -Infinity;
+    const max = Number.isFinite(Number(o.max)) ? Number(o.max) : Infinity;
+    const step = Number(o.step) > 0 ? Number(o.step) : 0;
+    const kname = String(keyName || (w && w.name) || "?");
+    const box = document.createElement("div");
+    box.style.cssText = "position:fixed;z-index:99999;display:flex;align-items:center;gap:4px;padding:4px 5px;background:rgba(15,23,42,.98);border:1px solid " + C.border + ";border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.55);";
+    const inp = document.createElement("input");
+    // v2.216c: 改 text + inputmode，不用 type="number"。
+    // 实机症状：填 2→变 0、填 12→变 10、填 22→变 20（差值恰好等于 min=2）。
+    // 这是浏览器数字框在"当前值越界(0 < min)"时把 min 参与归一后回写的经典坑，
+    // 换成纯文本输入 + 自己解析就绕开了。
+    inp.type = "text";
+    inp.setAttribute("inputmode", "numeric");
+    // v2.216b: 初值必须是"可提交的有效数" —— 旧工作流里这格可能是 false/字符串/
+    // 越界值(0)，直接塞进 <input min=2> 会显示 0 且提交时被夹紧成 min，用户会以为
+    // "填什么都没用"。这里先归一：非有限数 → min（有 min 时）否则 0，再夹进 [min,max]。
+    let _cur = Number(w.value);
+    if (!Number.isFinite(_cur)) _cur = Number.isFinite(min) ? min : 0;
+    if (Number.isFinite(min)) _cur = Math.max(min, _cur);
+    if (Number.isFinite(max)) _cur = Math.min(max, _cur);
+    inp.value = String(_cur);
+    inp.style.cssText = "width:66px;font-size:10px;padding:2px 4px;border-radius:3px;border:1px solid " + C.border + ";background:#0b1220;color:#e2e8f0;font-family:inherit;";
+    const ok = document.createElement("button");
+    ok.textContent = "OK";
+    ok.style.cssText = "font-size:9px;padding:2px 7px;border-radius:3px;cursor:pointer;background:" + C.on + ";border:1px solid " + C.border + ";color:#fff;font-family:inherit;";
+    const hint = document.createElement("span");
+    // 提示只在小数步长时显示 step（INT 的 step=10 是拖拽步进，写出来会误导）
+    hint.textContent = (min > -Infinity ? min : "-inf") + "~" + (max < Infinity ? max : "+inf") + (step > 0 && step < 1 ? " /" + step : "");
+    hint.style.cssText = "font-size:7px;color:" + C.color + ";opacity:.7;white-space:nowrap;";
+    box.append(inp, ok, hint);
+    let done = false;
+    const finish = (save) => {
+        if (done) return;
+        done = true;
+        if (save) {
+            // 只认手输的那个数：全角逗号/顿号先归一，解析不出来才退回当前值。
+            const typed = String(inp.value == null ? "" : inp.value).trim().replace(/[，、]/g, ".");
+            let v = (typed === "") ? NaN : Number(typed);
+            if (!Number.isFinite(v)) v = Number(w.value);
+            if (!Number.isFinite(v)) v = Number.isFinite(min) ? min : 0;
+            // v2.216e: 只有"小数步长"才需要量化。INT 控件的 step 是拖拽步进
+            // (ComfyUI 对 INT 缺省给 10)，拿它算 Math.round(v/step)*step 会把
+            // 12 量化成 10、22 成 20、2/4 变成 0（按钮转灰）、5~9 全变 10 ——
+            // 实机就是这个症状。整数一律只取整，不按 step 对齐。
+            if (step > 0 && step < 1) v = Math.round(v / step) * step;
+            else v = Math.round(v);
+            if (Number.isFinite(min)) v = Math.max(min, v);
+            if (Number.isFinite(max)) v = Math.min(max, v);
+            v = Math.round(v * 1e6) / 1e6;
+            const _before = w.value;
+            w.value = v;
+            let _after = w.value;
+            if (Number(_after) !== Number(v)) {
+                // 控件把值改写了（老版本会把 min 当偏移扣掉）→ 立刻再写一次并复核
+                try { if (typeof w.setValue === "function") w.setValue(v); else w.value = v; } catch (e) {}
+                _after = w.value;
+            }
+            console.log("[H3] numeric commit " + kname + ": typed=" + typed + " want=" + v +
+                        " before=" + _before + " after=" + _after);
+            if (Number(_after) !== Number(v)) {
+                console.warn("[H3] numeric commit 被控件改写: " + kname + " want=" + v + " got=" + _after);
+            }
+            if (typeof w.callback === "function") { try { w.callback(w.value); } catch (e) {} }
+            // 迟到的改写（预设回填/回调链）也纠回一次，避免"确认后又自己变回去"
+            setTimeout(() => {
+                try {
+                    if (Number(w.value) !== Number(v)) {
+                        console.warn("[H3] numeric value 被延后改写: " + kname + " want=" + v + " got=" + w.value + " -> 重写");
+                        w.value = v;
+                        if (typeof w.callback === "function") { try { w.callback(w.value); } catch (e) {} }
+                        try { commit(); } catch (e) {}
+                    }
+                } catch (e) {}
+            }, 120);
+        }
+        _h3qkCloseNumberBox();
+        try { commit(); } catch (e) {}
+    };
+    inp.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") { e.preventDefault(); finish(true); }
+        else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    });
+    ok.addEventListener("mousedown", (e) => { e.preventDefault(); e.stopPropagation(); });
+    ok.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); finish(true); });
+    inp.addEventListener("blur", () => { setTimeout(() => { if (!done) finish(true); }, 80); });
+    box.addEventListener("mousedown", (e) => e.stopPropagation());
+    const r = btn.getBoundingClientRect();
+    box.style.left = Math.max(4, r.left) + "px";
+    box.style.top = Math.max(4, Math.min((window.innerHeight || 800) - 36, r.bottom + 2)) + "px";
+    document.body.append(box);
+    _h3qkNBox = box;
+    try { inp.focus(); inp.select(); } catch (e) {}
+}
+
     // ── v14.135: 按功能分色（用户要求）─────────────────────────────────
     // 颜色 = 功能分类；亮度/底色 = 当前状态（关=暗、 开=亮+发光）。
     // 这样"属于哪一类"和"开没开"两个信息互不打架（旧版只用绿/灰表示状态，
@@ -7396,9 +7557,11 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     // 参数名 → 分类。刻意做成独立映射表：改分类不用动 QUICK_DEFS 本体，
     // 也不会影响 H3_MANAGED_ROW_KEYS / 隐藏逻辑。
     const QUICK_CAT = {
-        // 画质：二采 / 口型 / 人脸修复 / 分块二采 / 保脸
+        // 画质：二采 / 口型 / 人脸修复 / 分块二采 / 保脸 / 长链防烧灼
         refine_enable: "quality", refine_lipsync_mode: "quality",
         upscale_face_restore: "quality", tiled_refine: "quality", face_lock_mode: "quality",
+        antiburn_enable: "quality", antiburn_strength: "quality",
+        antiburn_from_clip: "quality", antiburn_lora: "quality",
         // v14.444: 分块总开关归入 speed（显存/速度类，青色）
         spatial_tile_enable: "speed", temp_chunk_enable: "speed",
         // 加速：速度预设 + 三种缓存
@@ -7774,9 +7937,46 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     })();
     // v14.422: 渲染管线总开关 —— 捕获配方档按钮引用, OFF 时统一禁用。
     let rpQuickBtn = null;
+    // v2.216d: 快捷栏 ↔ 参数区双相同步。
+    // 实机症状：在参数区那一行把 antiburn_from_clip 改成 12，快捷栏副标还停在旧值
+    // （快捷栏只在"自己点过按钮"时才 refresh）。这里做两层保险：
+    //   ① 包一层 widget.callback —— 任何来源改值（参数区手填/拖拽/预设回填）即时刷副标；
+    //   ② 一个 400ms 的轻量巡检 —— 极少数控件改值不回调，也能在一个节拍内对齐。
+    const _h3qkRefreshers = [];
+    // v2.216f: AntiBurn 总开关门控 —— OFF 时右侧 AB str / AB from / AB LoRA 全部置灰、
+    // 不可点也不可改值；只有总开关 ON 才点亮。门控只看 antiburn_enable 这一个 widget，
+    // 参数区把总开关改成 false 也会在一个节拍内跟着灰掉（走下面的巡检）。
+    const _AB_SUB_KEYS = ["antiburn_strength", "antiburn_from_clip", "antiburn_lora"];
+    const _h3qkAbSubs = [];
+    const _abMasterOn = () => {
+        const m = node.widgets && node.widgets.find((x) => x && x.name === "antiburn_enable");
+        return !!(m && m.value);
+    };
+    function _h3qkApplyAbGate() {
+        const on = _abMasterOn();
+        for (let i = 0; i < _h3qkAbSubs.length; i++) {
+            const g = _h3qkAbSubs[i];
+            if (!g || !g.btn) continue;
+            g.btn.disabled = !on;
+            g.btn.style.filter = on ? "none" : "grayscale(1)";
+            g.btn.style.opacity = on ? "1" : ".34";
+            g.btn.style.cursor = on ? "pointer" : "not-allowed";
+            g.btn.title = on
+                ? (String(g.btn.title || "").indexOf("[OFF]") === 0 ? g.baseTitle : g.btn.title)
+                : ("[OFF] AntiBurn 总开关没开 —— 这三项不参与渲染。先点亮 AntiBurn 才能改。\n" + g.baseTitle);
+        }
+    }
     for (const def of QUICK_DEFS) {
         const w = node.widgets.find((x) => x.name === def.key);
         const C = QUICK_CATEGORIES[QUICK_CAT[def.key]] || QUICK_CATEGORIES.flow;
+        // v2.216: 两种新按钮形态
+        //   dynamicCycle: 枚举值不写死在前端，点击时现读 widget.options.values
+        //                 （后端按磁盘扫描生成 → 新放进去的 LoRA 不用改前端表）
+        //   numeric:      数值参数，点击弹数值输入框（v2.204 误走布尔翻转，
+        //                 点一下把 0.5 写成 true，渲染时被转成 1.0）
+        const hasTier = !!(def.cycle || def.dynamicCycle);
+        const dynVals = () => ((def.dynamicCycle && w && w.options && Array.isArray(w.options.values)) ? w.options.values.slice() : null);
+        const dynLabel = (v) => String((v === undefined || v === null) ? "" : v).split(/[\\/]/).pop();
         const shades = def.cycle ? (def.tints ? h3QuickTintedShades(def.tints) : h3QuickShades(C, def.cycle.length)) : null;
         const btn = document.createElement("button");
         if (def.key === "render_pipeline") rpQuickBtn = btn;
@@ -7791,17 +7991,53 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
         // v14.136: 档位进度条（仅循环档位按钮）——底部细条按档位序号填充，
         // 深浅渐变之外再加一条"位置"线索，双保险不怕看错。
         let posBar = null;
-        if (def.cycle) {
+        if (hasTier) {
             posBar = document.createElement("i");
             posBar.style.cssText = "position:absolute;left:0;bottom:0;height:3px;width:0;border-radius:0 3px 3px 0;pointer-events:none;";
             btn.append(posBar);
         }
         const baseTitle = "[" + C.en + "] " + def.en + "\n" + def.desc_en;
-        btn.title = baseTitle + "\nClick to " + (def.cycle ? "open the dropdown and pick a tier" : "toggle on/off") + ".";
+        // v2.216f: 三个从属按钮登记到门控表（AntiBurn OFF 时统一灰掉）
+        if (_AB_SUB_KEYS.indexOf(def.key) >= 0) _h3qkAbSubs.push({ btn, baseTitle });
+        btn.title = baseTitle + "\nClick to " + (hasTier ? "open the dropdown and pick a tier" : (def.numeric ? "type a value" : "toggle on/off")) + ".";
         const refresh = () => {
             let on = false;
             if (w) {
-                if (def.cycle) {
+                if (def.dynamicCycle) {
+                    // 扫盘列表：当前值必须落在列表里才算命中；不在列表（老工作流
+                    // 里的自由路径 / 文件被删）时显示文件名并保持暗态。
+                    const vals = dynVals() || [];
+                    const cur = vals.indexOf(w.value);
+                    on = cur >= 0;
+                    sub.textContent = dynLabel(w.value) || "—";
+                    sub.style.cssText = "font-size:7px;color:" + C.color + ";opacity:" + (on ? "1" : ".55") + ";max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+                    btn.title = baseTitle + "\nCurrent: " + String(w.value || "(empty)") + (cur >= 0 ? "  (" + (cur + 1) + "/" + vals.length + ")" : "  [!] not in the scanned list") + "\nClick to open the dropdown and pick a file.";
+                    if (posBar) {
+                        const pct = vals.length ? Math.round(((cur >= 0 ? cur + 1 : 0) / vals.length) * 100) : 0;
+                        posBar.style.width = pct + "%";
+                        posBar.style.background = on ? C.color : C.border;
+                        posBar.style.boxShadow = on ? "0 0 6px " + C.color + "aa" : "none";
+                        posBar.style.opacity = on ? "1" : ".45";
+                    }
+                } else if (def.numeric) {
+                    // 数值参数：副标显示实时值，>0 视为"开"
+                    const v = Number(w.value);
+                    const okv = Number.isFinite(v) ? v : 0;
+                    on = okv > 0;
+                    const step = (w.options && Number(w.options.step)) || 0;
+                    const dec = step > 0 && step < 1 ? String(step).split(".")[1].length : 0;
+                    sub.textContent = okv.toFixed(dec);
+                    sub.style.cssText = "font-size:7px;color:" + C.color + ";opacity:" + (on ? "1" : ".55") + ";max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+                    btn.title = baseTitle + "\nCurrent: " + okv.toFixed(dec) + "\nClick to type a value.";
+                    if (posBar) {
+                        const mx = (w.options && Number(w.options.max)) || (okv || 1);
+                        const pct = mx > 0 ? Math.round(Math.max(0, Math.min(1, okv / mx)) * 100) : 0;
+                        posBar.style.width = pct + "%";
+                        posBar.style.background = on ? C.color : C.border;
+                        posBar.style.boxShadow = on ? "0 0 6px " + C.color + "aa" : "none";
+                        posBar.style.opacity = on ? "1" : ".45";
+                    }
+                } else if (def.cycle) {
                     // v14.115: 枚举档位按钮——第一档（默认）灰色、其他档绿色，
                     // 按钮下方实时显示当前档位名（不再恒绿"像点不动"）。
                     // v14.136: 不再"非默认档一律同色"——按档位序号取深浅渐变，
@@ -7854,6 +8090,99 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
         };
         btn.addEventListener("click", (ev) => {
             if (!w) return;
+            // v2.216f: 总开关 OFF 时三个从属按钮一律不响应（disabled 之外再兜一道）
+            if (_AB_SUB_KEYS.indexOf(def.key) >= 0 && !_abMasterOn()) {
+                console.log("[H3] AntiBurn 总开关未开，" + def.key + " 不可改（先点亮 AntiBurn）");
+                return;
+            }
+            const commit = () => {
+                refresh();
+                try { _h3qkApplyAbGate(); } catch (e) {}
+                try { updateHidden(node, runtime); } catch (e) {}
+                try { node.setDirtyCanvas(true, true); } catch (e) {}
+            };
+            const placeMenu = (menu) => {
+                const r = btn.getBoundingClientRect();
+                const _vh2 = window.innerHeight || 800;
+                const n = Number(menu.__h3qkItems || 0) || 12;
+                const mh = Math.min(24 + n * 22, Math.max(160, _vh2 - 8));
+                let top;
+                if (r.bottom + mh + 2 <= _vh2) top = r.bottom + 2;
+                else if (r.top - mh - 2 >= 0) top = r.top - mh - 2;
+                else top = Math.max(4, _vh2 - mh - 4);
+                menu.style.left = Math.max(4, r.left) + "px";
+                menu.style.top = Math.max(4, top) + "px";
+                document.body.append(menu);
+                _h3qkOpenMenu = menu;
+            };
+            if (def.numeric) {
+                // v2.216: 数值参数 → 弹数值输入框（原实现走布尔翻转，把 0.5 写成 true）
+                ev.stopPropagation();
+                _h3qkCloseMenu();
+                try {
+                    console.log("[H3] quick numeric edit:", def.key, "current=", w.value,
+                                "min/max/step=", (w.options && w.options.min), (w.options && w.options.max), (w.options && w.options.step));
+                    _h3qkMakeNumberBox(w, C, btn, commit, def.key);
+                } catch (err) {
+                    // 兜底：浮层建不出来也绝不能让"点了没反应" —— 退到原生输入框。
+                    console.warn("[H3] numeric quick edit failed, fallback to prompt", err);
+                    const _o = w.options || {};
+                    const _mn = Number.isFinite(Number(_o.min)) ? Number(_o.min) : -Infinity;
+                    const _mx = Number.isFinite(Number(_o.max)) ? Number(_o.max) : Infinity;
+                    const _st = Number(_o.step) > 0 ? Number(_o.step) : 0;
+                    const _raw = Number(w.value);
+                    const _seed = Number.isFinite(_raw) ? _raw : (_mn > -Infinity ? _mn : 0);
+                    const _ans = window.prompt(def.en + "  (" + (_mn > -Infinity ? _mn : "-inf") + " ~ " + (_mx < Infinity ? _mx : "+inf") + (_st > 0 ? " /" + _st : "") + ")", String(_seed));
+                    if (_ans !== null && String(_ans).trim() !== "") {
+                        let _v = Number(String(_ans).trim());
+                        if (!Number.isFinite(_v)) _v = _seed;
+                        if (_mn > -Infinity) _v = Math.max(_mn, _v);
+                        if (_mx < Infinity) _v = Math.min(_mx, _v);
+                        // v2.216e: 同 finish() —— 只有小数步长才量化，INT 只取整
+                        if (_st > 0 && _st < 1) _v = Math.round(_v / _st) * _st;
+                        else _v = Math.round(_v);
+                        if (_mn > -Infinity) _v = Math.max(_mn, _v);
+                        if (_mx < Infinity) _v = Math.min(_mx, _v);
+                        _v = Math.round(_v * 1e6) / 1e6;
+                        w.value = _v;
+                        if (typeof w.callback === "function") { try { w.callback(w.value); } catch (e) {} }
+                        commit();
+                    }
+                }
+                return;
+            }
+            if (def.dynamicCycle) {
+                // v2.216: 扫盘枚举 → 每次点击现取 widget.options.values 建菜单，
+                // 前端不保留任何硬编码档位表（磁盘上新增/删除文件立即反映）。
+                ev.stopPropagation();
+                if (_h3qkOpenMenu && _h3qkOpenMenu.__h3qkForBtn === btn) {
+                    _h3qkCloseMenu();
+                    return;
+                }
+                _h3qkCloseMenu();
+                const vals = dynVals();
+                if (!vals || !vals.length) {
+                    console.warn("[H3] quick bar: antiburn_lora 没有扫到任何 LoRA，先确认 models/loras 目录");
+                    return;
+                }
+                const d2 = {
+                    cycle: vals,
+                    cycleLabels: vals.map((v) => dynLabel(v)),
+                    cycleAliases: null,
+                };
+                const sh2 = h3QuickShades(C, Math.min(8, vals.length));
+                const apply = (val) => {
+                    w.value = val;
+                    if (typeof w.callback === "function") { try { w.callback(w.value); } catch (e) {} }
+                    commit();
+                };
+                // _h3qkMakeMenu 只依赖 def.cycle/cycleLabels/cycleAliases，传合成 def 即可
+                const menu = _h3qkMakeMenu(d2, C, w, sh2, apply);
+                menu.__h3qkForBtn = btn;
+                menu.__h3qkItems = vals.length;
+                placeMenu(menu);
+                return;
+            }
             if (def.cycle) {
                 // v14.147: 循环档位按钮 → 下拉菜单直接选择（不再循环点击）。
                 // 点击按钮：若已打开本按钮的下拉菜单则关闭（toggle），否则关闭旧的、
@@ -7873,19 +8202,8 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
                 };
                 const menu = _h3qkMakeMenu(def, C, w, shades, apply);
                 menu.__h3qkForBtn = btn;
-                const r = btn.getBoundingClientRect();
-                // 下拉面板定位：默认在按钮下方；空间不足时翻到上方。
-                // v14.534: 高度按"视口内可用高度"封顶(菜单自身可滚), 不再整段溢出屏幕。
-                const _vh2 = window.innerHeight || 800;
-                const mh = Math.min(24 + def.cycle.length * 22, Math.max(160, _vh2 - 8));
-                let top;
-                if (r.bottom + mh + 2 <= _vh2) top = r.bottom + 2;
-                else if (r.top - mh - 2 >= 0) top = r.top - mh - 2;
-                else top = Math.max(4, _vh2 - mh - 4);
-                menu.style.left = Math.max(4, r.left) + "px";
-                menu.style.top = Math.max(4, top) + "px";
-                document.body.append(menu);
-                _h3qkOpenMenu = menu;
+                menu.__h3qkItems = def.cycle.length;
+                placeMenu(menu);
             } else {
                 w.value = !w.value;
                 if (typeof w.callback === "function") { try { w.callback(w.value); } catch (e) {} }
@@ -7905,7 +8223,35 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
             }
         });
         refresh();
+        // v2.216d: 参数区改值 → 立即刷这个按钮的副标（只包一次，别和别处的 callback 打架）
+        if (w && !w.__h3qkSyncHook) {
+            const _prevCb = w.callback;
+            w.callback = function () {
+                try { if (typeof _prevCb === "function") _prevCb.apply(this, arguments); } catch (e) {}
+                try { refresh(); } catch (e) {}
+            };
+            w.__h3qkSyncHook = true;
+        }
+        _h3qkRefreshers.push(refresh);
         quickBar.append(btn);
+    }
+    // v2.216f: 门控跟着每轮巡检走（参数区改总开关也同步），建完先跑一次
+    _h3qkRefreshers.push(_h3qkApplyAbGate);
+    _h3qkApplyAbGate();
+    // v2.216d: 400ms 巡检兜底 —— 有些控件改值不触发 callback（拖拽松手/预设回填），
+    // 靠这个节拍把快捷栏副标拉回与参数区一致。节点从图上删掉后自动停。
+    node.__h3qkRefreshList = _h3qkRefreshers;
+    if (!node.__h3qkRepoll) {
+        node.__h3qkRepoll = setInterval(() => {
+            if (node.graph) node.__h3qkSawGraph = true;
+            else if (node.__h3qkSawGraph) {
+                try { clearInterval(node.__h3qkRepoll); } catch (e) {}
+                node.__h3qkRepoll = null;
+                return;
+            }
+            const list = node.__h3qkRefreshList || [];
+            for (let i = 0; i < list.length; i++) { try { list[i](); } catch (e) {} }
+        }, 400);
     }
 
     // ── v14.535: 「2采预设 ①~④」一键档按钮组 ─────────────────────────────
@@ -8572,7 +8918,10 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
     //
     // widget 仍留在 widgets 数组中，widgets_values 顺序/长度不变
     // → 零 NaN、零重连、旧版工作流加载正常。
-    const HIDDEN_ROW_KEYS = QUICK_DEFS.map((d) => d.key);
+    // v2.216: keepRow 的按钮只做"快捷入口"，参数行照样留在参数区
+    // （AntiBurn 三参数 + AB LoRA 下拉：用户要能在参数区直接看到/选文件，
+    //  只靠快捷条无法确认 LoRA 路径，也读不到完整文件名）。
+    const HIDDEN_ROW_KEYS = QUICK_DEFS.filter((d) => !d.keepRow).map((d) => d.key);
     applyHiddenParamRows(node, HIDDEN_ROW_KEYS);
 
     // v14.168: FastH3 Omni 8步单采联动 —— render_pipeline 选 Omni 时隐藏全部
@@ -9414,6 +9763,11 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
             // v14.394: 80 键 = 现役 71 键布局 + 9 个 u4k_* 控件(70..78) + timeline(79)。
             // 0..69 与 CUR71 完全同键，按 CUR71 处理；70..78 的 u4k 值交给 ComfyUI 自身的
             // widgets_values 还原（applyToNode 只写 0..70，不会误改它们）。
+            // v2.216: v2.204~v2.215 的「ABMID」布局 —— antiburn 四参数被插在
+            // refine_lipsync_mode 之后(34..37)，34 之后整体后移 4 格。
+            // 特征: w[34]/w[38]/w[39] 同为布尔（upscale_per_clip/upscale_final
+            // 被挤到 38/39）；修复后的布局里 w[38] 一定是 upscale_factor(数字)。
+            if (n >= 70 && typeof w[34] === "boolean" && typeof w[38] === "boolean" && typeof w[39] === "boolean") return "ABMID";
             if (n > 71 && n <= 96) return "CUR71";
             if (n === 71) return "CUR71";
             if (n === 69) return "CUR69";
@@ -9497,8 +9851,23 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
             }
             return v;
         }
+        // v2.216: ABMID 迁移时暂存被挤走的 antiburn 四值（mapTo 只返回 KEYS 那位）。
+        let _abmidVals = null;
+        let _abmidTrim = null;
+        const _AB_KEYS = ["antiburn_enable", "antiburn_strength", "antiburn_from_clip", "antiburn_lora"];
         function mapTo(w) {
             const L = detect(w);
+            if (L === "ABMID") {
+                // 布局还原：剔掉被插在 34..37 的 antiburn 四格，剩下的数组就是
+                // "antiburn 挪到末尾后"的正确顺序（0..33 不变，34.. 往前提 4 格），
+                // 直接递归交给常规分支（CUR71 / 更老布局）处理。
+                // 四值原样记下，由 applyToNode 按 widget 名写回；它们本身可能是
+                // v2.204 错位灌进去的垃圾（实机见 antiburn_lora = false），
+                // 合法性统一由 sanitizeAntiburnWidgets 收尾。
+                _abmidVals = { enable: w[34], strength: w[35], from: w[36], lora: w[37] };
+                _abmidTrim = w.slice(0, 34).concat(w.slice(38));
+                return mapTo(_abmidTrim);
+            }
             // v14.192 修正: 统一输出 68 位(对齐 KEYS, visual_anchor_notes 已移除):
             // 0..61 后端 widget, 62 = refine_mem_mode, 63 = one_shot_mode,
             // 64 = one_shot_clip_duration, 65 = render_pipeline, 66 = one_shot_sampling,
@@ -9578,13 +9947,46 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
             applyToNode(node, hist) {
                 if (!Array.isArray(hist) || !node.widgets) return;
                 let out;
+                _abmidVals = null;
+                _abmidTrim = null;
                 try { out = mapTo(hist); } catch (e) { return; }
-                for (let i = 0; i < out.length && i < node.widgets.length; i++) {
-                    const w = node.widgets[i];
+                const byName = (n) => node.widgets.find((x) => x && x.name === n);
+                // v2.216 ABMID: 先用"剔掉 antiburn 四格"的原始数组按名全量回填
+                // （含 KEYS 之外的尾部：u4k_* / first_pass_pipeline / tela_* 等，
+                //  这些也被 4 格位移污染过），再由下面的 KEYS 归一化覆盖 0..70。
+                if (_abmidTrim) {
+                    const names = node.widgets.map((x) => (x && x.name) || "").filter((n) => n && _AB_KEYS.indexOf(n) < 0);
+                    for (let i = 0; i < names.length && i < _abmidTrim.length; i++) {
+                        const w = byName(names[i]);
+                        if (!w) continue;
+                        const t = w.type || "";
+                        if (t === "dom" || t === "separator") continue;
+                        try { if (w.value !== _abmidTrim[i]) w.value = _abmidTrim[i]; } catch (e) {}
+                    }
+                }
+                // v2.216: 改为「按键名写值」而非按索引。
+                // 原因: v2.204 把 antiburn 四格插到 refin_lipsync 之后，位置表
+                // (KEYS/DEFAULTS 0..70) 与实际 widgets 下标从此错开 4 格，按索引
+                // 写会把 upscale_per_clip 的 false 写进 antiburn_enable、把
+                // "Balanced (quality+speed)" 写进 antiburn_from_clip(INT)…
+                // 键名唯一，缺键跳过，后续再插入任何 widget 都不会再错位。
+                for (let i = 0; i < out.length; i++) {
+                    const w = byName(KEYS[i]);
                     if (!w) continue;
                     const t = w.type || "";
                     if (t === "dom" || t === "separator") continue;
                     try { if (w.value !== out[i]) w.value = out[i]; } catch (e) {}
+                }
+                if (_abmidVals) {
+                    const av = _abmidVals;
+                    _abmidVals = null;
+                    const pairs = [["antiburn_enable", av.enable], ["antiburn_strength", av.strength],
+                                   ["antiburn_from_clip", av.from], ["antiburn_lora", av.lora]];
+                    for (const [k, v] of pairs) {
+                        const w = byName(k);
+                        if (!w || v === undefined || v === null) continue;
+                        try { w.value = v; } catch (e) {}
+                    }
                 }
             },
         };
@@ -9649,6 +10051,9 @@ function _h3qkMakeMenu(def, C, w, shades, onPick) {
         // v14.410: 核心已把历史 widgets_values 按位置还原；数字控件若被错位灌入
         // 空串/非数字，回退快照默认，避免后端 float("") 校验拒绝整条 prompt。
         sanitizeNumberWidgets(this);
+        // v2.216: Antiburn 四参数（含扫盘枚举合法性）自愈，必须在核心
+        // 按位置还原之后跑，才能覆盖被错位灌进去的 true / 字符串 / false。
+        sanitizeAntiburnWidgets(this);
 
         // Force-update the node title to the new display name（重排异常也不影响标题/渲染）
         try { this.title = "BSAI ComfyUI H3 Film Factory v2.131·v14.171"; } catch (e) {}
@@ -10043,6 +10448,10 @@ app.registerExtension({
     setup() {
         console.log("[H3 Extender] v1.22.1-slotglue loaded");
         console.log("[H3 Extender] v2.105 loaded (sync-collapse + rAF fallback) (collapse-init-first + 4card) (default-4card-view + y0-keep) (y0-keep-layout) (y0 fallback collapse-target) (collapse direct-size + domHeight sync + resize-follow)");
+        // v2.216 构建标记：控制台出现这一行 = 页面真的跑到了"数值快捷按钮 + LoRA 扫盘下拉"
+        // 这一版；只有上面两行、没有这一行 = 浏览器还在用旧 extender.js（旧版点数值按钮
+        // 是布尔翻转，会把 2 变成 false 显示成 0），必须硬刷（Ctrl+Shift+R）。
+        console.log("[H3 Extender] v2.216-quickbar-numeric+lora-enum loaded (AB str / AB from 点开是数值输入框; AB LoRA 点开是扫盘下拉; AntiBurn 四参数自愈 clamp)");
 
         // v2.61: 页面刚刷新进入时, 如果 URL 上带着 bsai_h3_restored=1 或者 localStorage
         // 里记了"刚恢复的 CLIP 数", 就在控制台和后续节点挂载时明确告知用户.

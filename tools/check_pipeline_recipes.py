@@ -353,9 +353,51 @@ def main():
                   js.count(f'"{lm_zh}": "{lm_en}"') == 2,
                   str(js.count(lm_zh)))
 
+    # ── v2.217 手动画布二采倍率放行 ──────────────────────────────────────
+    # 用户 084 期取证: 面板 refine_upscale_factor=2.0、画布 manual 960x544，
+    # 但 v14.422 倍率护栏把 factor 静默压成 1.0，二采退化成同分辨率重绘，
+    # 出片停在一采 960x544(日志 11:22:17 "二采 factor 2.0 -> 1.0")。
+    # 修法: _ff_is_draft_latent_pipeline 增加 manual 分支(目标 ≤2.2MP 才算草稿)，
+    # 让 manual+factor>1 走草稿保护(保留倍率 + 3D upscaler + 原生 VAE 解码)。
+    _dp_src = section(src, r"def _ff_is_draft_latent_pipeline\(\):", span=3000)
+    _dp_src = _dp_src.split("_ff_draft_latent = _ff_is_draft_latent_pipeline()")[0]
+    check("v2.217: 草稿判据函数里出现 manual 分支", 'str(resolution_mode) == "manual"' in _dp_src)
+    check("v2.217: manual 分支用 2.2MP 上限守 4K 误放大",
+          "2.2" in _dp_src and "_ff_tgt_mp" in _dp_src)
+    check("v2.217: 放行/超 2K 各有一条明确日志(不再静默改倍率)",
+          "v2.217 手动画布二采倍率放行" in src and "v2.217 手动画布目标超过 2K" in src)
+
+    if _dp_src:
+        import textwrap
+        _body = textwrap.dedent(_dp_src)
+
+        def _dp(resolution_mode, width, height, factor, megapixels=0.4,
+                director=False, dff_first=0.0, dff_target=0.0):
+            ns = {
+                "_director_fast_active": director,
+                "_dff_first_mp": dff_first,
+                "_dff_target_mp": dff_target,
+                "resolution_mode": resolution_mode,
+                "width": width,
+                "height": height,
+                "refine_upscale_factor": factor,
+                "megapixels": megapixels,
+            }
+            exec(compile(_body, "<draft-probe>", "exec"), ns)
+            return bool(ns["_ff_is_draft_latent_pipeline"]())
+
+        check("v2.217: manual 960x544 x2.0 -> 判为草稿(倍率放行, 出 1920x1088)",
+              _dp("manual", 960, 544, 2.0) is True)
+        check("v2.217: manual 960x544 x1.0 -> 不算草稿(不动原逻辑)",
+              _dp("manual", 960, 544, 1.0) is False)
+        check("v2.217: manual 1920x1088 x2.0 -> 目标 4K 不算草稿(仍降倍率自保)",
+              _dp("manual", 1920, 1088, 2.0) is False)
+        check("v2.217: auto + 0.4MP 预算 + x2.0 -> 仍按旧分支判草稿",
+              _dp("auto_from_ref", 960, 544, 2.0, megapixels=0.4) is True)
+
     print()
     if ok:
-        print("全部通过 (v14.386 DMAD 8+2 / v14.387 ACC 8+4 / v14.388 PDMD 训练边界 / v14.389 二采重绘+内容锁 / v14.401 BSAI6+2 高低噪切分 / v14.402 Rhythm Music 卡点节奏 渲染管道自检)")
+        print("全部通过 (v14.386 DMAD 8+2 / v14.387 ACC 8+4 / v14.388 PDMD 训练边界 / v14.389 二采重绘+内容锁 / v14.401 BSAI6+2 高低噪切分 / v14.402 Rhythm Music 卡点节奏 / v2.217 手动画布二采倍率 渲染管道自检)")
         return 0
     print(f"失败 {len(fails)} 项: {fails}")
     return 1

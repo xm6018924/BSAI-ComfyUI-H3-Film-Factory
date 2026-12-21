@@ -7,6 +7,59 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.217 手动画布 + 面板倍率 x2 真正生效（二采真放大出 1920x1088）（2026-12-21）
+
+**现象（用户 084 期工作流实机）**：工厂节点面板 `refine_upscale_factor = 2`（960x544 → 目标 1920x1088）明确写着，渲染出的 `output/bsai_clips/h3_clip_2242_1_1797823917.mp4` 却是 **960×544 / 24fps / 294 帧 / 12.25s**，即一采原始尺寸，看起来"2 采没跑"。
+
+**取证（`ComfyUI/user/comfyui_8181.log`，同一 prompt 11:22–11:31）**：
+
+```
+11:22:17 v14.172 渲染管道: Sol-H3 Self-Lift 双采 (默认) -> 一采steps=6 二采steps=2 tile=4 denoise=0.45
+11:22:17 v14.422 默认双采档提速(不启用 HV2X): 二采 factor 2.0 -> 1.0 (latent 不放大 ...)
+11:22:17 REFINE-PARAMS: enable=True denoise=0.45 steps=2 factor=1.0 model='(bilinear interpolation, no model)'
+11:22:17 声明输出尺寸: 一采 960x544 × 二采 x1.0 -> 960x544
+11:27:24 Refine 双采(Sol-H3 Self-Lift): clip=0 upscale=x1.0 steps=2 denoise(σ0)=0.45
+11:30:25 Refine 双采完成: clip=0   (二采确实跑了, 只是同分辨率)
+11:31:34 编码器: libx264 @ 960x544
+```
+
+**根因**：二采确实执行了，但倍率被 **v14.422 自动提速护栏**静默压成 `x1.0`。护栏命中条件是"档=默认双采 + `refine_enable` + `factor>1.0` + **不算草稿 latent** + `models/vae` 能扫到 hyper/2x 权重"。而 `_ff_is_draft_latent_pipeline()` 判断"草稿画布"只有两条路：①Director 极速一采；②`resolution_mode != manual` 且 `megapixels` 明显小于画布面积。**手册手动画布 960x544 两条都不命中** → 被判"非草稿" → 降倍率自保（且该档只降倍率不装 HV2X），而工作流 `upscale_per_clip=False` / `upscale_final=False` 又没开像素超分兜底 → 出片停在 960×544。
+
+**改动（只在插件内部，后端 1 处 + 自检 1 处）**：
+
+1. `extender.py` `_ff_is_draft_latent_pipeline()` 新增 manual 分支：`resolution_mode == "manual"` 且面板 `refine_upscale_factor > 1.0`、一采面积 < 0.85 × 目标面积、**目标 ≤ 2.2MP（≈2K）** 时判为草稿/半分辨率管道 → 跳过 v14.422 护栏，保留面板倍率、保留 `minimax_h3_latent_upscaler_3d_fp32` 3D latent upscaler、原生 VAE 解码，真正跑 latent x2 出 1920x1088。
+2. 边界（不再静默）：目标 > 2.2MP（例如 1920x1088 再 x2 = 4K）**不**进该分支，仍按 v14.422 降倍率自保，但会打 `⚠️ v2.217 手动画布目标超过 2K ... 要真 4K latent 请先降一采画布` 的明确告警。
+3. 新增两条成功/告警日志：`v2.217 手动画布二采倍率放行: 一采 960x544 × x2.00 -> 目标 1920x1088`。
+4. `tools/check_pipeline_recipes.py` 扩自检：静态断言（manual 分支存在、2.2MP 上限、两条日志文案）+ 行为断言（把 `_ff_is_draft_latent_pipeline` 源码抽出来 exec 后用四组输入实测：manual 960x544 x2.0→True、x1.0→False、1920x1088 x2.0→False、auto 0.4MP x2.0→True）。
+
+**代价（实机口径，24GB）**：二采 token 从 177,480 升到约 870k，`v14.587` 会走 DynamicVRAM 逐层流式（不再硬驻留），每步 ~56s → 10 分钟级，单 clip 多 20–30 分钟；这是"真 latent 2K"的固定成本，不是 bug。若只要像素到位、不要二采重绘，仍可保持 factor=1.0 + 开 `upscale_final`。
+
+**验证**：`py_compile OK`；`tools/check_pipeline_recipes.py` 全 PASS（含上述 4 条行为断言）；重启 8181 后需实跑一段确认日志出现 `二采 x2.0 -> 1920x1088`。
+
+### v2.216 Anti-Burn 四参数搬到参数序列末尾 + `antiburn_lora` 改扫盘下拉 + 数值快捷按钮（2026-12-21）
+
+**现象（用户两张实机截图）**：①快捷条上 `AB str` / `AB from` 显示 `ON`，点开没有输入框，改不回 0.5；②参数区 `antiburn_lora` 那行的值是 `false`，也不存在任何"选哪个 LoRA"的下拉。用户原话：「必须设置可以选择哪个 lora 的下拉菜单，未来可能还有新版本的 lora，不能写死一个」。
+
+**根因（一条架构级 + 两条交互级）**：
+
+1. **位置错位（架构级）**：v2.204 把 `antiburn_enable/lora/strength/from_clip` 插进了 `required` 的 `refine_lipsync_mode` 之后（第 34~37 位），本节点从此第 35 位起所有 widget 整体后移 4 格。而前端 `H3LegacyCompat`（KEYS/DEFAULTS 0..70）与历史工作流都是**按位置**还原 `widgets_values`：`upscale_per_clip=false` 被写进 `antiburn_enable`、`"Balanced (quality+speed)"` 被写进 `antiburn_from_clip`(INT)、`upscale_engine` 的值被写进 `antiburn_lora`（显示成 `false`/`auto`），upscale 各格又吃掉下一格的值。这就是截图里 `ON` 和 `false` 的来源。
+2. **布尔翻转（交互级）**：快捷条对"没有 `cycle` 的按钮"一律 `w.value = !w.value`。`antiburn_strength`(FLOAT 0.5) 被点一下写成 `true` → 服务端 `float(True)=1.0`，强度翻倍（脸发软/蜡感）；`antiburn_from_clip` 被写成 `true` → 后端 `max(2, …)` 兜回 2。且这两个行被"有按钮就藏行"规则隐去 → 既没输入框也没行。
+3. **写死路径（交互级）**：`antiburn_lora` 是 STRING，只能手打；打错时后端只打印 `⚠️ 挂载失败(回退原 model)`，**不中断渲染**——等于静默没修复。
+
+**改动（后端 `extender.py` 3 处 / 前端 `web/extender.js` 6 处 / 新增 1 个自检）**：
+
+1. 后端：antiburn 四参数整体搬到 `optional` **最末尾**（`tela_plato_key` 之后），0..69 重新与 v2.202 及更早逐位对齐（自检实测 `refine_lipsync_mode=33 / upscale_per_clip=34 / upscale_final=35 / upscale_mode=36 / upscale_engine=37`）。
+2. 后端：新增 `_bsai_antiburn_lora_choices()`，扫 `models/loras` 下 `H3/` 树（`H3特效/长链续接lora/` 排最前，其余 H3 LoRA 随后），默认项永远在首位；`antiburn_lora` 由 STRING 改为该枚举 —— 落盘新版本 LoRA 重启即出现在下拉里，服务端校验也会挡住不存在/打错的路径。`_FF_ANTIBURN_DEFAULT_LORA` 常量同时供 `extend()` 的显式参数兜底使用。
+3. 前端：`QUICK_DEFS` 新增两种形态 —— `numeric: true`（点开弹数值输入框，min/max/step 取 `widget.options`，Enter/失焦提交、Esc 取消、越界夹紧、按 step 对齐，副标实时显示数值）与 `dynamicCycle: true`（菜单在点击时现读 `widget.options.values`，前端不保留任何硬编码 LoRA 表）。`antiburn_enable/str/from/lora` 均带 `keepRow: true`，参数行**同时保留**在参数区。
+4. 前端：`HIDDEN_ROW_KEYS = QUICK_DEFS.filter(d => !d.keepRow).map(...)`。
+5. 前端：`H3LegacyCompat.applyToNode` 由**按索引写**改为**按键名写**（键名唯一、缺键跳过），以后任何位置追加都不会再错位。
+6. 前端：`detect()` 新增 `ABMID` 分支（特征：w[34]/w[38]/w[39] 同为布尔）——v2.204~v2.215 保存的工作流自动迁移：剔掉被插在 34..37 的四格，剩余数组按名全量回填（含 `u4k_*` / `first_pass_pipeline` / `tela_*` 等被 4 格位移污染过的尾部），四格原值再按名写回。
+7. 前端：新增 `sanitizeAntiburnWidgets()`（onConfigure 里紧跟 `sanitizeNumberWidgets`）——布尔位非布尔→false；数值位非有限数→默认并夹紧；`antiburn_lora` 旧路径不在扫盘枚举里→回默认项（避免 `Value not in list` 整条 prompt 被拒）。截图里那份"已经坏掉"的节点，重开工作流即自愈为 `OFF / 0.50 / 2 / 默认 LoRA`。
+
+**兼容说明**：v2.204~v2.215 期间**只载入没保存**的工作流，迁移后参数完全正确；若在此期间"载入→保存"过，文件里的 `upscale_per_clip/final/mode/engine` 等值当时已被写坏，迁移只能按名归位、不能凭空还原，请核对一次那几行（重选档位即可）。`antiburn_strength` 被写成 `true` 的旧值一律自愈为 0.5（不会当 1.0 跑）。
+
+**自检**：新增 `tools/check_antiburn_widgets.py`（5 条历史位置锚点 + 末尾四项 + 枚举默认首位 + 10 条前端配套静态断言 + 默认文件在盘）**全 PASS**；`check_quickbar_enum_sync.py` SYNC OK（30 个后端枚举全部对得上，`antiburn_lora` 83 项，落在"仅节点体内可选"提示区属预期——它走 `dynamicCycle`，不进硬编码 cycle 表）；`check_frontend_guard.py` 语法 6/6 OK；`py_compile` OK。BUILD 追加 `+v2216-antiburn-lora-enum-numeric-quickbar`。
+
 ### v2.215 修 `KeyError: nan`：shift_video=0 让 sigma_max=0/0=nan（2026-12-20）
 
 **现象**：老工作流（节点标题 `v2.131·v14.171`）跑一采直接崩，报错落在 ComfyUI 主程序 `comfy/ldm/minimax/model.py` 的 `rows_to_mod_index` → `KeyError: nan`。节点包本身没有任何一行在 traceback 顶部，看起来像"别人的错"。

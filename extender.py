@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -15882,6 +15882,42 @@ def _bsai_u4k_model_name_choices():
 
 
 # ---------------------------------------------------------------------------
+# v2.216 长链续接 Anti-Burn LoRA：路径从「写死 STRING」改成「扫盘下拉」。
+#   为什么要改：v2.204 只能在参数区手打一行路径，将来换 h3_antiburn v2 / 换别的
+#   续接修补 LoRA 都得改代码；而路径字符串一旦打错，挂载失败只打印一行警告、
+#   不中断渲染（等于静默没修复）。改成枚举后：新放到磁盘上的 LoRA 重启即出现在
+#   下拉里，且后端校验会挡住不存在的路径。
+#   目录优先顺序：H3/H3特效/H3长链续接lora/ 在最前（续接专用），其余 H3/ 下全部
+#   LoRA 随后（允许拿别的修补/加速 LoRA 做实验），默认项永远留在列表首位。
+#   扫不到（目录不存在 / folder_paths 异常）时仍返回默认路径一项，保证老工作流
+#   里那个默认字符串仍是合法枚举值，不会被服务端判 "Value not in list"。
+# ---------------------------------------------------------------------------
+_FF_ANTIBURN_DEFAULT_LORA = "H3/H3特效/H3长链续接lora/h3_antiburn_universal_v1.safetensors"
+_FF_ANTIBURN_LORA_PREFIX = "H3/H3特效/H3长链续接lora/"
+
+
+def _bsai_antiburn_lora_choices():
+    """Anti-Burn LoRA 下拉列表（续接专用目录优先，其后全部 H3 LoRA，默认项置首）。"""
+    head, tail = [], []
+    try:
+        import folder_paths as _fp_ab
+        for _n in _fp_ab.get_filename_list("loras"):
+            _nn = str(_n).replace("\\", "/")
+            if not _nn.lower().endswith((".safetensors", ".ckpt", ".pt", ".bin")):
+                continue
+            if _nn.startswith(_FF_ANTIBURN_LORA_PREFIX):
+                head.append(_nn)
+            elif _nn.startswith("H3/"):
+                tail.append(_nn)
+    except Exception as _e_ab:
+        print(f"[H3 Extender] v2.216 Anti-Burn LoRA 扫盘失败({_e_ab})，回退默认路径", flush=True)
+    out = sorted(set(head)) + sorted(set(tail) - set(head))
+    if _FF_ANTIBURN_DEFAULT_LORA in out:
+        out.remove(_FF_ANTIBURN_DEFAULT_LORA)
+    return [_FF_ANTIBURN_DEFAULT_LORA] + out
+
+
+# ---------------------------------------------------------------------------
 # v14.221 保脸-小脸修复：复用本机 BSAI-ComfyUI-FaceRefine 引擎。
 # 视频(BV133nh6fEMm)方案 = H3 FaceRefine 局部人脸重绘：检测裁剪人脸 -> H3 潜空间
 # 重绘 -> 逐帧去噪 -> 羽化缝合回原帧。远景小脸崩坏时全帧 H3 会结构塌陷（脸太小，
@@ -16574,26 +16610,11 @@ class BSAIH3FilmFactory:
                 ["Lock lip-sync (recommended)", "Audio redraw 0.7", "Full audio redraw 1.0"],
                 {"default": "Lock lip-sync (recommended)", "tooltip": "Lip-sync × refine preset: Lock lip-sync = keep first-pass audio, no redraw (refine_audio_denoise=0); Audio redraw 0.7 = refine_audio_denoise=0.7; Full audio redraw 1.0 = refine_audio_denoise=1.0. Only effective when refine_enable is on."},
             ),
-            # v2.204 长链续接 Anti-Burn LoRA（clip2 起挂载，治逐段人脸烧灼/变硬/色偏累积）
-            "antiburn_enable": (
-                "BOOLEAN",
-                {"default": False, "tooltip": "Chain Anti-Burn LoRA (default OFF). When ON, the LoRA is mounted on EVERY continuation clip (from antiburn_from_clip onwards) for both the first and second pass, so cumulative face burning / hardening / color drift across the chain is suppressed. Clip 1 is never mounted (official contract: the first clip has nothing to burn, mounting it only softens). Independent from the render pipeline tier."},
-            ),
-            "antiburn_lora": (
-                "STRING",
-                {"default": "H3/H3特效/H3长链续接lora/h3_antiburn_universal_v1.safetensors", "multiline": False,
-                 "tooltip": "LoRA file under models/loras (Chinese subdirectories OK; basename fallback if the exact path misses). Default = community h3_antiburn_universal_v1.safetensors (rank 32, blocks 0-49, no adaLN)."},
-            ),
-            "antiburn_strength": (
-                "FLOAT",
-                {"default": 0.5, "min": 0.0, "max": 1.5, "step": 0.05,
-                 "tooltip": "Anti-Burn strength. Official starting point 0.5; raise to 0.6 if the chain still gets brittle/hard, lower to 0.4 if faces look waxy, glossy or soft. 0 = off. Merging the LoRA into an 8-bit checkpoint weakens it, so a merged base needs a higher value."},
-            ),
-            "antiburn_from_clip": (
-                "INT",
-                {"default": 2, "min": 2, "max": 64, "step": 1,
-                 "tooltip": "First clip (1-based) that carries the Anti-Burn LoRA. Default 2 = from the first continuation clip. Increase it when the burn only shows up later in the chain."},
-            ),
+            # v2.216: 长链续接 Anti-Burn 四参数**移到 optional 最末尾**（原 v2.204
+            # 插在这里 = refine_lipsync_mode 之后，把 upscale_* 及之后全部 widget
+            # 位置整体后移 4 位，与前端 KEYS/历史工作流位置表错位：载入工作流时
+            # upscale 值被写进 antiburn 控件，antiburn 值又被下一格吃掉）。
+            # 定义见文件末尾 optional["antiburn_enable"/"antiburn_lora"/...]。
             # v14.83 像素超分旁支：per-clip 逐段超分 + final 全片超分（双开关，默认关）
             "upscale_per_clip": (
                 "BOOLEAN",
@@ -17053,6 +17074,35 @@ class BSAIH3FilmFactory:
         # 分镜，不再需要（也不新增）任何手动输入参数端口。移除的是最末尾
         # widget，不挤占/不移位任何既有 widget index（现役布局与旧 CUR68 一致）。
 
+
+        # ===== v2.216: 长链续接 Anti-Burn LoRA（v2.204 引入，本次搬到最末尾）=====
+        # 位置纪律：这四项必须留在 optional 的**最末尾**（timeline dom 之前）。
+        # v2.204 曾把它们插在 required 的 refine_lipsync_mode 之后，导致本节点
+        # 所有 widget 位置从第 35 位起整体后移 4 格 —— 前端 KEYS/DEFAULTS(0..70)
+        # 与历史工作流都按位置还原，于是 upscale_per_clip/final/mode/engine 的值
+        # 被写进 antiburn 四格，upscale 各格又吃掉了下一格的值（实机症状：
+        # AB str / AB from 显示 ON、antiburn_lora 显示 false、upscale 参数被改）。
+        # 搬到末尾后 0..69 与 v2.202 及更早逐位对齐，旧工作流零错位。
+        optional["antiburn_enable"] = (
+            "BOOLEAN",
+            {"default": False, "tooltip": "Chain Anti-Burn LoRA (default OFF). When ON, the LoRA is mounted on EVERY continuation clip (from antiburn_from_clip onwards) for both the first and second pass, so cumulative face burning / hardening / color drift across the chain is suppressed. Clip 1 is never mounted (official contract: the first clip has nothing to burn, mounting it only softens). Independent from the render pipeline tier."},
+        )
+        optional["antiburn_strength"] = (
+            "FLOAT",
+            {"default": 0.5, "min": 0.0, "max": 1.5, "step": 0.05,
+             "tooltip": "Anti-Burn strength. Official starting point 0.5; raise to 0.6 if the chain still gets brittle/hard, lower to 0.4 if faces look waxy, glossy or soft. 0 = off. Merging the LoRA into an 8-bit checkpoint weakens it, so a merged base needs a higher value."},
+        )
+        optional["antiburn_from_clip"] = (
+            "INT",
+            {"default": 2, "min": 2, "max": 64, "step": 1,
+             "tooltip": "First clip (1-based) that carries the Anti-Burn LoRA. Default 2 = from the first continuation clip. Increase it when the burn only shows up later in the chain."},
+        )
+        # v2.216: 路径改成扫盘下拉（新版本/其他 LoRA 放盘上即出现，不用改代码）。
+        optional["antiburn_lora"] = (
+            _bsai_antiburn_lora_choices(),
+            {"default": _FF_ANTIBURN_DEFAULT_LORA,
+             "tooltip": "Anti-Burn LoRA file under models/loras (list is scanned from disk: the continuation folder H3/H3特效/H3长链续接lora is listed first, then every other H3 LoRA). Default = the community h3_antiburn_universal_v1.safetensors (rank 32, blocks 0-49, no adaLN). Old workflows that stored a path string still resolve (frontend rewrites unknown values back to the default; the backend also falls back to a basename match)."},
+        )
 
         # v1.21: INPUT_TYPES keys kept as pure English for workflow compatibility.
         # Bilingual labels are applied on the frontend via extender.js widget label override.
@@ -17654,7 +17704,7 @@ class BSAIH3FilmFactory:
         # v2.204: 长链续接 Anti-Burn LoRA 参数（节点内可选，默认关）
         _antiburn_on = bool(kwargs.get("antiburn_enable", False))
         _antiburn_lora = str(kwargs.get("antiburn_lora", "") or
-                             "H3/H3特效/H3长链续接lora/h3_antiburn_universal_v1.safetensors")
+                             _FF_ANTIBURN_DEFAULT_LORA)
         try:
             _antiburn_strength = float(kwargs.get("antiburn_strength", 0.5) or 0.5)
         except Exception:
@@ -20367,6 +20417,26 @@ class BSAIH3FilmFactory:
                     return True
             except Exception:
                 pass
+            # v2.217 (用户 084 期实测取证): 手动画布 + 面板 factor>1 —— 面板写的 2.0 就是
+            # 「目标像素 = 一采 × 2」，一采天然就是半分辨率草稿(960x544 -> 1920x1088)。
+            # 旧判据只认 Director/auto 两种接管，manual 一律不算草稿 → 直接掉进下方
+            # v14.422 倍率护栏，factor 被静默压成 1.0，二采退化成同分辨率重绘，出片停在
+            # 一采尺寸(日志 11:22:17 "二采 factor 2.0 -> 1.0" / "二采 x1.0 -> 960x544")。
+            # 现在：manual 且目标画布 ≤ 2.2MP(≈2K) 时按草稿处理 —— 保留面板倍率、保留
+            # 3D latent upscaler、原生 VAE 解码，真正跑 x2 出 1920x1088。
+            # 目标超过 2.2MP(如 1920 再 x2 = 4K) 不进本分支：那是 3M+ token 的换页区，
+            # 仍走 v14.422 降倍率自保，但会打明确告警(不再静默)。
+            try:
+                _ff_mf = float(refine_upscale_factor or 1.0)
+                if (str(resolution_mode) == "manual" and _ff_mf > 1.0
+                        and width and height):
+                    _ff_one_mp = float(width) * float(height) / 1.0e6
+                    _ff_tgt_mp = _ff_one_mp * _ff_mf * _ff_mf
+                    if _ff_one_mp > 0 and _ff_one_mp < 0.85 * _ff_tgt_mp \
+                            and _ff_tgt_mp <= 2.2:
+                        return True
+            except Exception:
+                pass
             try:
                 if (str(resolution_mode) != "manual"
                         and float(refine_upscale_factor or 1.0) > 1.0
@@ -20383,6 +20453,31 @@ class BSAIH3FilmFactory:
             print("[H3 Extender] v14.28x 草稿 latent 保护: 检测到真实低清画布接管"
                   "(一采 latent 网格 < 目标 latent 网格), 跳过自动 HyperVAE 2x 提速;"
                   "保留二采潜空间放大倍率与原生 VAE, 避免草稿 latent 被 2x 解码铺成方块马赛克")
+            try:
+                if str(resolution_mode) == "manual" and float(refine_upscale_factor or 1.0) > 1.0:
+                    print("[H3 Extender] v2.217 手动画布二采倍率放行: 一采 %dx%d × x%.2f -> "
+                          "目标 %dx%d (latent 真放大 + 原生 VAE 解码, 面板倍率不被护栏改写)"
+                          % (int(width), int(height), float(refine_upscale_factor),
+                             int(round(float(width) * float(refine_upscale_factor))),
+                             int(round(float(height) * float(refine_upscale_factor)))))
+            except Exception:
+                pass
+        else:
+            # v2.217: 手动画布 + 面板 factor>1 但目标超过 2K(如 1920 再 x2 = 4K) —— 此处
+            # 不静默，明确告诉用户倍率将被 v14.422 降倍率保速度，以及怎么强制放大。
+            try:
+                _ff_mf2 = float(refine_upscale_factor or 1.0)
+                if (str(resolution_mode) == "manual" and _ff_mf2 > 1.0 and width and height
+                        and (float(width) * float(height) / 1.0e6) * _ff_mf2 * _ff_mf2 > 2.2):
+                    print("[H3 Extender] ⚠️ v2.217 手动画布目标超过 2K: 一采 %dx%d × x%.2f -> %dx%d "
+                          "(约 %.1fMP) 已超出换页安全区, 仍按 v14.422 降倍率自保; 要真 4K latent "
+                          "请先降一采画布, 或改用显式 2K 配方档"
+                          % (int(width), int(height), _ff_mf2,
+                             int(round(float(width) * _ff_mf2)),
+                             int(round(float(height) * _ff_mf2)),
+                             (float(width) * float(height) / 1.0e6) * _ff_mf2 * _ff_mf2))
+            except Exception:
+                pass
         _auto_hv2x = False
         _auto_factor_only = False
         try:
