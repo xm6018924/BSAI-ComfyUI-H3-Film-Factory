@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -933,11 +933,24 @@ def _bsai_pre_render_cleanup():
         _p_ff = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "..", "BSAI-LLM-Strata", "strata_manager.py")
         if os.path.exists(_p_ff):
+            # v2.229: strata_manager 内部按 sys.modules[__name__] 取自己，直接
+            # exec_module 会抛 KeyError: 'bsai_strata_manager_for_ff'，于是每轮
+            # "stop LLM engines skipped" —— 残留 LLM 引擎根本没被停，白占显存。
+            # 先登记再 exec / 调用，结束按原状还原（不污染全局模块表）。
+            import sys as _sys_ff
             _spec_ff = _ilu_ff.spec_from_file_location("bsai_strata_manager_for_ff", _p_ff)
             _m_ff = _ilu_ff.module_from_spec(_spec_ff)
-            _spec_ff.loader.exec_module(_m_ff)
-            if hasattr(_m_ff, "stop_all_running_engines"):
-                _m_ff.stop_all_running_engines(release_cache=False)
+            _prev_ff = _sys_ff.modules.get("bsai_strata_manager_for_ff")
+            _sys_ff.modules["bsai_strata_manager_for_ff"] = _m_ff
+            try:
+                _spec_ff.loader.exec_module(_m_ff)
+                if hasattr(_m_ff, "stop_all_running_engines"):
+                    _m_ff.stop_all_running_engines(release_cache=False)
+            finally:
+                if _prev_ff is None:
+                    _sys_ff.modules.pop("bsai_strata_manager_for_ff", None)
+                else:
+                    _sys_ff.modules["bsai_strata_manager_for_ff"] = _prev_ff
     except Exception as e:
         print(f"[H3 Extender] pre-render cleanup: stop LLM engines skipped: "
               f"{type(e).__name__}: {e}")

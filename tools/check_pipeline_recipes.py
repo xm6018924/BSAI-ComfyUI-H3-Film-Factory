@@ -551,6 +551,35 @@ def main():
         check("v2.225: 第二处声明写入带诊断日志(便于真机取证)",
               "[H3 Extender] v2.225 第二处声明写入并入档位空间倍率" in _src)
 
+        # ===== v2.229: 跨段锚帧(guide)越界治理 =====
+        # 现场故障：clip2 起 conditioning 带跨段声音参考锚 resolved_frame_index=-1.8
+        # （-voice_steps/FRAME_RESCALE，只带 audio_latent），节点包 remap 只认
+        # 0..world_len-1 -> ValueError: H3 guide frame -1.8 is outside the 328-frame
+        # source clip. -> 整段退回原始 latent，拖影修复等于没做。
+        _bridge_path = os.path.join(HERE, "..", "bsai_h3_temporal_upscale.py")
+        _br = io.open(_bridge_path, encoding="utf-8").read() if os.path.exists(_bridge_path) else ""
+        check("v2.229: 桥接内核存在(锚帧治理落在这里)", bool(_br))
+        check("v2.229: 实现 source_world_len(与包同口径 (T-2)//5*17+5)",
+              "def source_world_len(" in _br and "// 5 * 17 + 5" in _br)
+        check("v2.229: 实现 split_out_of_range_guides / restore_negative_guides",
+              "def split_out_of_range_guides(" in _br
+              and "def restore_negative_guides(" in _br)
+        check("v2.229: 进包前用治理后的 conditioning(不是原始 conditioning)",
+              "conditioning=_cond_dil," in _br,
+              "apply() 必须把 _cond_dil 交给 MiniMaxH3TemporalUpscaler")
+        check("v2.229: 负索引只摘「只带 audio_latent」的声音锚(视频锚夹到段界)",
+              "_is_audio_only_guide(kf)" in _br)
+        check("v2.229: 重锚倍率取帧 0 的膨胀率 starts[1]-starts[0]",
+              "_starts[1] - _starts[0]" in _br,
+              "写成 starts[0] 会把声音锚压到 0（starts[0] 恒为 0）")
+        check("v2.229: Pass-3 空间放大仍用 cond_d(包在 spatial-only 也会 remap 负索引)",
+              "_r3 = _args(" in _br and "conditioning=cond_d," in _br)
+        check("v2.229: Pass-2 带锚采样失败时退回去锚 conditioning 重试",
+              "_cond_p2 is cond_d" in _br and "改用去锚 conditioning 重试" in _br)
+        check("v2.229: extender 停 LLM 引擎前先登记 sys.modules(根除 KeyError 跳过)",
+              '_sys_ff.modules["bsai_strata_manager_for_ff"] = _m_ff' in _src
+              and '_sys_ff.modules.pop("bsai_strata_manager_for_ff", None)' in _src)
+
     print()
     if ok:
         print("全部通过 (v14.386 DMAD 8+2 / v14.387 ACC 8+4 / v14.388 PDMD 训练边界 / v14.389 二采重绘+内容锁 / v14.401 BSAI6+2 高低噪切分 / v14.402 Rhythm Music 卡点节奏 / v2.217 手动画布二采倍率 / v2.219 时序4x放大档 渲染管道自检)")

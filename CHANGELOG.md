@@ -7,6 +7,87 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.229 第 60 档第 2 段起时序失效：跨段声音锚 `resolved_frame_index=-1.8` 被节点包判越界（2026-12-22）
+
+**现象（真机 clip2，084 期 MV，8181）**：
+
+```
+19:15:31 [BSAI H3 Temporal4x] clip2 进入段内时序修复: latent=(1, 24, 97, 34, 60)
+19:15:57 [Temporal4x] 时序膨胀失败
+ValueError: H3 guide frame -1.8000000000000007 is outside the 328-frame source clip.
+19:15:57 [H3 Extender] v2.219 clip2 时序修复未生效, 本段按原 latent 出片
+```
+
+clip1 正常（膨胀 294→702），**从第 2 段起每段都失败** → 整部片只有第 1 段消拖影，其余段落原样出片，且日志只有一行 warning，极容易被当成"跑完了"。
+
+**根因**：`ComfyUI-H3-Motion-Context` 在跨段时往 conditioning 的 `minimax_keyframes` 里追加一条**声音参考锚**（上一段尾的口播/歌声尾巴，用来对接口气口型）：
+
+```python
+voice = {"resolved_frame_index": -voice_steps / FRAME_RESCALE,   # -9/5 = -1.8
+         "audio_latent": pa[:1, ..., v_first:v_end].clone()}      # 只带音频，不带 latent
+```
+
+负索引在这里是**合法语义**（"这段声音参考结束在段首之前"），H3 主采样一直这么吃。但时序放大节点包 `MiniMaxH3TemporalUpscaler` 重排锚帧时只接受 `0 <= floor(idx) < world_len`（clip2 的 `(97-2)//5*17+5 = 328`），一条 `-1.8` 直接抛 `ValueError`，**整段**膨胀连带 Pass-2 全部放弃；`spatial-only` 分支跑的是同一段 remap，所以连 Pass-3 也会一起炸。
+
+**改法（全在插件内，不动节点包）**——`bsai_h3_temporal_upscale.py` 新增「锚帧治理」三件套：
+
+| 位置 | 改动 |
+|---|---|
+| `source_world_len()` | 用与节点包**逐字同口径**的 `(T-2)//5*17+5` 反推源段帧数（97 token → 328 帧），不靠猜 |
+| `split_out_of_range_guides()` | 进包前把越界锚摘出来：负值且**只带 `audio_latent`** → 摘出暂存（真正的声音参考）；负值但带视频、或 `>= world_src` → 夹到段界 `0 / world_src-1` 并打日志。不改传入对象（工厂后面还要用同一份 conditioning） |
+| `restore_negative_guides()` | 膨胀完成后把声音锚按**帧 0 的膨胀率**重锚回膨胀时钟：`-1.8 × 17 = -30.6`，音频 latent 原样带上 |
+
+接线三处，各有理由：
+
+1. **Pass-2a 膨胀**：传 `_cond_dil`（已摘锚 / 已夹界），包不再看到负索引。
+2. **Pass-2b 重绘**：传 `_cond_p2`（已重锚），和普通档看到的口径一致；万一带锚采样仍报错，**自动退回去锚 conditioning 重试一次**（宁可不带锚也要修掉拖影），并打日志说明。
+3. **Pass-3 空间放大**：仍传 `_cond_dil` —— 包在 `off (spatial only)` 下会跑同一段锚帧 remap，负索引会二次触发。
+
+**易踩的坑**：`hold_starts()` 返回的是**逐原始帧**的起始下标，`starts[0]` 恒为 0，帧 0 的膨胀率是 `starts[1]-starts[0]`；写成 `starts[0]` 会把锚乘成 0（离线探针已复现并纠正，`starts=[0,17,18,...]` → 倍率 17）。
+
+**顺带根除另一处"静默跳过"**：每轮 prep 都打的
+
+```
+[H3 Extender] pre-render cleanup: stop LLM engines skipped: KeyError: 'bsai_strata_manager_for_ff'
+```
+
+是 `strata_manager.py` 内部按 `sys.modules[__name__]` 取自己，而我们是 `spec_from_file_location` 直接 exec、没登记模块名 → 异常被兜住 = **残留 LLM 引擎从来没被停过**，白占显存。改为 exec / 调用前先登记 `sys.modules`、结束按原状还原（不污染全局模块表）。
+
+**自检**：`tools/check_pipeline_recipes.py` 增 9 条 `v2.229` 断言（同口径源长、三件套存在、进包用 `_cond_dil`、只摘 audio-only 锚、倍率必须 `starts[1]-starts[0]`、Pass-3 仍用 `cond_d`、带锚失败回退、sys.modules 登记）→ 全 PASS。离线探针（造 `-1.8` 声音锚 + `335` 越界末帧锚 + 328 帧源长）实测：`negatives=[(0,-1.8)]`、`clamped=[(335.0,327)]`、重锚后 `[0,-30.6]`、`audio_latent` 保留、传入 conditioning 未被改写。
+
+**验收口径（下轮真机）**：第 2 段起日志应出现 `锚帧治理: 摘出跨段声音参考锚 [-1.8]` → `膨胀完成: 原始 N 帧 -> 膨胀 M 帧` → `声音参考锚已重锚到膨胀时钟: [-30.6]` → `Pass-2 整段重绘完成`，且**不再出现** `时序膨胀失败` / `时序修复未生效`。
+
+
+
+### v2.227 TELA 档跨段常驻：一采权重只加载一次（2026-12-22）
+
+**问题**：`process.py::run_output_process()` 每段起一个独立子进程，每段都要重载 11 GiB INT4 权重 + 13.9 GiB 文本编码器。实测单段 61.7 s 里只有 22.4 s 在算，**33.4 s 是加载**，多段任务按 N 倍叠加。这是 B 站两个 TELA 加速教程"提速 50~81%"的真实来源。
+
+**做法**（对齐 Mie-Tela 的 residency 机制，但全部落在本插件内，不引入外部依赖、不动启动器）：
+
+| 位置 | 改动 |
+|---|---|
+| `tela_native/latent_worker.py` | 新增 `EngineSession`：`h3_open` 只做一次，同参数后续 `engine=reused`，参数变了用 `h3_set "reset"+options` 重配；`h3_free_vram` 让出显存（park） |
+| 同上 | 新增 `serve_worker()` + `--worker` 入口：stdin 每行 JSON（`render`/`park`/`stop`），结果写 response 文件；任何异常写 `ok=false` 并退出，不留坏状态 |
+| 同上 | `bind()` 补绑 `h3_free_vram` / `h3_set`（0.5.20+ 全为 `tela_` 前缀，代理自动回退；旧运行时缺符号则保持一次性语义） |
+| `tela_native/residency.py`（新） | `ResidentWorker` + `install_memory_hook()` 挂 ComfyUI `free_memory`（它要显存时先 park；`memory_required >= 1e29` 时直接关 worker）+ `atexit` 兜底释放 |
+| `tela_native/engine.py` | `generate_latent()` 走 `try_render()`；worker 起不来或中途异常一律回退一次性 spawn；`_release_vram()` 幂等安装 hook；新增 `residency=True` 开关 |
+
+**实测**（同参数连跑 3 段，736×416×73 帧，lcm 6 步 Pika branch，seed 12345）：
+
+| 段 | 墙钟 | 日志 |
+|---|---|---|
+| 1 | 126.1 s | `tela_worker engine=open` |
+| 2 | **21.8 s** | `tela_worker engine=reused` |
+| 3 | **21.9 s** | `tela_worker engine=reused` |
+
+3 段合计 169.8 s，逐段 spawn 约 378 s，**−55%**；三段输出字节完全一致（3305384 B）。
+park 实测：显存 22958 → 10463 MiB（释放 12.5 GiB），引擎仍留在进程里，ComfyUI 可正常接管显存。
+
+**回退口径**：`generate_latent(..., residency=False)` 回到 v2.226 的逐段 spawn；worker 进程随 ComfyUI 退出自动回收（已验证无残留）。
+
+**未覆盖**：二采仍走 `tela.exe render --request` CLI（一次性进程，仍要加载）。C API 的 `Inputs.request` 字段本身支持回放，把二采并入同一个常驻 worker 是下一步。
+
 ### v2.226 TELA 档加速开关移植：稀疏注意力细调 / 低显存硬上限 / 资源预算（2026-12-22）
 
 **背景**：B 站两个 TELA 加速教程（`BV1nvSNztEUr`、`BV1DdUkzyEJ9`，作者"啦啦啦的小黄瓜"）与 Mie-Tela 插件的加速手法拆开后，**全部落在 Tela 官方引擎能力上**——它们没有私有内核。本插件已内嵌官方 v0.5.26 运行时，缺的只是把官方开关透传给引擎。因此本轮不需要装对方插件，只补白名单。
@@ -214,9 +295,9 @@ All notable changes, bilingual. 所有重要版本双语说明。
 **回滚**：把 `tela_runtime/auto_update.json` 的 `enabled` 改 false（或 `POST /bsai/tela/update_config`）；要钉回旧版本就删掉新版本目录，`candidate_executables()` 自然回落到次高版本。
 
 ---
-### v2.227 新增 `tools/check_seam_guards.py` —— 段间衔接 / 画质五项开跑前硬拦 + 全球社区口径体检（2026-12-22）
+### v2.228 新增 `tools/check_seam_guards.py` —— 段间衔接 / 画质五项开跑前硬拦 + 全球社区口径体检（2026-12-22）
 
-> 编号说明：本条原与「第 60 档声明输出倍率」同记 v2.220（两批改动撞号），推送前顺延为 v2.227，内容未改。
+> 编号说明：本条原与「第 60 档声明输出倍率」同记 v2.220（两批改动撞号），先顺延为 v2.227，又与「TELA 档跨段常驻」撞号，最终定 v2.228；内容未改。
 
 **来源**：用户提交的全球社区收敛口径（ComfyUI 官方 Context Windows PR #17425、Geiru Context Suite、H3 Continuity Protection、ComfyUI-Continuity 3.2、comfyui-obvpm-timeline、H3 Anti-Burn LoRA），核心结论是「H3 长视频劣化的根因在交接介质与锚，不在步数/提示词」。本版不改任何渲染参数，只把可静态判定或可从 chain cache 实测的部分做成硬拦，并给出对照结论。
 

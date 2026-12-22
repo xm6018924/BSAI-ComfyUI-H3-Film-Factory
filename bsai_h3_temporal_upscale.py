@@ -262,6 +262,109 @@ def hold_starts(hold_map_json):
     return starts, sum(holds)
 
 
+# --------------------------------------------- 跨段锚帧（guide）越界治理 v2.229
+_GUIDE_IDX_KEY = "resolved_frame_index"
+
+
+def source_world_len(video):
+    """与节点包 MiniMaxH3TemporalUpscaler 同口径的**源段**帧数：(T-2)//5*17+5。
+
+    包里 world_len 就是用它来判 guide 锚帧是否越界的（97 token -> 328 帧）。
+    """
+    if video is None:
+        return 0
+    try:
+        t = int(video.shape[2])
+    except Exception:
+        return 0
+    return max(0, (t - 2) // 5 * 17 + 5)
+
+
+def _is_audio_only_guide(kf):
+    """只带 audio_latent 的锚帧 = 跨段声音参考（H3-Motion-Context 的 voice 锚）。"""
+    if not isinstance(kf, dict) or "audio_latent" not in kf:
+        return False
+    return not any(k in kf for k in ("latent", "image", "images", "frame"))
+
+
+def split_out_of_range_guides(conditioning, world_src):
+    """把节点包 remap 会拒绝的锚帧从 conditioning 里摘出来（不改传入对象）。
+
+    节点包只接受 ``0 <= floor(resolved_frame_index) < world_len``，而工厂链路上有
+    两类**合法**越界，第 2 段起必然踩到：
+
+    * 负值 = 跨段声音参考（`ComfyUI-H3-Motion-Context` 的 voice 锚，
+      ``resolved_frame_index = -voice_steps / FRAME_RESCALE``，只带 ``audio_latent``）。
+      实测 clip2 为 ``-1.8``（-9 个音频步 / 5）→ 包直接抛
+      ``H3 guide frame -1.8 is outside the 328-frame source clip.``，整段退回原始 latent。
+    * ``>= world_src`` = 上游按自己口径算出的末帧锚。
+
+    返回 ``(kept, negatives, clamped)``：
+
+    * ``kept``      —— 送进节点包的 conditioning（越界项已摘除 / 已夹到段界）
+    * ``negatives`` —— ``[(cell_idx, keyframe)]``，膨胀完成后按膨胀率重锚回膨胀时钟
+    * ``clamped``   —— 被夹过的 ``(原值, 新值)``，仅用于打日志
+    """
+    kept, negatives, clamped = [], [], []
+    for ci, cell in enumerate(conditioning or []):
+        try:
+            emb, meta = cell
+        except Exception:
+            kept.append(cell)
+            continue
+        kfs = (meta or {}).get("minimax_keyframes")
+        if not kfs:
+            kept.append(cell)
+            continue
+        new_kfs = []
+        for kf in kfs:
+            f = kf.get(_GUIDE_IDX_KEY) if isinstance(kf, dict) else None
+            if f is None:
+                new_kfs.append(kf)
+                continue
+            try:
+                fv = float(f)
+            except Exception:
+                new_kfs.append(kf)
+                continue
+            if fv < 0:
+                if _is_audio_only_guide(kf):
+                    negatives.append((ci, kf))
+                else:
+                    new_kfs.append({**kf, _GUIDE_IDX_KEY: 0})
+                    clamped.append((fv, 0))
+                continue
+            if world_src > 0 and fv >= world_src:
+                new_kfs.append({**kf, _GUIDE_IDX_KEY: float(world_src - 1)})
+                clamped.append((fv, world_src - 1))
+                continue
+            new_kfs.append(kf)
+        new_meta = dict(meta or {})
+        new_meta["minimax_keyframes"] = new_kfs
+        kept.append((emb, new_meta))
+    return kept, negatives, clamped
+
+
+def restore_negative_guides(conditioning, negatives, pre_scale):
+    """把声音参考锚按膨胀率重锚回膨胀时钟（负原帧位 -> 负的膨胀帧位）。"""
+    if not negatives:
+        return conditioning
+    out = list(conditioning or [])
+    for ci, kf in negatives:
+        if not (0 <= ci < len(out)):
+            continue
+        try:
+            emb, meta = out[ci]
+        except Exception:
+            continue
+        new_meta = dict(meta or {})
+        new_kf = dict(kf)
+        new_kf[_GUIDE_IDX_KEY] = float(kf[_GUIDE_IDX_KEY]) * float(pre_scale)
+        new_meta["minimax_keyframes"] = list(new_meta.get("minimax_keyframes") or []) + [new_kf]
+        out[ci] = (emb, new_meta)
+    return out
+
+
 def apply_hold_map(video, hold_map_json, tag: str = ""):
     """把膨胀时钟的解码结果收回原始 24fps 帧序列（取每组的首帧）。
 
@@ -383,11 +486,23 @@ def apply(
     _log(f"进入段内时序修复: latent={_t0_shape} mode={cfg['motion_mode']} "
          f"spatial={cfg['spatial_scale']}x")
 
+    # v2.229: 节点包的锚帧 remap 只认 0..world_src-1，跨段声音参考锚（负值）会让
+    # 整段时序修复失败（第 2 段起必现）。进包前摘出来，膨胀完成后按膨胀率重锚回去。
+    _world_src = source_world_len(_video0)
+    _cond_dil, _neg_guides, _clamped_guides = split_out_of_range_guides(conditioning, _world_src)
+    if _neg_guides:
+        _log(f"锚帧治理: 摘出跨段声音参考锚 "
+             f"{[round(float(k.get(_GUIDE_IDX_KEY)), 2) for _, k in _neg_guides]} "
+             f"(节点包只认 0..{max(0, _world_src - 1)})，膨胀后按膨胀率重锚")
+    if _clamped_guides:
+        _log(f"锚帧治理: 越界锚帧夹到段界 "
+             f"{[(round(float(_a), 2), round(float(_b), 2)) for _a, _b in _clamped_guides]}")
+
     # ---- Pass-2a: 高运动段沿时间轴膨胀（纯时序，spatial 1.0）
     try:
         res = pack.MiniMaxH3TemporalUpscaler.execute(
             samples=_samples_dict,
-            conditioning=conditioning,
+            conditioning=_cond_dil,
             checkpoint=cfg["checkpoint"],
             motion_mode=cfg["motion_mode"],
             spatial_scale=1.0,
@@ -427,6 +542,16 @@ def apply(
         for _line in report.strip().splitlines()[:8]:
             _log(f"  · {_line.strip()}")
 
+    # v2.229: 声音参考锚回到膨胀时钟（负原帧位 × 帧 0 的膨胀率）。
+    # 注意 hold_starts() 给的是**逐原始帧**的起始下标（starts[0] 恒为 0），所以帧 0
+    # 的膨胀率是 starts[1]-starts[0]，不是 starts[0]（写成 starts[0] 会把锚压到 0）。
+    _pre_scale = float(_starts[1] - _starts[0]) if len(_starts) > 1 else 1.0
+    _cond_p2 = restore_negative_guides(cond_d, _neg_guides, _pre_scale)
+    if _neg_guides:
+        _log(f"声音参考锚已重锚到膨胀时钟: "
+             f"{[round(float(k.get(_GUIDE_IDX_KEY)), 2) for _ci, k in _neg_guides]} "
+             f"(x{_pre_scale:g})")
+
     # ---- Pass-2b: 只重绘高运动窗口（Crop → 2 步蒸馏采样 → Merge）
     if _dilated <= _world_out:
         _log("全段静态（无膨胀窗口），跳过 Pass-2 重绘")
@@ -461,7 +586,17 @@ def apply(
                     if _sigmas is None or int(getattr(_sigmas, "numel", lambda: 0)()) < 2:
                         _log("⚠️ Pass-2 调度为空（mask 全零），跳过重绘")
                     else:
-                        _sampled = sample_fn(dil, cond_d, _sigmas, int(seed))
+                        # v2.229: 优先带声音参考锚（与普通档同口径）；若带锚采样报错，
+                        # 退回不带锚的 cond_d 重试一次 —— 宁可不带锚也要修掉拖影。
+                        try:
+                            _sampled = sample_fn(dil, _cond_p2, _sigmas, int(seed))
+                        except Exception as _e_anchor:
+                            if (not _neg_guides) or _cond_p2 is cond_d:
+                                raise
+                            _log(f"⚠️ 带声音锚的 Pass-2 采样失败"
+                                 f"({type(_e_anchor).__name__}: {_e_anchor})，"
+                                 f"改用去锚 conditioning 重试")
+                            _sampled = sample_fn(dil, cond_d, _sigmas, int(seed))
                         _full = dil if isinstance(dil, dict) else {"samples": dil}
                         _nr = dict(_full)
                         if isinstance(_sampled, dict):
