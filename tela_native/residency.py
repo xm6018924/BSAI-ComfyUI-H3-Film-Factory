@@ -35,6 +35,26 @@ _WORKER_LOCK = Lock()
 _HOOK_INSTALLED = False
 # ComfyUI 用这个魔数表示"把显存全清出来"
 _FREE_EVERYTHING = 1e29
+# v2.230: Tela 自己腾显存的窗口内（_release_vram），ComfyUI 的 unload_all_models 会
+# 走到 free_memory(1e30)。此窗口里绝不能动 worker —— 它正是马上要用它的那个进程，
+# 关掉等于又付一次 36 s 冷启。
+_HOLD_WORKER = False
+
+
+class hold_worker:
+    """在 with 块内让 free_memory 钩子完全不去碰常驻 worker。"""
+
+    def __enter__(self):
+        global _HOLD_WORKER
+        self._previous = _HOLD_WORKER
+        _HOLD_WORKER = True
+        return self
+
+    def __exit__(self, *exc_info):
+        global _HOLD_WORKER
+        _HOLD_WORKER = self._previous
+        return False
+
 
 
 def worker_script() -> Path:
@@ -223,9 +243,11 @@ class ResidentWorker:
         try:
             if self.process is None:
                 return
-            if close or required >= _FREE_EVERYTHING:
+            if close:
                 self._close()
                 return
+            # 1e29/1e30 是 ComfyUI 的"全清"惯例，只表示尽可能让出，不代表要销毁进程。
+            unbounded = required >= _FREE_EVERYTHING
             if free_bytes() >= required:
                 return
             pid = self.process.pid
@@ -235,7 +257,7 @@ class ResidentWorker:
             after = free_bytes()
             logger.info("[H3-Tela] park 完成 pid=%s 用时 %.2fs，空闲 %.0f MiB",
                         pid, monotonic() - started, after / 2**20)
-            if after < required:
+            if not unbounded and after < required:
                 logger.info("[H3-Tela] park 后仍不够，关闭 worker")
                 self._close()
         except (RuntimeError, OSError, ValueError, TimeoutError):
@@ -277,12 +299,15 @@ def install_memory_hook(model_management):
 
     def free_memory(memory_required, device, *args, **kwargs):
         result = original(memory_required, device, *args, **kwargs)
+        if _HOLD_WORKER:
+            # v2.230: Tela 自己正在腾显存，worker 是即将复用的那个进程，不能动。
+            return result
         worker = _WORKER
         if worker is not None:
             try:
                 worker.release_for_pressure(
                     lambda: model_management.get_free_memory(device),
-                    float(memory_required), close=float(memory_required) >= _FREE_EVERYTHING,
+                    float(memory_required), close=False,
                 )
             except Exception:  # noqa: BLE001 - 释放显存不能把 ComfyUI 打挂
                 logger.debug("[H3-Tela] free_memory hook 内 park 失败", exc_info=True)

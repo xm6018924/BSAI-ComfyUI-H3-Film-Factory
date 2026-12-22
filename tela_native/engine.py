@@ -50,14 +50,18 @@ def _check_interrupted():
 def _release_vram():
     from comfy import model_management
 
-    prepare_vram_for_subprocess(model_management)
-    # v2.227: 顺手把常驻 worker 的显存让出钩子挂上（幂等）。
+    # v2.230: 先挂钩子，再在 hold_worker 里腾显存 —— 窗口内 hook 不碰常驻 worker，
+    # 否则 unload_all_models 内部的 free_memory(1e30) 会把马上要复用的 worker 关掉。
     try:
         from . import residency
 
         residency.install_memory_hook(model_management)
+        with residency.hold_worker():
+            prepare_vram_for_subprocess(model_management)
+        return
     except Exception:  # noqa: BLE001 - 挂不上就用一次性 spawn
         logger.debug("[H3-Tela] 常驻显存钩子安装失败", exc_info=True)
+    prepare_vram_for_subprocess(model_management)
 
 
 def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, knots, loras,
@@ -215,6 +219,8 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
                   # v2.222 (2026-12-22) 稀疏注意力细调 + 资源预算；None/"" => 不传
                   spark_topk=None, spark_warmup=None, spark_reblock_reuse=None,
                   ram_budget=None, spill_dir=None, preload_codecs=None,
+                  # v2.228: True=二采也走常驻（失败自动回退 CLI）
+                  residency=True,
                   **_unused):
     import torch
     from safetensors.torch import load_file, save_file
@@ -256,12 +262,64 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
     for lora in loras:
         command.extend(("--lora", lora.argument()))
 
+    # v2.228: 二采也走常驻。C API 的 Inputs.request 等价 CLI 的 --request，
+    # options 与上面的命令行同义；同一 worker 内一采<->二采 只花 0.1 s 重配。
+    replay_options = [
+        f"checkpoint={checkpoint_path}", "audio=none", "preview=off",
+        f"vram-budget={vram_budget}", "lora=none",
+    ]
+    if spark is not None:
+        replay_options.append(f"spark={spark}")
+    if swiglu_quant:
+        replay_options.append(f"swiglu-quant={swiglu_quant}")
+    if plato_key:
+        replay_options.append(f"plato-key={plato_key}")
+    if upscaler:
+        replay_options.append(f"upscaler={upscaler}")
+    if spectral:
+        replay_options.append(f"spectral={spectral}")
+    for _flag, _value in (
+        ("spark-topk", spark_topk),
+        ("spark-warmup", spark_warmup),
+        ("spark-reblock-reuse", spark_reblock_reuse),
+        ("ram-budget", ram_budget),
+        ("spill-dir", spill_dir),
+        ("preload-codecs", preload_codecs),
+    ):
+        if _value is not None and str(_value) != "":
+            replay_options.append(f"{_flag}={_value}")
+    replay_options.extend(f"lora={lora.argument()}" for lora in loras)
+
+    library = find_h3_library(executable)
+    replay_config = work / "replay.json"
+    replay_config.write_text(json.dumps({
+        "library": str(library),
+        "request": str(request_path),
+        "options": replay_options,
+        "latent_shape": [int(size) for size in tuple(video.shape)[1:]],
+    }), encoding="utf-8")
+
     try:
         save_file(build_request(video, audio, positive, sigmas, seed, sampler, video_shift, audio_shift=audio_shift),
                   request_path)
         _release_vram()
-        run_output_process(command, output, _check_interrupted,
-                           " H3 精修 latent", env=tela_subprocess_env(executable), cwd=work)
+        description = " H3 精修 latent"
+        used_resident = False
+        if residency:
+            try:
+                from . import residency as residency_module
+
+                used_resident = residency_module.try_render(
+                    replay_config, output, _check_interrupted, description,
+                    env=tela_subprocess_env(executable, library=library), cwd=work,
+                    key=(str(library), library.stat().st_mtime_ns),
+                )
+            except Exception as error:  # noqa: BLE001 - 常驻失败回退 CLI
+                logger.warning("[H3-Tela] 二采常驻失败，回退 CLI：%s", error)
+                used_resident = False
+        if not used_resident:
+            run_output_process(command, output, _check_interrupted,
+                               description, env=tela_subprocess_env(executable), cwd=work)
         refined = load_file(output)["video"].unsqueeze(0)
         if refined.shape != video.shape:
             shape = tuple(refined.shape)
@@ -271,7 +329,7 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
             refined = refined.clone()
         return {"samples": refined.to(video.dtype)}
     finally:
-        for path in (request_path, output):
+        for path in (request_path, replay_config, output):
             for delay in (0.05, 0.1, 0.2, None):
                 try:
                     path.unlink(missing_ok=True)

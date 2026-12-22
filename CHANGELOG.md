@@ -7,7 +7,57 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
-### v2.229 第 60 档第 2 段起时序失效：跨段声音锚 `resolved_frame_index=-1.8` 被节点包判越界（2026-12-22）
+### v2.230 TELA 档二采并入常驻：精修不再重载 11 GiB 权重（2026-12-22）
+
+**结论**：`v2.227` 让一采跨段常驻，二采仍走 `tela.exe render --request` 的一次性进程，每段仍要重新加载 11 GiB INT4 权重 + 13.9 GiB 编码器。本版把二采也接到同一个常驻 worker 上，一段完整「一采 + 二采」只加载一次权重。
+
+**关键实测（先决条件）**：同进程内改参数走 `h3_set`，不是 `h3_open`。
+
+| 操作 | 耗时 |
+|---|---|
+| `open`（一采参数） | 81.2 s |
+| `set`（换成二采参数） | **0.1 s** |
+| `set`（换回一采参数） | **0.1 s** |
+| `set`（同参数重复） | 0.00 s |
+
+即**一采/二采共用权重，切换成本可忽略**，因此可以合进一个 worker 交替配置。
+
+**链路实测 A：纯 worker 协议**（736×416 / 73 帧 / 一采 lcm 6 步 + 二采 euler 3 步 / Pika branch / seed 12345，RTX 5090 Laptop 24G，同一 pid 19460）：
+
+| 步骤 | 耗时 | 引擎状态 |
+|---|---|---|
+| 一采 #1 | 53.1 s | `open` |
+| 二采 #1 | **7.4 s**（DiT 7.1 s） | `updated` |
+| 一采 #2 | **16.8 s**（DiT 14.3 s） | `updated` |
+| 二采 #2 | **7.3 s**（DiT 7.0 s） | `updated` |
+| 两段合计 | **84.6 s** | 只 open 一次 |
+
+**链路实测 B：走 `engine.generate_latent` / `engine.refine_latent` 公开函数**（真实调用链，含 `_release_vram` 的 gc/unload 与交替 reset，同一 pid 29048）：
+
+| 步骤 | 耗时 | 引擎状态 |
+|---|---|---|
+| 一采 #1 | 98.3 s | `open` |
+| 二采 #1 | 26.2 s | `updated` |
+| 一采 #2 | **40.1 s** | `updated` |
+| 二采 #2 | 26.8 s | `updated` |
+| 两段合计 | **191.4 s** | 只 open 一次 |
+
+逐段 spawn 同口径约 338 s（一采 ~127 s × 2 + 二采 ~42 s × 2，均含 11 GiB 加载）→ 真实链路 **191.4 s，约 1.8 倍**。交替时 `h3_set "reset"` 要重建 CUDA graph（一采段 +24 s、二采段 +15 s），仍远小于一次 56 s 的冷加载。
+
+**修掉一个会让 v2.227 在真机上失效的坑**：`_release_vram()` 内部的 `unload_all_models()` 会触发 ComfyUI 的 `free_memory(1e30)`，而旧 hook 把 `required >= 1e29` 直接判成"关闭 worker" → 每段都杀掉刚热好的常驻进程（实测 pid 27932 被释放、第二次换 27928），跨段复用完全落空。修法：① `residency.hold_worker()` 在 Tela 自己腾显存的窗口内让 hook 完全不碰 worker；② `release_for_pressure` 不再把 `1e29/1e30` 当作 close 指令，只当作"尽可能让出"（park 后不要求达标）。修后三次连续二采稳定复用同一 pid，第 2/3 次 11.4 s / 11.1 s。
+
+二采输出形状 `(24, 22, 26, 46)` 与 `video.shape[1:]` 完全一致，可直接 `unsqueeze(0)` 与一采对齐。
+
+**改动**
+- `tela_native/latent_worker.py`：新增 `replay(job, output, session=None)`，用 C API `Inputs.request` 回放 `request.safetensors`（等价 CLI `--request`），校验 `result.latent_floats == prod(latent_shape)` 后 `save_file({"video": latent})`；`serve_worker()` 的 render 分支按 `job["request"]` 有无分流到 `replay()` / `render()`。
+- `tela_native/engine.py`：`refine_latent()` 新增 `residency=True`；把原 CLI 参数映射成 C API 同名 options（`checkpoint` / `audio=none` / `preview=off` / `vram-budget` / `lora=none` + 各加速开关 + `lora=<spec>`），写 `replay.json` 后走 `residency.try_render()`；worker 起不来或中途异常一律回退原 CLI，行为与旧版一致。
+- `tela_native/residency.py`：新增 `hold_worker()` 上下文与 `_HOLD_WORKER` 标志（Tela 腾显存窗口内 hook 不碰 worker）；`free_memory` 钩子改为 `close=False`；`release_for_pressure` 不再把 `1e29/1e30` 当 close，且 unbounded 时 park 后不要求达标。
+- `tela_native/engine.py`：`_release_vram()` 改为「先挂钩子 → 在 `hold_worker()` 内腾显存」，修掉每段自毁 worker 的问题。
+- 二采与一采用**同一个 worker key**（`(tela.dll 路径, mtime)`），所以一采热好的 worker 直接被二采复用，反之亦然。
+
+**回退口径**：`residency=False`（或 worker 启动失败）→ 二采仍走 `tela.exe render --request` 一次性进程，输出与形状校验逻辑不变。
+
+：跨段声音锚 `resolved_frame_index=-1.8` 被节点包判越界（2026-12-22）
 
 **现象（真机 clip2，084 期 MV，8181）**：
 

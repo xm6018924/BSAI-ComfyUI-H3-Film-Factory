@@ -762,6 +762,53 @@ def render(job, output, session=None):
                 library.h3_close(engine)
 
 
+def replay(job, output, session=None):
+    """二采：用 request.safetensors 回放一次精修（等价 CLI 的 `--request`，v2.228）。
+
+    与 render() 共享同一个 EngineSession 时，一采 <-> 二采 的切换只是
+    h3_set 重配（实测 0.1 s），权重不重载。
+    """
+    import numpy as np
+    from safetensors.numpy import save_file
+
+    path = Path(job["library"]).resolve()
+    resident = session is not None
+    with (nullcontext() if resident else dll_search_path(path)):
+        if resident:
+            library, abi, input_type = session.load(path)
+        else:
+            library = load_library(path)
+            abi, input_type = bind(library)
+        print(f"render_settings mode={'resident' if resident else 'oneshot'} replay=1 "
+              f"abi={abi} symbols={library.symbol_prefix}*", file=sys.stderr, flush=True)
+        path_encoding = "utf-8" if library.symbol_prefix == "tela_" else "mbcs"
+        raw_options = list(job.get("options") or ())
+        if resident:
+            engine = session.configure(raw_options, path_encoding)
+        else:
+            encoded = [encode_native_option(option, path_encoding) for option in raw_options]
+            argv = (c.c_char_p * len(encoded))(*encoded)
+            engine = library.h3_open(argv, len(encoded))
+            if not engine:
+                raise RuntimeError(native_error(library.h3_error(None)))
+        shape = tuple(job["latent_shape"])
+        inputs = input_type(request=os.fsencode(job["request"]))
+        try:
+            result = Outputs()
+            if library.h3_render(engine, c.byref(inputs), c.byref(result)):
+                raise RuntimeError(native_error(library.h3_error(engine)))
+            expected = 1
+            for size in shape:
+                expected *= int(size)
+            if not result.latent or result.latent_floats != expected:
+                raise RuntimeError(f"Tela 回放返回 {result.latent_floats} 个 latent 值，期望 {expected}。")
+            latent = np.ctypeslib.as_array(result.latent, shape=(result.latent_floats,)).reshape(shape)
+            save_file({"video": latent.copy()}, output)
+        finally:
+            if not resident:
+                library.h3_close(engine)
+
+
 def serve_worker():
     """常驻 worker（v2.227）：stdin 每行一条 JSON，结果写回 response 文件。
 
@@ -802,7 +849,10 @@ def serve_worker():
                         for key in ("first_frame", "last_frame"):
                             if job.get(key):
                                 job[key] = str(Path(job[key]).resolve())
-                        render(job, message["output"], session)
+                        if job.get("request"):
+                            replay(job, message["output"], session)
+                        else:
+                            render(job, message["output"], session)
                     finally:
                         os.chdir(home)
                 else:
