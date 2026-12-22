@@ -324,9 +324,12 @@ def main():
                   str(js.count('"ACC 8步 SelfLift 双采 (8+4)"')))
             # 最新档追加在两张表的最末尾(不动既有档位序号)。
             # 长视频 5 档追加在末尾后, 末位不再固定是 level_match(两档都算合法末位)。
-            _tail_en = (lm_en, "LongVideo Soft AV 39 (video exact, audio feather)")
+            # v2.219: 时序 4x 档追加在末尾, 末位集合再扩一个。
+            _tail_en = (lm_en, "LongVideo Soft AV 39 (video exact, audio feather)",
+                        "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)")
             _tail_lab = ("BSAI Level-Match (Seam Align)",
-                         "LongVideo Soft AV 39 (audio feather)")
+                         "LongVideo Soft AV 39 (audio feather)",
+                         "BSAI H3 Temporal 4x (de-smear, 24fps)")
             check("前端 cycle 末位是最新档(level_match / LongVideo 5 档) 且与后端同名",
                   bool(cyc) and cyc[-1] in _tail_en,
                   cyc[-1] if cyc else "")
@@ -352,6 +355,139 @@ def main():
             check("前端 cycleAliases / ALIAS_CANON 都带 level_match 中文别名",
                   js.count(f'"{lm_zh}": "{lm_en}"') == 2,
                   str(js.count(lm_zh)))
+
+    # ── v2.219 「BSAI 时序4x放大」档 ────────────────────────────────────
+    # Bilibili BV1WtmozTEMp: H3 的 3D VAE 时间压 4 倍, 高速动作被平均成拖影;
+    # 解法 = 潜空间沿时间轴膨胀(插入 token 由 DeGhostTemporalBridge 生成)
+    # + 只对高运动窗口裁切重绘(distilled 2 步) + 可选空间抛光 + 解码后按
+    # hold_map 收回精确 24fps。本档: 每段渲染完就地修, 一采 0.5MP(960x544),
+    # 空间 2.0x -> 1920x1088, 以用户手调参数做底。
+    _tu_en = "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)"
+    _tu_zh = "BSAI 时序4x放大 (0.5MP→2.0x 消拖影)"
+    _tu_root = os.path.dirname(HERE)
+    _tu_mod = os.path.join(_tu_root, "bsai_h3_temporal_upscale.py")
+    check("v2.219: 后端枚举含时序4x档", f'"{_tu_en}"' in src)
+    check("v2.219: 后端 EN2ZH 映射回中文内部值",
+          f'"{_tu_en}":\n        "{_tu_zh}"' in src, "映射条目")
+    check("v2.219: 派发链有该档 elif 分支",
+          f'elif _rp_mode == "{_tu_zh}":' in src)
+    check("v2.219: 档位下发 _FF_TEMPORAL_FIX_CFG 且关掉时间分块",
+          'globals()["_FF_TEMPORAL_FIX_CFG"] = dict(' in src
+          and "_rp_no_temp_chunk = True" in src)
+    check("v2.219: 桥接模块 bsai_h3_temporal_upscale.py 存在", os.path.isfile(_tu_mod), _tu_mod)
+    _tu_src = io.open(_tu_mod, encoding="utf-8").read() if os.path.isfile(_tu_mod) else ""
+    check("v2.219: 桥接模块带 load_pack/apply/hold_starts/apply_hold_map",
+          all(("def " + _n) in _tu_src
+              for _n in ("load_pack(", "apply(", "hold_starts(", "apply_hold_map(")))
+    check("v2.219: 一采画布 0.5MP 常量存在", "FIRST_PASS_MEGAPIXELS = 0.5" in _tu_src)
+    check("v2.219: 采样钩子 _ff_temporal_sample_crop 已定义",
+          "def _ff_temporal_sample_crop(" in src)
+    check("v2.219: 段尾钩子写入 temporal_hold_map", 'out["temporal_hold_map"] = ' in src)
+    check("v2.219: 段盘 join 透传 temporal_hold_map",
+          "temporal_hold_map=_temporal_hold_map" in src)
+    _mcd = io.open(os.path.join(_tu_root, "motion_context_disk.py"), encoding="utf-8").read()
+    check("v2.219: 段落盘带 _apply_temporal_hold_map 还原器",
+          "def _apply_temporal_hold_map(" in _mcd)
+    check("v2.219: 段落盘 _append_segment/join 透传 temporal_hold_map",
+          "def _append_segment(" in _mcd and "temporal_hold_map=None" in _mcd)
+    check("v2.219: 成片解码各路径都做还原(>=6 处)",
+          _mcd.count("_apply_temporal_hold_map(") >= 6, str(_mcd.count("_apply_temporal_hold_map(")))
+    check("v2.219: 前端 cycle 末位与后端同名", bool(cyc) and cyc[-1] == _tu_en, cyc[-1] if cyc else "")
+    check("v2.219: 前端 cycleLabels 末位同步",
+          bool(labs) and labs[-1] == "BSAI H3 Temporal 4x (de-smear, 24fps)", labs[-1] if labs else "")
+    check("v2.219: 前端 cycleAliases / ALIAS_CANON 都带中文别名",
+          js.count(f'"{_tu_zh}": "{_tu_en}"') == 2, str(js.count(_tu_zh)))
+    check("v2.219: 前端 OPTIONS 白名单含新档(否则工作流静默回落)",
+          js.count(f'"{_tu_en}"') >= 4, str(js.count(f'"{_tu_en}"')))
+
+    # ── v2.220 第 60 档「声明输出 2.0x」根治 ─────────────────────────────
+    # 真机 clip1 现场: latent 已经 34x60 -> 68x120(2.0x), 解码也真的出了
+    # 1920x1088, 但 refine 全程关闭 -> v14.157 按「二采 x1.0」声明输出
+    # 960x544, 被「输出重采样」bicubic 压回去, 2.0x 白算。
+    check("v2.220: 档位分支声明空间倍率(_FF_TEMPORAL_DECL_SCALE)",
+          'globals()["_FF_TEMPORAL_DECL_SCALE"] = float(' in src)
+    check("v2.220: 声明倍率每轮复位(别的档不继承 2x)",
+          'globals()["_FF_TEMPORAL_DECL_SCALE"] = None' in src)
+    check("v2.220: 声明倍率并入 _decl_lat_f 且传给 _ff_declared_output_px",
+          "_decl_lat_f = max(_decl_lat_f, _tdecl_scale)" in src
+          and "                _decl_lat_f,\n" in src)
+    # 数值口径: 960x544 x2.0, align=32 -> 1920x1088(与真机目标一致)
+    def _snap(v, mult):
+        return max(mult, int(round(float(v) / mult)) * mult)
+    _v220_w = _snap(int(round(960 // 16 * 2.0)), 2) * 16
+    _v220_h = _snap(int(round(544 // 16 * 2.0)), 2) * 16
+    check("v2.220: 960x544 x2.0 声明像素 = 1920x1088",
+          (_v220_w, _v220_h) == (1920, 1088), f"{_v220_w}x{_v220_h}")
+
+    # ── v2.222 第 60 档「保存才生效」(save-gated) ────────────────────────
+    # 用户 2026-12-22 口径: 选本档 → 默认 1采 6 步 euler/beta + 档内 2 步蒸馏 + 2.0x
+    # (960x544 -> 1920x1088); 参数栏随手改(不点 💾保存)一律不生效; 保存了才按手调跑;
+    # ↺恢复预设 清掉手调后又回到 6 步/2 步。预设必须永远记权威值, 不能被手调污染。
+    import json as _json
+    _tun_path = os.path.join(os.path.dirname(HERE), "pipeline_tunable.json")
+    try:
+        _tun_list = _json.load(io.open(_tun_path, encoding="utf-8")).get("tunable") or []
+    except Exception as _e:
+        _tun_list = []
+        check("v2.222: pipeline_tunable.json 可读", False, str(_e))
+    check("v2.222: 第 60 档进了 tunable 白名单(参数栏可编辑/不再打不可调)",
+          any("时序4x" in str(x) for x in _tun_list), str(_tun_list))
+    check("v2.222: save-gated 按档名判定",
+          '_save_gated = (_rp_mode == "BSAI 时序4x放大 (0.5MP→2.0x 消拖影)")' in src)
+    check("v2.222: 面板草稿分支被 save-gated 跳过(未保存不生效)",
+          "elif _base and not one_shot_enabled and not _save_gated:" in src)
+    check("v2.222: 草稿被忽略时打明确提示(不是静默)",
+          "v2.222 ⏸ 第60档「时序4x放大」参数栏手改需点 💾保存 才生效" in src)
+    check("v2.222: 无保存手调时强制权威配方 6 步 euler/beta + 二采关 + 2.0x",
+          '_t4_auth = {' in src
+          and 'steps, sampler_name, scheduler, denoise = 6, "euler", "beta", 1.0' in src
+          and "refine_enable, refine_steps, refine_denoise = False, 0, 0.0" in src
+          and "refine_upscale_factor = 2.0" in src)
+    check("v2.222: 预设恒记权威值(手调另存, ↺恢复预设不被手调污染)",
+          "tunable=True, widgets=dict(_t4_auth)" in src)
+    check("v2.222: 保存过手调时按手调跑(不归一)且有日志",
+          "if not _t4_user:" in src and "💾 第60档按已保存的手调参数跑" in src)
+    _js221 = io.open(os.path.join(os.path.dirname(HERE), "web", "extender.js"), encoding="utf-8").read()
+    check("v2.222: 前端副标提示本档需 💾保存 才生效",
+          '"·需💾保存"' in _js221)
+    # 预设文件本体: 不允许被手调污染成 8 步/simple 之类(实测发生过)
+    try:
+        _recs = _json.load(io.open(os.path.join(os.path.dirname(HERE), "pipeline_recipes.json"),
+                                   encoding="utf-8"))
+    except Exception:
+        _recs = {}
+    _t4_rec = _recs.get("BSAI 时序4x放大 (0.5MP→2.0x 消拖影)") or {}
+    check("v2.222: 预设文件本档 = 6 步 euler/beta, 二采关, 2.0x",
+          (int(_t4_rec.get("steps", -1)) == 6
+           and str(_t4_rec.get("sampler_name")) == "euler"
+           and str(_t4_rec.get("scheduler")) == "beta"
+           and _t4_rec.get("refine_enable") is False
+           and abs(float(_t4_rec.get("refine_upscale_factor", 0)) - 2.0) < 1e-6),
+          _json.dumps(_t4_rec, ensure_ascii=False))
+
+    # ── v2.223 三态口径：面板优先 / 真锁 / 保存才生效 ─────────────────────
+    # 现场：锁定档 `_take` 里 `return cur`，而 cur 就是面板值 —— 分支没钉住的字段
+    # 照面板跑，告警却说"已忽略"（23 档半钉死）。改成真驳回。
+    check("v2.223: 三态助手 _ff_tier_mode 存在(panel/locked/save)",
+          "def _ff_tier_mode(" in src and '"panel" if _ff_tunable(name) else "locked"' in src)
+    check("v2.223: save 态用独立集合判定(中英双写法都认)",
+          "_FF_SAVE_GATED_TIERS = {" in src and 'return "save"' in src)
+    check("v2.223: 锁定档真驳回(不再 return cur 放过面板值)",
+          '_ignored.append(f"{key} 面板 {wv} 已驳回→实跑 {auth} ({_why})")' in src
+          and 'auth, _why = cur, "档位常量"' in src)
+    check("v2.223: 驳回告警改口径(手改已驳回/按档位值跑)",
+          "v2.223 ⛔ 该档为官方固定配方(不可调), 参数栏手改已驳回(按档位值跑)" in src)
+    _tun223 = set(_tun_list or [])
+    check("v2.223: 第 1 档 Sol-H3 默认档列为面板优先(它本来就靠手调)",
+          ("Sol-H3 Self-Lift 双采 (默认)" in _tun223
+           or "Sol-H3 Self-Lift Dual-Pass (default)" in _tun223), str(sorted(_tun223)))
+    check("v2.223: 两个参数接口都回 mode 字段",
+          src.count('"mode": _ff_tier_mode(name),') >= 2)
+    _js223 = io.open(os.path.join(os.path.dirname(HERE), "web", "extender.js"), encoding="utf-8").read()
+    check("v2.223: 前端副标按 mode 三态显示(可调/锁定/需💾保存)",
+          'const modeHint = (curMode === "save") ? "·需💾保存"' in _js223)
+    check("v2.223: 只有 save 档才提示未保存",
+          'if (curMode === "save" && applied' in _js223)
 
     # ── v2.217 手动画布二采倍率放行 ──────────────────────────────────────
     # 用户 084 期取证: 面板 refine_upscale_factor=2.0、画布 manual 960x544，
@@ -395,9 +531,29 @@ def main():
         check("v2.217: auto + 0.4MP 预算 + x2.0 -> 仍按旧分支判草稿",
               _dp("auto_from_ref", 960, 544, 2.0, megapixels=0.4) is True)
 
+        # ===== v2.225: 两处「声明输出尺寸」写入必须同口径 =====
+        # 现场故障：第 60 档一采 960x544 real 2.0x 解码出 1920x1088，但 manifest 被
+        # 第二处写入压回 960x544，解码端按 manifest 下采样 → 成片 960x544。
+        _src = io.open(SRC, encoding="utf-8").read()
+        _decl_blocks = []
+        _pos = 0
+        while True:
+            _i = _src.find('manifest["declared_refine_factor"]', _pos)
+            if _i < 0:
+                break
+            _decl_blocks.append(_src[max(0, _i - 1600):_i])
+            _pos = _i + 1
+        check("v2.225: 声明输出尺寸写入处 >= 2 处(存在覆盖风险, 必须同口径)",
+              len(_decl_blocks) >= 2, f"实际 {len(_decl_blocks)} 处")
+        _bad = [i for i, b in enumerate(_decl_blocks) if "_FF_TEMPORAL_DECL_SCALE" not in b]
+        check("v2.225: 每处声明写入都并入档位内置空间倍率(_FF_TEMPORAL_DECL_SCALE)",
+              not _bad, f"缺并入的处: {_bad}")
+        check("v2.225: 第二处声明写入带诊断日志(便于真机取证)",
+              "[H3 Extender] v2.225 第二处声明写入并入档位空间倍率" in _src)
+
     print()
     if ok:
-        print("全部通过 (v14.386 DMAD 8+2 / v14.387 ACC 8+4 / v14.388 PDMD 训练边界 / v14.389 二采重绘+内容锁 / v14.401 BSAI6+2 高低噪切分 / v14.402 Rhythm Music 卡点节奏 / v2.217 手动画布二采倍率 渲染管道自检)")
+        print("全部通过 (v14.386 DMAD 8+2 / v14.387 ACC 8+4 / v14.388 PDMD 训练边界 / v14.389 二采重绘+内容锁 / v14.401 BSAI6+2 高低噪切分 / v14.402 Rhythm Music 卡点节奏 / v2.217 手动画布二采倍率 / v2.219 时序4x放大档 渲染管道自检)")
         return 0
     print(f"失败 {len(fails)} 项: {fails}")
     return 1

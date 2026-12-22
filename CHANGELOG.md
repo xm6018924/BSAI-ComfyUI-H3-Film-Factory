@@ -7,6 +7,278 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.226 TELA 档加速开关移植：稀疏注意力细调 / 低显存硬上限 / 资源预算（2026-12-22）
+
+**背景**：B 站两个 TELA 加速教程（`BV1nvSNztEUr`、`BV1DdUkzyEJ9`，作者"啦啦啦的小黄瓜"）与 Mie-Tela 插件的加速手法拆开后，**全部落在 Tela 官方引擎能力上**——它们没有私有内核。本插件已内嵌官方 v0.5.26 运行时，缺的只是把官方开关透传给引擎。因此本轮不需要装对方插件，只补白名单。
+
+**改动**：`tela_native/ADVANCED_OPTIONS` 从 6 项扩到 12 项，一采 C API 与二采 CLI 同时透传；`refine_latent` 加 `**_unused` 兜住 canvas 系键（此前画布重绘档传 `_adv` 过去会 `TypeError`）。
+
+**新增 cfg 键（默认全为 `""` = 不下发 = 成片与 v2.225 逐位一致）**：
+
+| cfg 键 | 引擎开关 | 说明 |
+|---|---|---|
+| `spark_topk` | `--spark-topk` | 稀疏块采样比例。官方 recipe 用 0.15（默认 0.2） |
+| `spark_warmup` | `--spark-warmup` | 稀疏预热比例。官方 recipe 用 0.12（默认 0.2） |
+| `spark_reblock_reuse` | `--spark-reblock-reuse` | 块排序跨窗复用。官方：步数 ≤4 建议 off |
+| `ram_budget` | `--ram-budget` | host RAM 上限，防 63G 机器撑满走换页 |
+| `spill_dir` | `--spill-dir` | 磁盘溢写目录，默认落 `~/.cache/tela`（C 盘） |
+| `preload_codecs` | `--preload-codecs` | 编解码预载，CLI 默认 off / serve 默认 on |
+
+**本机实测**（RTX 5090 Laptop 24G，736×416×73 帧，lcm 6 步 Pika branch，seed 12345）：
+
+| 变体 | VRAM 档 | DiT | 峰值显存 | 相对基线 |
+|---|---|---|---|---|
+| 基线 | auto | 14.16 s | 16.91 GiB | — |
+| `spark on` + topk .15/warmup .12 | auto | **12.87 s** | 16.91 GiB | **DiT −9.1%** |
+| `spectral on` | auto | **11.06 s** | 16.91 GiB | **DiT −21.9%**（有损：SSIM 0.57） |
+| 硬上限 12gb | 12gb | 15.12 s | **12.20 GiB** | 显存 −28%，速度在噪声内 |
+| 硬上限 8gb | 8gb | 13.52 s | **8.12 GiB** | **显存 −52%**，速度在噪声内 |
+| `--latent-upscaler :4+2` 两采合一 | auto | 109.2 s | 23.86 GiB | **否决**，见下 |
+
+**三个实测结论**：
+
+1. **加载开销压过生成开销**：单段 61.7 s 里 DiT 14.2 / encode 5.8 / decode 2.4，其余 **33.4 s 是权重加载与引擎就绪**。逐段 spawn 的架构下，加载占单段 54%，多段任务更高。这是那两个视频"提速 50–81%"的真正来源，也是本插件 TELA 档目前最大的性能缺口（见遗留项）。
+2. **硬上限压显存几乎不掉速**：8gb 档峰值 8.12 GiB、DiT 13.52 s，与 auto 的 14.16 s 差异在 ±7% 抖动内。因为超出部分走 ring buffer 流式直读，不是低效回退。**24G 卡想同时跑别的模型、或 8–12G 卡想跑 H3，把 `vram_budget` 设成显式档即可。**
+3. **`--latent-upscaler` 两采合一不划算**：4+2 档在 1472×832 上 DiT 109 s + 全分辨率 VAE 解码 166 s，总 312 s；而双采路径的全分辨率解码是同一笔开销，一采还能复用草稿。且它与 `--spectral`、`--window-frames>0`、`--denoise<1` 互斥，与 TELA 档的 denoise 精修语义也不同 —— 不接入。
+
+**同时透传但不建议打包开启**：`ram_budget=48gb` + `spill_dir` + `preload_codecs=on` + `reblock=off` 一起下发时，引擎驻留计划被判成流式（`streamed_blocks=4/50`、`cuda_graph=OFF`），DiT 反而涨到 23.5 s。这些键必须单变量调，**默认留空**。
+
+**未采用**：Mie-Tela 的 `branch→fold` 4 倍提速不可移植——本插件主模型是预量化 INT4/W4A4，引擎明确拒绝 `:fold`（上一轮 `--lora file:1.0` 被拒已印证），而预量化 W4A4 只能用 `branch`。
+
+**遗留（未做，需单独立项）**：跨段常驻。`tela serve` + park 机制只加载一次权重，能把多段任务的加载开销从 N×33 s 降到 33 s。按 5 段估算，(5×33 + 5×22) → (33 + 5×22)，总时长约 −52%。这与现有"每段 spawn 子进程 + 启动前释放 ComfyUI 显存"的生命周期冲突，属架构级改动。
+
+### v2.225 成片被压回 960×544 的最后一环：第二处声明写入漏并档位空间倍率（2026-12-22）
+
+**现象**：第 60 档真机 clip1 —— 时序膨胀、2 步重绘、`空间放大完成: 2.0x → latent=(1,24,207,68,120)`、`vae.decode` 出 `video shape=(702, 1088, 1920, 3)` **全部正确**，但成片仍是 960×544：
+
+```
+18:16:36  v14.157 声明输出尺寸: 一采 960x544 × 二采 x2.0 -> 1920x1088   ← 写对了
+18:34:17  输出重采样: 1920x1088 -> 960x544 (bicubic, antialias)          ← 又被压回去
+```
+
+**根因**：`extend()` 里有**两处**写 `manifest["output_width/height/declared_refine_factor"]`。v2.220 只补了第一处（约 :22311），第二处（约 :22499，位于渲染前、**后写**）仍用旧口径 `float(refine_upscale_factor) if refine_enable else 1.0` —— 本档工厂二采关闭 → 1.0 → 把 1920×1088 覆盖成 960×544，`declared_refine_factor` 也回到 1.0。解码端 `_decode_single_clip_to_blob` 正是按 manifest 的 `output_width` 做 bicubic 重采样（:3242），于是真实 1920×1088 被缩回 960×544，且 manifest 里已无 2.0 痕迹（自愈补算也不会触发）。
+
+**改动**：第二处声明写入并入 `_FF_TEMPORAL_DECL_SCALE`（与第一处同口径：`_decl_lat2 = max(refine 倍率, 档位空间倍率)`，再乘 `_hv2x_decl`，仍走 `_ff_declared_output_px` 的 latent 取整 + 取偶），并加一条取证日志 `v2.225 第二处声明写入并入档位空间倍率 x2.00 -> 输出 1920x1088`。
+
+**自检**：`tools/check_pipeline_recipes.py` 新增三条 v2.225 断言——① `manifest["declared_refine_factor"]` 的写入处必须 ≥2 处（承认存在覆盖风险）；② **每一处**的上下文都必须出现 `_FF_TEMPORAL_DECL_SCALE`（防以后再补漏一处）；③ 第二处必须带诊断日志。三条全 PASS。
+
+**验收要点**：日志须出现 `v2.225 第二处声明写入并入档位空间倍率 x2.00 -> 输出 1920x1088` 且**不得出现** `输出重采样: 1920x1088 -> 960x544`；`chain_extender_<id>.json` 的 `output_width=1920 / output_height=1088 / declared_refine_factor=2.0`；`ffmpeg -i` 成片 `1920x1088`。改参数后必须删 `chain_extender_<id>*` 缓存再跑（旧 blob 是 960 那版）。
+
+### v2.224 离线"参考预设"：让没跑过的档也能回填参数，且绝不动实跑值（2026-12-22）
+
+**为什么改**：60 档里当时只有 23 档有真机预设（预设是**跑过才落盘**），其余档点 ⇩参数 只显示"无预设"、参数栏保持原值。用户要求"补全"。
+
+**怎么补**：纯静态解析 `extender.py` 各档分支里的**字面量赋值**（`ast` 解 `a, b = v1, v2`），只抄分支写死的字段；四条安全阀——① `sampler`/`scheduler` 必须在枚举或哨兵白名单内（`cosine` 因此被正确丢弃）；② 档名声明的步数与抄到的 `steps` 不符则丢 `steps`（Turbo 2nd Pass 4步 / v2.0 3步；手填表条目豁免，因手填是逐行读代码的真值）；③ 缺键就跳过（`writeVals` 逐键写，支持部分预设）；④ **混合行取旋钮子集**——`steps, refine_steps, tile_count, refine_denoise = 8, 4, 4, 0.45` 这类一行里混着非旋钮字段（`tile_count`）的赋值，早先整行被丢弃导致大量档只抄到 shift，现按名字过滤后保留旋钮部分。
+
+**12 档走手填兜底**：这些档的参数写在"条件里不含档名"的共用分支里（`elif _rp_mode in (A, B)`、`if _rp_mode in _lv_spec`），静态匹配拿不到，改为逐行对照源码填真值（每处都标了源码行号）：
+
+| 档 | 手填依据 | 值 |
+|---|---|---|
+| FastH3-Trim | :18508 | 8+4, refine_denoise 0.45 |
+| FastH3 4-step VSA | :18586 | 4+2, 0.45 |
+| 直播带货 01/02/03 | :18697-18733 + :18191 别名 | 12+6, denoise 0.35, x1.5, euler/simple, shift 12/3 |
+| TaoMate HD 2+1 | :19899-19951 | 4+3, 0.45, x2.0, euler/simple |
+| TaoMate HD 8+4 | 同上按档名分叉 | 8+4, 0.45, x2.0, euler/simple |
+| Viggle Remake ×2 | :20198-20226 | 6 步单采, refine 关, euler（scheduler 由 `_viggle_task()` 决定，一档两值故不写） |
+| 长视频 ×5 | :20466-20490（字典查表共用） | 6+2, 0.45, x2.0, euler, `bsai6plus2_high` |
+
+结果：11 档真预设原样保留、**49 档**生成部分参考预设、**60/60 档全覆盖无空白**（其中 8 档是 10/10 全字段、29 档 7-9 项、12 档 ≤6 项，未钉字段按设计回落参数栏）。
+
+**关键约束：合成值不作运行权威**。抽字段会串档（如"BSAI极速二采 (euler beta 4步)"抄到了兄弟档的 `bsai6plus2_high`，因为共用块），若当预设锁进去会把错值钉死。故每条合成记录带 `display_only: true`：
+
+- 后端 `_take()` 锁定分支最前面：`if _prev.get("display_only"): return cur` —— 不改任何实跑行为（合成值只用于回填展示）。
+- 前端副标：`display_only` 时显示 **"·参考"**（而非"·锁定"）。
+- 真机跑过一轮后该档落真预设，`display_only` 消失、自动升级为真锁。
+
+**落盘时机**：`_ff_recipes_load()` 把 `pipeline_recipes.json` 缓存在内存，`_ff_recipe_record()` 用内存副本整份覆盖磁盘，所以**渲染运行中写盘会被逐个 clip 擦掉**，合并必须在该轮结束/进程重启之后。
+
+### v2.223 渲染档参数覆盖三态显式化：面板优先 / 真锁 / 保存才生效（2026-12-22）
+
+**为什么改**：全量审计 60 档发现语义不统一，且锁定档的"参数栏改动已忽略"名不副实——`_take()` 在锁定档里是 `return cur`，而 **`cur` 就是面板值**（只有分支自己赋过值的字段才等于档位常量）。实测约 **23 档"半钉死"**：告警说忽略，实跑却用了面板值（典型漏 `refine_upscale_factor` 的 18/20/21/27/28/30 档，漏 `scheduler/denoise/refine_enable` 的 Live Dub HD / DMAD / Action Combo / 4K Sauce / Dual-Pass 2K / Turbo-v4）。
+
+**新口径（每档必属其一，前端副标直说）**
+
+| 态 | 含义 | 前端副标 | 当前档 |
+|---|---|---|---|
+| `panel` | 面板优先：改了就生效，不用保存 | `·可调` | 第 1 档 Sol-H3 双采（默认）—— 代码注释本就写明"保留用户手动档设置" |
+| `locked` | 真锁：手改一律驳回，按档位常量 → 档位预设 → 上次基线跑 | `·锁定` | 其余官方固定配方档 |
+| `save` | 保存才生效：面板只当草稿，点 💾保存 才按手调跑 | `·需💾保存` | 第 60 档 时序4x放大 |
+
+**改动**
+
+| 位置 | 改动 |
+|---|---|
+| `extender.py` `_take()` 锁定分支 | `return cur` → 真驳回：权威值优先序 ①分支钉死 ②档位预设 ③上次基线，日志逐项打 `key 面板 X 已驳回→实跑 Y (来源)` |
+| `extender.py` | 新增 `_FF_SAVE_GATED_TIERS` + `_ff_tier_mode()`（panel/locked/save），`/h3_extender/pipeline_recipe` 与 `/pipeline_params` 都回 `mode` |
+| `pipeline_tunable.json` | 加入第 1 档（中英双写法）；注释改写为三态说明 |
+| `web/extender.js` | 副标改由 `mode` 驱动；只有 `save` 档在改参数时才提示"未保存"（`panel` 档改了即时生效、`locked` 档改了会被驳回，都不该挂这个提示） |
+
+**会影响出片的地方（务必知道）**：以前靠"漏"生效的手改，现在一律被驳回。比如在 FastH3-Trim 上把 `denoise` 改成 0.6，以前会生效，现在会打印驳回并按档位值跑。真要调这些档，把它们加进 `pipeline_tunable.json`（= 变成 panel 态）即可，不用改代码。
+
+**自检**：`check_pipeline_recipes.py` 新增 8 条 v2.223 断言；`py_compile` / `node --check` / 四项工具自检全部 exit=0。接口实测：`Sol-H3 双采(默认)` → `mode=panel`、`ACC 8+4` → `locked`、第 60 档 → `save`。
+
+### v2.222 第 60 档「时序4x放大」改「保存才生效」——进 tunable 白名单，但手调必须点 💾保存（2026-12-22）
+
+**口径（用户 2026-12-22 拍板）**
+
+- 选本档 = 预设 **1采 6 步 euler/beta denoise 1.0** + **档内 2 步蒸馏时序重绘**（承担"二采"）+ **标量 2.0x**（一采 0.5MP 960×544 → 出片 **1920×1088**）。
+- 参数栏可编辑，但**随手改不生效**；必须点 **💾保存** 存成手调参数，渲染才按手调跑。
+- 点 **↺恢复预设** 清掉手调后，下一次渲染自动回到 6 步 / 2 步 / 2.0x。
+
+**为什么要这样做**：v2.187 的档位覆盖链有两种语义——锁定档"面板改了不生效"（只打告警）、可调档"面板即真值"（不用保存）。用户要的是**第三种：可编辑但必须保存**。直接把本档加进 `pipeline_tunable.json` 会落进"面板即真值"，等于手滑改个 8 步就直接按 8 步跑。
+
+**改动（4 处）**
+
+| 位置 | 改动 |
+|---|---|
+| `pipeline_tunable.json` | `tunable` 加入本档（中文内部值 + 英文全名各一条）；注释写明它是 save-gated 特殊档 |
+| `extender.py` 覆盖链 | 新增 `_save_gated` 标记；`_base` 分支加 `and not _save_gated`（面板草稿不进实跑）；新增 `elif _save_gated` 分支只打印 `v2.222 ⏸ … 面板草稿已忽略: steps 6->8 …` 提示 |
+| `extender.py` 权威配方块（v14.279 EFFECTIVE-RECIPE 之前） | 无保存手调时强制 `steps 6 / euler / beta / denoise 1.0 / shift 12-3 / 工厂二采关 / 2.0x`，差异逐项打印 `v2.222 🔒 …`；有保存手调则打印 `v2.222 💾 按已保存的手调参数跑` 并放行。**无论哪种情况都把预设记录写回权威值**（`widgets=权威值`），避免一次手调把预设刷成手调值 |
+| `web/extender.js` | 回填副标追加 `·需💾保存`；恢复预设副标追加 `·6步/2步` |
+
+**自检**：`tools/check_pipeline_recipes.py` 新增 9 条 v2.222 断言（含预设文件数值 6/euler/beta/2.0x），`py_compile` / `node --check` / `check_pipeline_recipes` / `check_quickbar_enum_sync` / `check_frontend_guard` / `check_plugin_env_defaults` 全部 exit=0；`GET /h3_extender/pipeline_params` 实测 `tunable=true`、preset `6 步 euler/beta factor 2.0`。
+
+**验收要点（真机）**：日志应见 `v2.222 🔒 第60档权威配方`（首次带面板草稿时）或 `v2.222 💾 第60档按已保存的手调参数跑`；`EFFECTIVE-RECIPE … steps=6 sampler=euler scheduler=beta refin=off factor=2.0`；段尾 `声明输出尺寸: … ×2.0 -> 1920x1088`；`video shape=(702, 1088, 1920, 3)` 之后**不再出现** `输出重采样: 1920x1088 -> 960x544`。
+
+### v2.220 第 60 档「时序4x放大」出片被压回 960x544 —— 声明输出必须计入档位空间倍率（2026-12-22）
+
+> ⚠️ **本条只补了「第一处」声明写入，真机仍然 960x544**；另一半在第二处（后写）声明写入，见 **v2.225**。定档验收口径见 `MILESTONES.md` M5 第五节。
+
+**现象（真机 clip1，5090 Laptop 24GB，084 期 MV 工作流）**：时序档全链路其实都对了——`膨胀 294→702 帧`、`Pass-2 整段重绘 2 步 3:12`、`vae.decode (1,24,207,68,120)`、`video shape=(702, 1088, 1920, 3)`、`预览解码 702 → 294 帧`——但紧接着一行 `输出重采样: 1920x1088 -> 960x544 (bicubic, antialias)`，段缓存 manifest 落成 `output_width=960 / declared_refine_factor=1.0`。等于 2.0x 白算。
+
+**根因**：`v14.157 声明输出尺寸` 的倍率是 `refine_upscale_factor if refine_enable else 1.0`。第 60 档按合同**关掉工厂二采**（二采由档位内置的 2 步蒸馏时序重绘承担），于是 `refine_enable=False` → 声明倍率 1.0 → 声明输出 960x544 → 解码后的 1920x1088 被「输出重采样」按 bicubic 压回去。latent 本身是 68x120（2.0x 真实放大，走 TaoMate-RefVSR），没被破坏，只是**导出环节**按错尺寸归一。
+
+**改法（3 处，全部在插件内）**：
+
+| 位置 | 改动 |
+|---|---|
+| 档位分支（`elif _rp_mode == "BSAI 时序4x放大…"`） | 置 `globals()["_FF_TEMPORAL_DECL_SCALE"] = float(_tup.DEFAULTS["spatial_scale"])`（=2.0） |
+| `extend()` 每轮复位 | 与 `_FF_TEMPORAL_FIX_CFG` 一起置 `None`，别的档不继承 2x 声明 |
+| `v14.157` 声明块 | `_decl_lat_f` 取 `max(refine 倍率, _FF_TEMPORAL_DECL_SCALE)`，`_decl_out_f` 与 `_ff_declared_output_px(...)` 都改用它 |
+
+**口径不变**：仍只走**标量倍率**（960x544 → 1920x1088），不注入绝对横版尺寸，竖版 9:16 依旧按比例放大；工厂二采依旧关闭，本档二采仍是「2 步蒸馏时序重绘」。
+
+**自检**：`tools/check_pipeline_recipes.py` 新增 4 条 v2.220 断言（档位置位 / 每轮复位 / `_decl_lat_f` 并入并传参 / 960x544×2.0=1920x1088），全部通过；`check_quickbar_enum_sync` `SYNC OK`、`check_frontend_guard` `GUARD OK`、`check_plugin_env_defaults` 全通过。
+
+**验收要点**：下轮开跑 1 分钟内应看到 `v14.157 声明输出尺寸: 一采 960x544 × 二采 x2.0 -> 1920x1088`，段缓存 `chain_extender_<id>.json` 里 `output_width=1920 / output_height=1088`，预览与成片都是 1920x1088。**换声明尺寸后必须先删该 node id 的段缓存**，否则会复用上一轮 960x544 的预览 blob。
+
+### v2.221 Tela 运行时每日自动更新 —— 跟官方 release 自动同步，装前过 ABI 闸门（2026-12-22）
+
+**来源**：用户要求「设计 Tela 自动更新技术，保持与官方和社区同步最新，每日自动更新」，且既有约束是**所有改动只在插件内部完成、不碰启动器 / 不建计划任务 / 不靠环境变量传口径**。
+
+**新增 `tela_native/updater.py`（约 740 行）**，五段式：探测 → 下载 → 安装 → 闸门 → 清理，外加一个自己排期的 daemon 线程。
+
+| 环节 | 做法 | 为什么 |
+|---|---|---|
+| 探测 | GitHub Releases API（`sfumato-ai/tela`），API 挂掉时读 `releases/latest` 的 302 Location 拿 tag | 不依赖第三方站点，tag 一定能解析出版本 |
+| 变体选择 | `nvidia-smi` 的 `CUDA Version` ≥13.0 → `cu134`，≥12.8 → `cu128` | 本机驱动 13.5，自动选 cu134；老驱动不会装到跑不起来的包 |
+| 下载 | 镜像序列 `hk.gh-proxy` → `ghfast.top` → 直连，aria2c 8 线程；**先比 `size` 再算 SHA-256** | 先比大小是秒级快速失败，462MB 的哈希只有大小对了才算 |
+| 安装 | 解压到 `tela_runtime/.staging/unpack` → 自检 → 移到 `tela-vX.Y.Z-cuNNN` | 半成品永远不在正式目录，`candidate_executables()` 扫不到 |
+| 闸门 | `--version` 解析出版本+ABI，ABI 必须在 (2,4,5)；再用 `latent_worker.py --verify-abi` 校验结构体尺寸 | 0.5.20 那次 `h3.dll→tela.dll` 改名事故就是靠这层挡住；不需要模型，0.37s |
+| 清理 | 保留最近 `keep_versions` 个，**当前在用的那个永不删**；`.staging`/`.quarantine` 超 7 天清掉 | 留上一版用于回滚，其余不占盘 |
+
+**生效方式无需额外开关**：`runtime.py` 每段渲染都重新 `find_executable()`，按目录名版本排序取最高。新版本一旦落到 `tela_runtime`，**下一段渲染自动用上，不用重启 ComfyUI**。
+
+**调度**：插件 `__init__.py` 末尾起一个 `daemon=True` 线程，启动后延迟 `startup_delay_seconds`（默认 180s），之后每 30 分钟醒一次判断「距上次检查是否 ≥ `interval_hours`」。ComfyUI 常开时等价每天一次；长期不开则下次启动补做。检测到 `tela.exe` 进程在跑（正在渲染）就推迟本轮，不在渲染中动磁盘。
+
+**新增 3 个端点**（`server.py`）：
+
+| 端点 | 用途 |
+|---|---|
+| `GET /bsai/tela/update_status` | 只读快照：配置、状态、已装版本、当前运行时、社区对照、上游领先提交数 |
+| `POST /bsai/tela/update_now` | 立即检查（丢线程执行，接口 0.0s 返回） |
+| `POST /bsai/tela/update_config` | 改 `enabled/interval_hours/keep_versions/channel/auto_install` |
+
+**与社区同步的口径**：除官方 release，还记录两个信息性信号——社区插件 `MieMieeeee/ComfyUI-Mie-Tela` 当前适配到哪个 tela 版本（从 release/tag/README 逐级回退解析），以及官方默认分支相对最新 tag 领先多少提交（`compare` API）。**只做对照，绝不采信社区或分叉的二进制**，下载一律走官方 release + 官方 SHA-256。
+
+**两个必须记住的坑**：
+
+1. **aria2c 默认预分配** —— 会把文件提前撑到完整大小，看起来"下完了"其实只有几块，后面的 SHA/大小校验会给出莫名其妙的失败。必须加 `--file-allocation=none`。
+2. **`os.replace` 移动刚解压的目录会 WinError 5（拒绝访问）** —— 刚解压出的 `tela.exe`/`tela.dll` 正被杀软实时扫描占用。短退避重试 2 次后改用 `shutil.move` 的 copytree 兜底（NVMe 上复制 1.2GB 约 1s）。隔离失败也**不能掩盖原始错误**，否则"包不完整"会被报成"拒绝访问"。
+
+**实测（2026-12-22，隔离临时 home，不碰真实运行目录）**：
+
+| 项 | 结果 |
+|---|---|
+| 探测 | v0.5.26，`source=api`，3.4s；CUDA 变体 cu134（0.09s） |
+| 下载 | 485.3 MB / **10.8s**，`size=485257715` 精确匹配，SHA256 `2c7bd3c4…` 通过 |
+| 安装 | **19.1s**（下载 6s + 解压 5s + ABI 闸门 0.37s + 落位 3s） |
+| 落位后 | `find_executable()` 自动选中 `tela-v0.5.26-cu134\bin\tela.exe`，候选排序正确 |
+| prune | 3 个版本留 2，删的是最老的 0.5.10，**当前在用的 0.5.26 保留** |
+| 残留 | `.staging` 空，无半成品 |
+| 端点 | `status` 200；`config` 200 且落盘；非法 `channel`/非 JSON body 均 400；`update_now` 0.0s 返回 |
+| 上游现状 | 官方 tag `v0.5.26`；master 领先 **4 个提交**（`--extend` 无损续接、`--prefix-noise-aug`、量化元数据兜底、CUDA 13.4 CI）；社区适配到 **0.5.25** |
+
+**自检**：`python tools/check_tela_autoupdate.py`（离线，44 项，含"`.staging`/`.quarantine` 半成品不被选中"的回归）。
+
+**回滚**：把 `tela_runtime/auto_update.json` 的 `enabled` 改 false（或 `POST /bsai/tela/update_config`）；要钉回旧版本就删掉新版本目录，`candidate_executables()` 自然回落到次高版本。
+
+---
+### v2.227 新增 `tools/check_seam_guards.py` —— 段间衔接 / 画质五项开跑前硬拦 + 全球社区口径体检（2026-12-22）
+
+> 编号说明：本条原与「第 60 档声明输出倍率」同记 v2.220（两批改动撞号），推送前顺延为 v2.227，内容未改。
+
+**来源**：用户提交的全球社区收敛口径（ComfyUI 官方 Context Windows PR #17425、Geiru Context Suite、H3 Continuity Protection、ComfyUI-Continuity 3.2、comfyui-obvpm-timeline、H3 Anti-Burn LoRA），核心结论是「H3 长视频劣化的根因在交接介质与锚，不在步数/提示词」。本版不改任何渲染参数，只把可静态判定或可从 chain cache 实测的部分做成硬拦，并给出对照结论。
+
+**新增工具**（`tools/check_seam_guards.py`，退出码 0=硬拦全过 / 1=有 FAIL）：
+
+| 闸 | 判据 | 实测（chain_extender_2456，9 段） |
+|---|---|---|
+| G1 段长网格 | 双网格：视频须被 `1,4,4,4,4` 周期覆盖，音频须 `%3==0` | 旧链 seg1~8 落盘 289 ✗（289%3=1，每段余 1/3 音频步，8 段≈67ms）→ 已按 v2.220 修复，下次续渲起落盘 294 |
+| G2 二采单次帧数 | ≤128 帧（社区：192/252 必灰屏） | seg0 294 / seg1~8 311，均超；但 19 号（2 步 lcm / 1920×1088）整段 294 帧实测干净 → 本栈在 2 步口径未复现，列为 WARN |
+| G3 全片放大时序分块 | 社区谓“必须开” | `TEMPORAL_CHUNK_DISABLED=True`（用户指令 2026-12-10）→ GAP，未获指令不改 |
+| G4 插件冲突 | 外部模块是否改写 `MiniMaxH3.extra_conds` / `PackedLayout.__init__` | 8 处（Sol-H3、Apt_Preset、MAINodes、Contex-Loop、Yuan-Tool、MiniMaxH3_Director、MiniMax_H3_Extender、audio-T8）→ WARN；本插件 v14.81 的 payload 守卫是包装而非替换，故非硬失败 |
+| G5 反烧 LoRA | 只挂续接段 `from_clip≥2`，强度 0.5 起 | ✅ 默认 2 / 0.5 |
+
+**G1 的修法（已落码，v2.220）**：旧式 `frame_count = align(tgt + ctx)` 把 17k+5 网格用在**总帧数**上，净输出恒为 `align(288+ctx) − ctx = 289`，而 289%3=1。改为先把**正片**对齐到双网格（`_align_content_grid`：17k+5 且 %3==0，12s → 294，与 clip1 一致），再补 context 并把总帧数抬到 17k+5，多渲染的几帧由 join 侧按 `_ff_trim_override` 裁掉（12s / ctx22：渲染 328、trim 34、净输出 294）。对口型档不覆盖（其音频按 context 重叠样本切分，trim 变了会错位）。`motion_context_disk.CACHE_VERSION` 16→17：旧链段长 289 与新段混拼会累积音画偏移，必须整体失效重渲。
+
+**体检结论（对照 7 种病）**：① PNG 往返致逐段发灰 —— 本栈走 latent 携带，无末帧 PNG 导出，已免疫；④ 接缝 3 帧定格（末帧当 guide）—— 本栈不用像素 guide，v2.215 又把段头锁 EXTRA 收到 2 行留出全重绘余量；⑤ 窗口融合换脸 —— 不用 Context Windows，另用 `planned_out_frames` 白名单排除脚本硬切；⑥ 音频漂移 —— `AUDIO_FEATHER_TICKS=8` 已在，段长网格已按上条修正。**真缺口两条**：② 无干净根锚 + 晚锁（`keystone/swap_step` 全仓库无实现）；③ 无连续保护（统计拉齐），但 `_forward` 已有逐 token timestep 钩子可承载。详见 `docs/H3段间衔接与画质劣化体检报告_20261222.md`。
+
+---
+### v2.219 新增渲染管道「BSAI H3 Temporal Upscaler 4x」—— 段内就地 4 倍时序潜空间放大，24fps 消拖影（2026-12-22）
+
+**来源**：B站教程 BV1WtmozTEMp《彻底消灭 AI 视频高速拖影！同样 24 帧，运动画面却更清晰！MiniMax H3 的 4 倍时序放大技巧》。节点包 `HyRo34/Minimax-H3-Temporal-Latent-Upscaler`（v2.1.0 / 84f4245a），权重 HF `BobMcoy/MinimaxH3_Temporal_Upscaler4x`。
+
+**原理**：H3 的 3D VAE 在时间维压缩 4 倍，快速肢体/刀剑/翻腾/甩镜被平均成拖影残影。本档在**潜空间**把高运动块沿时间轴膨胀（最多 4x），插入的 token 由 De-Smear V2（`DeGhostTemporalBridge`）真正重生成；只对 mask 命中的高运动窗口裁切 → 2 步蒸馏重绘 → 回贴；随后按**标量 2.0x** 做空间放大；解码后按 `hold_map` 取每组首帧，收回**精确的原始 24fps** —— 帧数、时长与不修时完全一致。
+
+**四项工前决策（用户 2026-12-18 拍板，本档严格遵守）**：
+
+1. 时序修复**每段渲染完就地修**（`_sample_h3` 段尾触发），不是成片后整片修；
+2. 空间档位 **2.0x = 1920×1088**：一采画布 **0.5MP(960×544, 16:9, 32px 对齐)**，2.0x 正好 1920×1088（2.857x 方案作废）；
+3. OpenRegenerate 2K Refiner LoRA **不下载**（官方 02 生产档不带它）；
+4. **单独一档、以用户手动参数做底**：一采步数/采样器/调度器一律不覆盖 —— 手动只设一采就跑一采，二采即本档内置的「2 步蒸馏时序重绘」。
+
+**改动（1 个新模块 + 7 处后端 + 6 处前端/自检）**：
+
+1. **新模块 `bsai_h3_temporal_upscale.py`**：`DEFAULTS`（时序权重 `minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors` / `auto_adaptive_4x (1x/2x/3x/4x)` / `spatial_scale=2.0` / 空间 `h3_temporal_models/TaoMate-RefVSR-upsampler.safetensors` / `distilled_2step`+`euler` / `handle_blocks=1`）、`FIRST_PASS_MEGAPIXELS=0.5`、`load_pack()`（复用启动时已导入的包，否则按包名装载）、`preflight()`（开工前把两个权重都解析一遍，缺件当场报错）、`hold_starts()/apply_hold_map()`（4D/5D，尾部 pad 帧直接丢弃）、`apply()`（膨胀 → Crop → Schedule σ → 采样 → Merge → 空间放大 → 音频换回一采原样）。
+2. `extender.py` 七处：`_RENDER_PIPELINE_EN2ZH` 映射、`render_pipeline` 英文枚举 + tooltip、派发链新 `elif`（发 `_FF_TEMPORAL_FIX_CFG`、关时间分块、`_dff_first_mp=0.5`/`_dff_target_mp=2.0`、`refine_enable=False`、`one_shot_single_pass=True`，**不写 steps/sampler/scheduler**）、`_ff_temporal_sample_crop()`（BasicGuider + 空噪声 DisableNoise 口径 + `noise_mask` 只重绘插入 token）、每轮复位、`_sample_h3` 段尾钩子（**在 v1.74b 链几何对齐之前**）+ `out["temporal_hold_map"]`、`_decode_clip_to_av` 与 `join()` 的 hold_map 还原/透传。
+3. `motion_context_disk.py` 六处：`_apply_temporal_hold_map()`、`_append_segment` 用 `len(holds)` 覆写 `frames` + 段描述落 hold_map、`join` 透传、预览解码还原、逐段成片解码三种路径（首段 / 新增 temporal 分支 / 最终解码 N=1 与 N>1 循环）。
+4. 前端 `web/extender.js`：`cycle` / `cycleLabels` / `cycleAliases` / `tints` 四表同序追加（60 档），`OPTIONS` 白名单与 `ALIAS_CANON` 同步。
+5. `tools/check_pipeline_recipes.py`：末位档断言扩到新档 + 新增 18 条 v2.219 断言（后端枚举/映射/派发/模块/钩子/前端四表/白名单）。
+
+**为什么逐段单独解码**：膨胀后的 latent 处在「不均匀时钟」上，两段的膨胀相位不同，latent 级 pair 拼接后的 T 不再是可解码的 2mod5 网格。代价是本档成片解码走逐段解码、接缝不做 pair 校正 —— 换来的是一致性与零帧数漂移。
+
+**自检**：`py_compile` 三文件 OK；`node --check` OK；`check_quickbar_enum_sync.py` → `SYNC OK`（render_pipeline 60/60/57/60）；`check_pipeline_recipes.py` 全绿；`check_frontend_guard.py` → `GUARD OK`；`check_plugin_env_defaults.py` 全通过；离线探针验证 `preflight()` 真机解析两个权重 OK、`hold_starts/apply_hold_map` 5D/4D 行为正确、`sum(holds)` 恒落 17k+5 网格且等于 latent T 反推帧数（73→294 帧 / 124→498 帧实测）。
+
+**已知边界**：`check_refine_no_redraw.py`（4 项）与 `check_one_shot_route_rules.py`（5 项）在**改动前的 HEAD 基线**上同样失败（已用 HEAD 版本源码对照复现），与本次改动无关。
+
+**真机冒烟（同一天补做，抓到 5 个静态检查抓不到的坑，均已修）**：在 8181 上用最小 API 工作流（UNETLoader/CLIPLoader/VAELoader → `BSAIMiniMaxH3Extender` → `CreateVideo`+`SaveVideo`）实跑，逐坑修掉：
+
+1. **`_reuse_loaded_pack()` 把整条链打断**：它遍历整个 `sys.modules` 做 `hasattr(mod,"MiniMaxH3TemporalUpscaler")`，撞上 ComfyUI-SeedVR2 的模块级 `__getattr__` 惰性加载（属性不存在直接 raise）→ 报 `ImportError: _C_flashattention unavailable`。改为**先按 `__file__` 过滤到候选目录、`hasattr` 一律包 try/except**。
+2. **插件只认 LATENT 字典，工厂给的是裸 NestedTensor**：`_video(samples)` 取 `samples["samples"]`，裸 NestedTensor 会走 `NestedTensor.__getitem__("samples")` → `IndexError: too many indices for tensor of dimension 5`。`apply()` 入口统一包一层 `{"samples": ...}`，出口再按调用方原本类型还原。
+3. **2.0x 被链几何对齐压回去**：本档 latent 是 120x68，老链 manifest 记的是别的档留下的 60x34，`v1.74b 链几何对齐` 会 trilinear 把它**压回** 60x34 → 出片还是 960x544，2.0x 白做。钩子里新增「链几何再基准」：几何不一致就把 manifest 的 `geometry` 置空、旧段作废并落盘（这类旧段与本档几何本来就不兼容）。
+4. **`world_len` 口径搞反，Pass-2 被误跳过**：插件的 `world_len` 是**膨胀后**世界长度（full_2x 时 158），不是原始帧数。原先拿它当原始帧数比较，`158<=158` 成立 → 明明膨胀了却打印「全段静态，跳过 Pass-2」，消拖影等于白做。改为**原始帧数恒取 `len(hold_starts)`**（日志同时打 `pack world_len` 备查）。
+5. **`full_span` 被当成「不用画」**：满屏都在膨胀时插件返回 `cropped=False, reason=full_span`，其语义是「不用裁，直接在整段膨胀 latent 上跑蒸馏重绘」。原实现直接跳过，插入 token 只剩 bridge 生成值。补上整段重绘分支（在整段 latent 上取 σ 跑 2 步，不回贴）。
+
+**真机实测证据（本机 4090 / 端口 8181）**：
+
+- 静态段：`latent=(1,24,22,34,60)` → 膨胀 `73→73`（detector 判 Calm）→ 空间 2.0x `latent=(1,24,22,68,120)` → 解码 `1920×1080`，**72 帧 / 3.00s / 24fps**（3.00s=72 帧，与未开本档完全一致）；
+- 强制膨胀段（临时把 `motion_mode` 置 `full_2x` 验证分支，验证后已恢复 `auto_adaptive_4x`）：`原始 73 帧 → 膨胀 158 帧 (2.16x)`，Pass-2 mask 46/47 活跃、`~24,233` tokens → full_span 整段 2 步重绘 52s 完成 → 空间 2.0x `latent=(1,24,47,68,120)` → 解码 `158 帧` → hold_map 还原 `73 帧` → 成片 **72 帧 / 3.00s / 24fps / 1920×1080**；
+- 链几何再基准日志：`老链 60x34 (latent) -> 本档 120x68, 旧段作废(否则 2.0x 会被压回去)`；
+- 自检重跑：四文件 `py_compile` OK、`check_quickbar_enum_sync` → `SYNC OK 60/60/57/60`、`check_pipeline_recipes` 全通过（含 v2.219 段）、`check_frontend_guard` → `GUARD OK`、`check_plugin_env_defaults` 全通过。
+
+**画质验收注意（重要）**：冒烟图用的是**裸加载器**（`UNETLoader`+`CLIPLoader(type=minimax)`+`VAELoader`），出片是花的；**把本档关掉（`render_pipeline_enable=False`）跑同一张图同样花** —— 说明花屏来自这张极简测试图缺 H3 侧该有的加载/解码约定（用户生产工作流里还有 SigmaShift、VSA、attention patch、专用 loader 等），**不是本档引入的**。因此本档的**视觉**验收请用生产工作流（`BSAI_H3_Film_Factory…完美版`）跑，关注三条日志：`开工前校验 OK` → `原始 N 帧 -> 膨胀 M 帧` → `hold_map 还原 24fps`。
+
 ### v2.218 分镜段时长改「段头时间码优先」（子弹时间不再把卡片压成 1.5s）（2026-12-21）
 
 **现象**：一镜到底脚本的段头写成 `[段4]：00:36–00:48 S4 舞池卡座（子弹时间 1）`，段内拍内节拍还会写 `0.9–1.5s` / `2.1–2.6s`。前端解析把这类段落时长取成 **1.5 / 2.6 秒**，卡片时长被压扁，和脚本段头写的 12 秒不一致。
@@ -93,6 +365,28 @@ All notable changes, bilingual. 所有重要版本双语说明。
 **兼容说明**：`shift_audio=8.0`（老工作流值）合法，保持原样（`audio_scale=12/8=1.5`）；要回官方口径就在参数栏改成 `12/3`（`audio_scale=4.0`）。另：该工作流 `render_pipeline` 存的是历史数字 `"2"`，当前档位表按名字匹配，数字值命中不到任何档位 → 整条配方分派被跳过、只吃参数栏原值（本次 6+2/euler/beta 恰好对上），不影响出图，但换档请重选下拉里的名字。
 
 **自检**：新增 `tools/check_shift_nan_gate.py`（16 条：shift=0 必 nan / shift=12 的 6·8 步 β 逐位等于仓库既有记录 / 四道闸门源码在位）**16/16 PASS**；`py_compile` OK；`check_pipeline_recipes.py` / `check_long_video_boundary.py` / `check_pdmd_sigma_schedule.py` / `check_plugin_env_defaults.py` / `check_storyboard_formats.py` / `check_pred_cache_tile_skip.py` 全绿。
+
+### v2.215 段头锁解冻带收进 trim 内 + 越界检查（段首发闷归因）（2026-12-21）
+
+**用户问题**：「v14.240 二采段头锁 … 是否因为这个一采段头锁了后不二采重绘放大，导致出片后段首劣化？」
+
+**代码事实（先纠正误解）**：
+
+1. 一镜到底下，一采段头**不是全锁**。v14.282 起 `noise_mask` 是"凸形渐变"：前 1/3 行 0.15（轻锁，可去噪），其余 0.3→1.0（t²）。所以"锁死不让重绘"不成立。
+2. 二采 v14.240 只锁「mask ≤ 0 的前导行」，本次日志 2 行 ≈ 6.8 帧，落在 `trim_frames` 内。
+3. chain cache 实证：`seg1 frames=311 / trim=22`，落盘 mp4 = 289 帧 = 311−22 —— **成片首帧 = 渲染第 22 帧**，锁区本身不直接进成片。
+
+**但段首劣化是真的，露头在"解冻带"**：6 行锁 ≈ 20.4 帧，裁切线在 22 帧，只差 1.6 帧 ≈ 0.5 行余量。行量化(3.4 帧/行)一抖，解冻带就被裁切刀切在中间，成片段首 0.3~0.7s 仍在"从上一段尾解冻"的过程里。实测 `h3_clip_2242_2`：首帧与前段尾 corr 0.81、第 6 帧才断开；第 8~11 帧 lapvar ≈ 350（段中 ≈1100）；首帧全天 lapvar 279 vs 前段尾 836。这不是"锁死不重绘"，是"解冻过程被留在成片里"。
+
+**改动**：
+
+1. `plugin_env_defaults.json`：`BSAI_H3_HEAD_LOCK_EXTRA` / `BSAI_H3_REFINE_HEAD_LOCK_EXTRA` 由 `0` → `2`。锁 6 行 → 4 行（≈13.6 帧），trim 22 帧里留 **8.4 帧全重绘余量**，成片首帧落在已完全放开重绘的区域。
+2. `extender.py`：新增 `v2.215 段头锁越界检查` —— 每次算完 `_n_head` 就打一行「锁 N 行(≈M 帧) vs trim T 帧 → 余量/越界 X 帧」，越界时用 ⚠️ 明说要收行。以后看日志一眼就知道段首会不会漏。
+3. `tools/check_plugin_env_defaults.py`：EXPECT 增加这两个键 = 2。
+
+**待验**：这是"把解冻带挪出成片"的一次性调整，需要一次真渲对照（同一条 clip2）。若段首变清楚但接缝出现轻微跳变，把两项改回 `1`（锁 5 行，≈17 帧）再做一轮；改回 `0` 即完全退回旧行为。
+
+**自检**：五套全绿（含 EXPECT 的两个新键）；`py_compile` OK。
 
 ### v2.214 一镜到底下所选预设/渲染管道说了算（内置固定配方让位）（2026-12-20）
 

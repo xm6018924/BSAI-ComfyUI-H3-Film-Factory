@@ -702,6 +702,95 @@ D 方案（恢复二采尾帧锚点）被 MD5 逐字节比对证伪：kf 锚点�
 
 ---
 
+## M5 · 2026-12-22 · 时序消拖影进工厂（第 60 档「BSAI H3 Temporal Upscaler 4x」）
+
+> **完美版定档见第五节**（v2.225，当天深夜真机验收 1920×1088）。一~四节是"档位接通"，第五节是"它真跑成了"。
+
+**一句话 / In one line**：以前高速动作（甩镜/翻腾/刀剑/拳脚）被 H3 的 4 倍时间压缩平均成拖影，只能靠加步数硬顶；现在多了一个专门修「时间」而不动「分辨率」的渲染档——潜空间把高运动块沿时间轴膨胀、由时序网络重生成缺失的中间时刻，解码后再按 hold_map 收回精确 24fps，帧数与时长一根都不差。
+Fast motion used to average out into smear/wash because H3's 3D VAE compresses time 4x; a new render tier now repairs *time* (dilate high-motion blocks in latent space, let De-Smear V2 regenerate the missing instants) and returns to exact 24 fps via hold_map, with frame count and duration untouched.
+
+### 一、达成了什么 / What
+
+- 新增第 60 档 `BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)`（中文别名 `BSAI 时序4x放大 (0.5MP→2.0x 消拖影)`），与既有 59 档**定位不重叠**：它不改采样配方、不抢二采，只追加一条「时序—空间」修复链。
+- 一采 **0.5MP 面积目标**（960×544 @16:9，32px 对齐）→ **标量 2.0x** = 1920×1088；画布朝向完全沿用用户设置（不注入绝对横版尺寸）。
+- 步数/采样器/调度器**全部沿用用户手调参数**：手动只设一采就跑一采，二采由本档内置的「2 步蒸馏窗口重绘」承担，工厂自己的二采自动关闭。
+
+### 二、靠什么做到 / How
+
+- 新桥接模块 `bsai_h3_temporal_upscale.py`：`apply()` = 时序膨胀（`MiniMaxH3TemporalUpscaler` + `auto_adaptive_4x`）→ `CropMotionWindow`（`handle_blocks=1`）→ `UpscaleSchedule(distilled_2step)` → 窗口采样（BasicGuider + 空噪声 + 只重绘 mask 命中的插入 token）→ `MergeMotionWindow` 回贴 → 标量 2.0x 空间放大（TaoMate-RefVSR）→ 音频换回一采原样。
+- `hold_map` 一路下传：段描述落 `temporal_hold_map`，所有 VAE 解码点（段内预览 / 成片解码 / 逐段成片 / 最终解码 N=1 与 N>1）解完取每组首帧 → 精确回到原始 24fps；`frames` 用 `len(holds)` 覆写，时长/帧数逻辑零改动。
+- 位置约束：钩子插在 `_sample_h3` 段尾、**v1.74b 链几何对齐之前**——先修时序再对齐几何，否则 0.5MP latent 会被链几何拉成 2x、破坏 token 预算前提。
+- 膨胀段**不做 latent 级 pair 拼接**：两段膨胀相位不同、拼起来的 T 不在 2mod5 网格上，故成片走逐段解码（代价：接缝不做 pair 校正）。
+
+### 三、怎么验证 / Verify
+
+```
+python -m py_compile extender.py motion_context_disk.py bsai_h3_temporal_upscale.py
+node --check <web/extender.js 拷成 .mjs>
+python tools/check_quickbar_enum_sync.py     # SYNC OK，render_pipeline 60/60/57/60
+python tools/check_pipeline_recipes.py       # 含 18 条 v2.219 断言
+python tools/check_frontend_guard.py         # GUARD OK
+python tools/check_plugin_env_defaults.py    # 口径表零外部注入
+```
+
+离线探针另验证：`preflight()` 真机解析两个权重通过；`sum(holds)` 恒落 17k+5 网格并与 latent T 反推帧数一致（73→294 帧、124→498 帧）。
+
+**注意**：`check_refine_no_redraw.py`（4 项）与 `check_one_shot_route_rules.py`（5 项）在改动前的 HEAD 基线上同样失败（已用 HEAD 源码对照复现），与本档无关，属既有未修项。
+
+### 四、怎么回退 / Roll back
+
+`render_pipeline` 选回任意既有档即可（本档不写 `pipeline_recipes.json`，无配方残留）；彻底卸载则删 `bsai_h3_temporal_upscale.py`、`git checkout -- extender.py motion_context_disk.py web/extender.js tools/check_pipeline_recipes.py`，再移除 `custom_nodes/Minimax-H3-Temporal-Latent-Upscaler` 与两个权重目录。
+
+### 五、完美版定档 · v2.225 真机验收 1920×1088（2026-12-22 当晚）
+
+> 上面一~四节写的是"档位接通"那天；这一节记**它真正跑成完美出片**的那天 —— 中间隔了三个人为坑，每个都让成片悄悄降级却只字不报。
+
+#### 5.1 工前四件事（用户拍板，此后不得漂移）
+
+| 决策 | 定为 | 为什么 |
+|---|---|---|
+| 修复时机 | **每段渲完就地修** | 成片后整片修要把 11 段 latent 拼回一条链，膨胀相位不同（每段独立 hold 相位），拼起来 T 不在 `2mod5` 网格上 |
+| 空间档位 | **2.0x = 1920×1088**，一采 0.5MP(960×544) | 0.5 × 2.0 = 1.0 ≈ 1080p 像素量；一采再高则时序膨胀的 token 预算爆 24GB |
+| OpenRegenerate 2K Refiner LoRA | **不装** | 非必须：本档二采由内置 2 步蒸馏窗口重绘承担，再加 Refiner 会二次重绘并把时序修好的中间帧又抹平 |
+| 挂钩底裤 | **单独一档，以手动参数为底** | 不继承任何既有档的一采步数/调度；手动只设一采就跑一采，手动含一采+二采就按二采 |
+
+#### 5.2 三个坑（都表现为"看起来跑了、其实降级了"）
+
+1. **声明倍率漏了一处（v2.220 → v2.225）**：`extend()` 里有两处写 `manifest["output_width/height/declared_refine_factor"]`。第一处补了「档位空间倍率并入」，**第二处（后写、渲染前）没补** —— 本档工厂二采关闭 → 倍率 1.0 → 把 1920×1088 覆盖回 960×544，解码端 `_decode_single_clip_to_blob` 就照 manifest 做 bicubic 下采样。日志特征极好认：`v14.157 声明输出尺寸 ... -> 1920x1088` 之后紧跟 `输出重采样: 1920x1088 -> 960x544`。**根治**：两处同口径 + 三条自检断言（写入处 ≥2、每处都必须出现 `_FF_TEMPORAL_DECL_SCALE`、第二处必须带诊断日志）。
+2. **面板手改空转（v2.222 / v2.223）**：60 档里"锁定档"旧写法是 `return cur`，而 `cur` 就是面板值 —— 告警说"已忽略"，实跑却用了面板值（全量审计约 23 档"半钉死"）。**根治**：参数覆盖三态显式化 —— `panel`（改了即生效）/ `locked`（真驳回，权威序 ①分支常量 ②档位预设 ③上次基线）/ `save`（本档：必须点 💾保存 才生效，`↺恢复预设` 回默认 6+2+2.0x），前端副标直说 `·可调 / ·锁定 / ·需💾保存`。
+3. **没跑过的档等于没预设（v2.224）**：预设是"真机跑过才落盘"，60 档里只有 23 档有 → 切档后参数栏一片空白。**根治**：静态解析各档分支字面量离线预生成 **49 档参考预设**（11 档真预设原样保留），60/60 全覆盖；全部带 `display_only`，只做回填展示、**不作运行权威**（防止抽错的 scheduler 被锁成实跑值），真机跑一轮即被实跑值覆盖升级为真锁。
+
+#### 5.3 真机一次跑片的实测账（084 期 MV，5090 Laptop 24GB，clip1）
+
+```
+一采   6 步 euler/beta denoise 1.0 @960x544   首步 109s(含权重换页) → 稳态 27s/步，6 步 ~5min
+膨胀   latent (1,24,87,34,60) → (1,24,207,34,60)   294 帧 → 702 帧，平均 2.39x
+       per-block dilations=[1,4,3,3,1,1,4,2,4,1,4,1,3,1,1,2,4,4]  hold 起点 [17,102,170,204,255]
+Pass-2 2 步蒸馏窗口重绘   167/207 token 命中  ~106,740 AV token  2min24s
+空间   标量 2.0x → latent (1,24,207,68,120)   解码 video shape=(702,1088,1920,3)   VAE 186s
+收尾   hold_map 702 → 294 帧（精确 24fps）→ 成片 1920x1088 / 24fps / 12.25s / 36.5MB
+       ★ 全程 0 次「输出重采样」，即没有任何一次把像素压回去
+```
+
+单段约 **13 分钟**（一采 5 + 膨胀 2.4 + Pass-2 2.4 + 解码/编码 3），11 段约 2.4 小时。显存：满血 base DiT 19.5GB 装不进 `19.6−4.0=15.6GB` 预算 → 自动退 DynamicVRAM 逐层流式（reserve 降到 2.5GB、watermark 16.1GB），全程未 OOM。
+
+#### 5.4 验收三条判据（以后回归只看这三行）
+
+1. 日志出现 `v2.225 第二处声明写入并入档位空间倍率 x2.00 -> 输出 1920x1088`，且**不得**出现 `输出重采样: 1920x1088 -> 960x544`
+2. `chain_extender_<id>.json` 的 `output_width=1920 / output_height=1088 / declared_refine_factor=2.0`
+3. `ffmpeg -i` 成片 `1920x1088, 24 fps`，且 `Duration` 与原歌段时间码一致（帧数不增不减）
+
+改任何参数后必须删 `chain_extender_<id>*` 再跑（旧 blob 是降级那版，不删会继续复用）。
+
+#### 5.5 边界（别指望它干的事）
+
+- 膨胀段**不做 latent 级 pair 拼接**，成片走逐段解码 → 段间接缝不做 pair 校正
+- 静态块按 1x 直通、0 额外 NFE；只有被判为高运动的块才吃 4 倍时间预算
+- 时序修的是"运动被平均成拖影"，修不了"模型没生成过的东西"；一采步数低于蒸馏契约（6 步）时糊是采样问题，不是本档能救的
+- 本档**不写** `pipeline_recipes.json` 的采样配方；它接管的是画布（0.5MP）、空间倍率（2.0x）与二采归属，采样旋钮仍归手动参数
+
+---
+
 ## M4 · 2026-12-18 · 长视频 5 种续接（跨段边界从「一种」变「五种」）
 
 **一句话 / In one line**：以前段与段之间只有「继承上一段尾 latent」这一种接法，现在边界变成可选的 5 种策略——切场整链复位、换机位只给引导、对白锁音画、无痕时画面锁死只羽化音频。

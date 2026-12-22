@@ -1,4 +1,9 @@
 {
- "_comment": "只有这里明确列出的渲染管线档才允许参数栏覆盖档位常量（可调）。默认空 = 全部档位锁定，参数栏改了也不生效。加档时填档位全名，中英文任一写法都认，例如 \"Sol-H3 Self-Lift Dual-Pass (default)\"。",
- "tunable": []
+ "_comment": "v2.223 三态口径：① 列在 tunable 里 = 「面板优先」档，参数栏改了就生效、不用保存；② 没列出 = 「真锁」档，手改一律驳回、按档位常量/预设跑；③ 第 60 档「时序4x放大」= 「保存才生效」(save-gated)，列在这里只为让参数栏可编辑，实跑要求点 💾保存。加档时填档位全名，中英文任一写法都认，例如 \"Sol-H3 Self-Lift Dual-Pass (default)\"。",
+ "tunable": [
+  "Sol-H3 Self-Lift 双采 (默认)",
+  "Sol-H3 Self-Lift Dual-Pass (default)",
+  "BSAI 时序4x放大 (0.5MP→2.0x 消拖影)",
+  "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)"
+ ]
 }

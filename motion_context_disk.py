@@ -78,7 +78,13 @@ PREVIEW_AUDIO_MODE = "pcm_single_aac_gain_chain_v3_entry_ramp"
 # v14.276: 16 = 一镜到底·2K双采改单次采样(v14.276), 二采几何从 x2.0(1920x1088)
 # 变成 token 预算内的 x1.39(1312x736)。旧 15 链缓存的空间几何与之不符, 续渲会
 # 直接报 "latent geometry changed" 断链, 必须整体失效重渲一次。
-CACHE_VERSION = 16
+CACHE_VERSION = 18
+# v2.221: 18 = 段头 trim 只等于 context(22), 网格补齐帧改成从**尾部**截掉(manifest
+# out_frames = 正片帧数)。17 链是把 22 帧 context + 12 帧真实内容一起从头部裁掉,
+# 成片整体前移 12 帧(0.5s)、段首落在解冻带里 ⇒ 与 18 链混拼会错位, 必须重渲。
+# v2.220: 17 = 段内正片帧数改成"双网格对齐(17k+5 且 %3==0)", 续接段渲染帧数与
+# trim 都变了(12s/ctx22: 311/22 → 328/34, 净输出 289 → 294)。旧 16 链的段长
+# 289 是 6 步音频网格外(289%3=1), 与新段混拼会音画累积偏移 → 整体失效重渲。
 PREVIEW_ROTATION_SLOTS = 3
 
 
@@ -678,6 +684,39 @@ def _load_segment_video_native(data_path, desc):
     return video, True
 
 
+def _apply_temporal_hold_map(video, desc, tag=""):
+    """v2.219: 「BSAI 时序4x放大」档 —— 把膨胀时钟的解码结果收回原始 24fps。
+
+    本档的链上 latent 处在一个被沿时间轴膨胀过的时钟上(高运动块插入过生成 token),
+    VAE 解码出来的是**膨胀帧数**; 段描述里的 temporal_hold_map 给出每组原始帧对应
+    多少个膨胀帧, 取每组首帧即回到与不修时**完全一致**的原始帧序列(24fps 精确)。
+    凡是拿段 latent 直接 vae.decode 的地方都必须过这一层。
+    """
+    if not desc:
+        return video
+    hold = desc.get("temporal_hold_map")
+    if not hold or video is None:
+        return video
+    try:
+        try:
+            from . import bsai_h3_temporal_upscale as _tup
+        except Exception:
+            import bsai_h3_temporal_upscale as _tup  # type: ignore
+    except Exception as _tup_imp:
+        print(f"[H3 Disk Cache] 时序还原跳过(模块缺失): {_tup_imp}")
+        return video
+    try:
+        _n0 = int(video.shape[0]) if video.dim() == 4 else int(video.shape[2])
+        out = _tup.apply_hold_map(video, hold, tag=tag)
+        _n1 = int(out.shape[0]) if out.dim() == 4 else int(out.shape[2])
+        if _n1 != _n0:
+            print(f"[H3 Disk Cache] v2.219 {tag or '时序还原'}: {_n0} → {_n1} 帧 (原始 24fps)")
+        return out
+    except Exception as e:
+        print(f"[H3 Disk Cache] v2.219 时序还原失败({tag}): {e}")
+        return video
+
+
 def _chain_pixel_hw(segments, geometry=None):
     """链上解码像素尺寸 (h, w) = 非回退段的 latent 几何 × 16(VAE 空间倍率)。"""
     for s in segments:
@@ -738,7 +777,7 @@ def _load_segment_audio(data_path, desc):
 
 
 def _append_segment(data_path, latent, index, trim_frames, validated, manifest,
-                    decode_native_hw=None):
+                    decode_native_hw=None, temporal_hold_map=None, out_frames=None):
     video, audio = _streams_from_latent(latent, "samples")
     _validate_batch_one(video, audio)
     if manifest.get("geometry") is not None:
@@ -746,6 +785,27 @@ def _append_segment(data_path, latent, index, trim_frames, validated, manifest,
 
     trim = int(trim_frames)
     frames = _frames_from_video_t(int(video.shape[2]))
+    # v2.219: 「BSAI 时序4x放大」档 —— 链上 latent 处在**膨胀时钟**上(高运动块被
+    # 沿时间轴拉长过), 段的真实帧数 = hold_map 的 holds 数, 不是 latent T 推算值。
+    # 这里把 frames 改回原始口径, 并把 hold_map 落到段描述里, 让所有 VAE 解码点
+    # 解完按 hold_map 取首帧收回精确 24fps(时长/帧数与本档无关的既有逻辑全部不变)。
+    _thm = None
+    if temporal_hold_map:
+        try:
+            _thm_data = json.loads(temporal_hold_map) if isinstance(temporal_hold_map, str) else temporal_hold_map
+            _thm_holds = [max(1, int(h)) for h in ((_thm_data or {}).get("holds") or [])]
+            if _thm_holds and int(sum(_thm_holds)) == int(frames):
+                _thm = json.dumps({"holds": _thm_holds, "world_len": len(_thm_holds),
+                                   "dilated_frames": int(sum(_thm_holds))})
+                frames = int(len(_thm_holds))
+                print(f"[H3 Disk Cache] clip {index + 1} 时序膨胀段: latent T 对应 "
+                      f"{int(sum(_thm_holds))} 帧 → 原始 {frames} 帧 (解码按 hold_map 还原)")
+            else:
+                print(f"[H3 Disk Cache] ⚠️ clip {index + 1} hold_map 膨胀帧 "
+                      f"{int(sum(_thm_holds)) if _thm_holds else 0} != latent 帧 {int(frames)}, "
+                      f"忽略 hold_map(按膨胀帧出图)")
+        except Exception as _thm_e:
+            print(f"[H3 Disk Cache] ⚠️ clip {index + 1} hold_map 解析失败: {_thm_e}")
     if index == 0:
         trim = 0
     else:
@@ -775,6 +835,15 @@ def _append_segment(data_path, latent, index, trim_frames, validated, manifest,
         "audio": audio_spec,
         "segment_end": segment_end,
     }
+    # v2.221: 成片帧数(正片口径)。渲染帧数里有几帧是为了凑 17k+5 网格多渲的,
+    # 解码时按 out_frames 从尾部截掉; trim 仍只等于段头 context 帧数。
+    try:
+        if out_frames:
+            _of = int(out_frames)
+            if 0 < _of < int(frames):
+                desc["out_frames"] = _of
+    except Exception:
+        pass
     # v14.250: 二采 OOM/塌陷回退段 —— 链上存的是「一采 latent 插值放大」, 不是采样
     # 产物; 解码时必须先缩回一采几何, 否则链几何直解码 = 16px 周期马赛克玻璃条纹。
     try:
@@ -785,6 +854,8 @@ def _append_segment(data_path, latent, index, trim_frames, validated, manifest,
                 print(f"[H3 Disk Cache] clip {index + 1} 记录一采解码几何 {_nw}x{_nh}")
     except Exception:
         pass
+    if _thm:
+        desc["temporal_hold_map"] = _thm
     return desc, _geometry(video, audio)
 
 
@@ -1296,6 +1367,8 @@ class MiniMaxH3MotionContextDiskJoin:
         previous_cache=None,
         unique_id=None,
         decode_native_hw=None,
+        temporal_hold_map=None,
+        out_frames=None,
     ):
         data_path, manifest_path, manifest, mode, stop, index = _effective_state(
             previous_cache, run_mode, fps, unique_id
@@ -1367,6 +1440,8 @@ class MiniMaxH3MotionContextDiskJoin:
                 validated=bool(validated),
                 manifest=manifest,
                 decode_native_hw=decode_native_hw,
+                temporal_hold_map=temporal_hold_map,
+                out_frames=out_frames,
             )
             segments = [dict(x) for x in manifest.get("segments", [])] + [desc]
             manifest = dict(manifest)
@@ -3603,6 +3678,9 @@ def _decode_single_clip_to_blob(
     if video.ndim == 5:
         video = video.reshape(-1, video.shape[-3], video.shape[-2], video.shape[-1])
     print(f"[H3 Extender]   step 2 done: video shape={tuple(video.shape)}")
+    # v2.219: 时序4x档 —— 段 latent 在膨胀时钟上, 先按 hold_map 收回原始 24fps
+    # 帧序列(必须在 trim 重叠裁剪之前: trim 是原始帧口径)。
+    video = _apply_temporal_hold_map(video, curr, tag=f"clip{i + 1} 预览解码")
     _t66_mark("VAE decode")
 
     # Trim leading context overlap (clip 2+)
@@ -4364,6 +4442,8 @@ def _render_one_final_segment(
             video = video.reshape(
                 -1, video.shape[-3], video.shape[-2], video.shape[-1]
             )
+        # v2.219: 时序4x档 —— 解码在膨胀时钟上, 先收回原始 24fps 再校验帧数
+        video = _apply_temporal_hold_map(video, curr, tag=f"clip{i + 1} 成片解码")
         expected = int(curr["frames"])
         if int(video.shape[0]) != expected:
             raise RuntimeError(
@@ -4424,6 +4504,42 @@ def _render_one_final_segment(
                         video[_s:_s + 16], target[0], target[1]
                     )
                 video = _out
+        audio = _decode_single_audio(data_path, curr, audio_vae, fps)
+        if progress is not None:
+            progress.advance()
+        if trim > 0 and audio is not None and int(audio.get("sample_rate", 0) or 0) > 0:
+            sr = int(audio["sample_rate"])
+            drop = int(round(float(trim) / float(fps) * sr))
+            keep = int(round(float(video.shape[0]) / float(fps) * sr))
+            wave = audio["waveform"]
+            if int(wave.shape[-1]) > drop:
+                audio = dict(audio)
+                audio["waveform"] = wave[..., drop:drop + keep]
+        return video, audio, 0
+
+    # v2.219: 「BSAI 时序4x放大」档 —— 段 latent 处在**膨胀时钟**上, 无法与邻段做
+    # latent 级 pair 拼接(两段的膨胀时钟不是同一相位, 拼接后的 T 也不再是可解码网格)。
+    # 因此与二采回退段同一策略: 逐段单独解码 → 按 hold_map 收回原始 24fps →
+    # 丢掉重叠 trim 帧 → 顺序写出(接缝不做 pair 校正, seam_shift=0)。
+    if curr.get("temporal_hold_map") or prev.get("temporal_hold_map"):
+        v = _load_segment_video(data_path, curr)
+        video = vae.decode(v)
+        if progress is not None:
+            progress.advance()
+        if video.ndim == 5:
+            video = video.reshape(
+                -1, video.shape[-3], video.shape[-2], video.shape[-1]
+            )
+        video = _apply_temporal_hold_map(video, curr, tag=f"clip{i + 1} 成片解码")
+        expected = int(curr["frames"])
+        if int(video.shape[0]) != expected:
+            raise RuntimeError(
+                f"H3 progressive preview: clip {i + 1} decoded {video.shape[0]}, "
+                f"expected {expected}."
+            )
+        trim = int(curr.get("trim_frames", 0) or 0)
+        if trim > 0:
+            video = video[trim:]
         audio = _decode_single_audio(data_path, curr, audio_vae, fps)
         if progress is not None:
             progress.advance()
@@ -5846,6 +5962,8 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                 progress.advance()
                 if decoded.ndim == 5:
                     decoded = decoded.reshape(-1, decoded.shape[-3], decoded.shape[-2], decoded.shape[-1])
+                # v2.219: 时序4x档 —— 膨胀时钟解码后先收回原始 24fps, 再校验帧数
+                decoded = _apply_temporal_hold_map(decoded, segments[0], tag="clip1 成片解码")
                 expected0 = int(segments[0]["frames"])
                 if int(decoded.shape[0]) != expected0:
                     raise RuntimeError(
@@ -5870,9 +5988,14 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                     # v14.250: 二采回退段的 latent 只是「一采 latent 插值放大」,
                     # 按链几何直解码会得到 16px 周期的马赛克玻璃条纹。这类段改走
                     # 逐段单独解码(先缩回一采几何), 再像素放大到链上尺寸。
+                    # v2.219: 时序4x档的段 latent 在膨胀时钟上 —— 与 _curr_native
+                    # 同一策略: 逐段单独解码 → hold_map 收回原始 24fps → 丢 trim 帧。
+                    # latent 级 pair 拼接(下面 _build_pair_video)对膨胀时钟不成立。
                     _curr_native = bool(curr_desc.get("decode_native_hw"))
+                    _curr_temporal = bool(curr_desc.get("temporal_hold_map")) or bool(
+                        prev_desc.get("temporal_hold_map"))
 
-                    if int(curr_desc.get("trim_frames", 0)) == 0 or _curr_native:
+                    if int(curr_desc.get("trim_frames", 0)) == 0 or _curr_native or _curr_temporal:
                         # trim=0: clip 首尾相接、无重叠裁剪。H3 video latent
                         # 直接拼接会破坏 2mod5 时间网格（合并 T 无法被 VAE
                         # 解码），因此逐段单独解码并顺序写入；进度计数与
@@ -5883,6 +6006,7 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                             dec_p = vae.decode(pv)
                             if dec_p.ndim == 5:
                                 dec_p = dec_p.reshape(-1, dec_p.shape[-3], dec_p.shape[-2], dec_p.shape[-1])
+                            dec_p = _apply_temporal_hold_map(dec_p, prev_desc, tag=f"clip{i} 成片解码")
                             exp_p = int(prev_desc["frames"])
                             if int(dec_p.shape[0]) != exp_p:
                                 raise RuntimeError(
@@ -5902,12 +6026,13 @@ class MiniMaxH3MotionContextDiskFinalDecode:
                         progress.advance()
                         if dec_c.ndim == 5:
                             dec_c = dec_c.reshape(-1, dec_c.shape[-3], dec_c.shape[-2], dec_c.shape[-1])
+                        dec_c = _apply_temporal_hold_map(dec_c, curr_desc, tag=f"clip{i + 1} 成片解码")
                         exp_c = int(curr_desc["frames"])
                         if int(dec_c.shape[0]) != exp_c:
                             raise RuntimeError(
                                 f"Disk Final Decode: VAE returned {dec_c.shape[0]}, expected {exp_c}."
                             )
-                        if _curr_native:
+                        if _curr_native or _curr_temporal:
                             _trim_c = int(curr_desc.get("trim_frames", 0) or 0)
                             if _trim_c > 0:
                                 dec_c = dec_c[_trim_c:]

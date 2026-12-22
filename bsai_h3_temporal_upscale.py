@@ -1,0 +1,556 @@
+"""BSAI H3 时序放大档内核（Temporal Upscaler 4x）—— 电影工厂内置桥。
+
+对应渲染管道档：`BSAI H3_Temporal_Upscaler_4x`
+
+原理（MiniMax H3 的 3D VAE 在时间维压缩 4 倍，快速肢体/刀剑/翻腾/甩镜会被
+平均成拖影与残影）：
+  ① 把一采 latent 的**高运动段**沿时间轴膨胀（最多 4x），插入的 token 由
+     De-Smear V2 时序重采样网络（DeGhostTemporalBridge）真正生成，静态段
+     保持 1x 直通（noise_mask=0，Pass-2 自动 0 步）；
+  ② 只对 mask 命中的高运动窗口做局部裁切重绘（Crop → 2 步蒸馏采样 → Merge），
+     避免整段重绘的 token 爆炸；
+  ③ 可选的空间档位按**标量倍率**在 latent 上放大（不改用户画布朝向）；
+  ④ 解码后按 hold_map 还原回精确的原始 24fps 帧序列（时长/帧数不变）。
+
+本模块只做「段内就地修」：每段采样完成后立刻在处理链内修复，不落地成片再整片修。
+对外只暴露三个入口：
+  - `apply(...)`        段尾就地修复（膨胀 → 裁切重绘 → 空间放大）
+  - `apply_hold_map()`  任一 VAE 解码点把膨胀时钟收回原始 24fps
+  - `available()`       本机是否装好了时序放大节点包
+
+依赖：custom_nodes/Minimax-H3-Temporal-Latent-Upscaler（可选安装，缺失时由
+渲染档在开工前直接报错，不做静默降级）。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import os
+import sys
+
+LOG = logging.getLogger("BSAI.H3.TemporalUpscale")
+
+# ---------------------------------------------------------------- 档位默认值
+# 全部为「插件内部代码默认值」，不读启动脚本、不读环境变量（口径只由插件自身提供）。
+DEFAULTS = {
+    # 时序重采样权重：V2 De-Smear（659MiB，含 DeGhostTemporalBridge）
+    "checkpoint": "minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors",
+    # 运动模式：按块自适应 1x/2x/3x/4x，平均膨胀上限 2.40（教程 02 生产档同款）
+    "motion_mode": "auto_adaptive_4x (1x/2x/3x/4x)",
+    # 空间档位：纯标量倍率。0.5MP(960x544) 一采 → 2.0x = 1920x1088
+    "spatial_scale": 2.0,
+    # 空间放大器：TaoMate-RefVSR（必须显式写名，auto 会挑到 LBH 3D conv）
+    "spatial_checkpoint": "h3_temporal_models/TaoMate-RefVSR-upsampler.safetensors",
+    # Pass-2 蒸馏调度（教程 02 生产档：distilled_2step = [0.80, 0.42, 0.0]）
+    "pass2_scheduler": "distilled_2step",
+    "pass2_sampler": "euler",
+    # 裁切窗口左右各带 1 个完整块作为过渡手柄（教程 02 同款）
+    "handle_blocks": 1,
+    # 空间放大后不做额外重绘（0 步），仅按教程 03 的轻度锐化补偿
+    "latent_sharpen": 0.0,
+    # 每段 Pass-2 重绘消耗的额外 NFE（仅用于日志口径）
+    "pass2_steps": 2,
+}
+
+# 一采画布（面积目标，沿用用户画布比例 —— 不做绝对横版注入）
+FIRST_PASS_MEGAPIXELS = 0.5
+
+_PACK_DIR_CANDIDATES = ("Minimax-H3-Temporal-Latent-Upscaler",)
+_PACK_MODNAME = "bsai_h3_temporal_pack"
+_PACK = None
+_PACK_ERR = None
+
+
+# ---------------------------------------------------------------- 节点包装载
+def _candidate_dirs():
+    """枚举时序放大节点包可能所在目录（junction / 符号链接都能命中）。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    roots = []
+    try:
+        import folder_paths  # noqa: WPS433 (运行时才可用)
+
+        for p in folder_paths.get_folder_paths("custom_nodes") or []:
+            roots.append(p)
+    except Exception:
+        pass
+    roots.append(os.path.dirname(here))  # 与本插件同级的 custom_nodes
+    out = []
+    for root in roots:
+        for name in _PACK_DIR_CANDIDATES:
+            d = os.path.join(root, name)
+            if os.path.isfile(os.path.join(d, "__init__.py")) and d not in out:
+                out.append(d)
+    return out
+
+
+def _reuse_loaded_pack():
+    """启动时 ComfyUI 可能已经导入过该包（名字随目录名而定），优先复用。
+
+    注意（v2.219 真渲踩坑）：这里遍历的是**整个** sys.modules，其中有些节点包
+    （如 ComfyUI-SeedVR2_VideoUpscaler）用模块级 __getattr__ 做惰性加载，一旦
+    属性不存在就 raise ImportError。所以必须 ① 先按 __file__ 过滤到候选目录、
+    ② hasattr 一律包在 try/except 里 —— 否则只是"找一下自己有没有装"就会把
+    整条渲染链打断（报 `ImportError: _C_flashattention unavailable`）。
+    """
+    dirs = set(os.path.normcase(d) for d in _candidate_dirs())
+    for name, mod in list(sys.modules.items()):
+        try:
+            if mod is None:
+                continue
+            f = getattr(mod, "__file__", None)
+            if not f:
+                continue
+            if os.path.normcase(os.path.dirname(os.path.abspath(f))) not in dirs:
+                continue
+            if not hasattr(mod, "MiniMaxH3TemporalUpscaler"):
+                continue
+        except Exception:
+            continue
+        return mod
+    return None
+
+
+def load_pack(force: bool = False):
+    """装载时序放大节点包（幂等，失败缓存原因）。返回模块或 None。"""
+    global _PACK, _PACK_ERR
+    if _PACK is not None and not force:
+        return _PACK
+    if _PACK_ERR is not None and not force:
+        return None
+    mod = _reuse_loaded_pack()
+    if mod is not None:
+        _PACK = mod
+        return _PACK
+    for d in _candidate_dirs():
+        try:
+            spec = importlib.util.spec_from_file_location(
+                _PACK_MODNAME,
+                os.path.join(d, "__init__.py"),
+                submodule_search_locations=[d],
+            )
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[_PACK_MODNAME] = mod
+            spec.loader.exec_module(mod)
+            if not hasattr(mod, "MiniMaxH3TemporalUpscaler"):
+                raise RuntimeError("已加载但缺少 MiniMaxH3TemporalUpscaler")
+            _PACK = mod
+            LOG.info("[Temporal4x] 时序放大节点包已装载: %s", d)
+            return _PACK
+        except Exception as e:  # pragma: no cover - 依赖本机环境
+            sys.modules.pop(_PACK_MODNAME, None)
+            _PACK_ERR = f"{d}: {type(e).__name__}: {e}"
+            LOG.warning("[Temporal4x] 装载失败 %s", _PACK_ERR)
+    if _PACK_ERR is None:
+        _PACK_ERR = "未找到 custom_nodes/Minimax-H3-Temporal-Latent-Upscaler"
+    return None
+
+
+def available() -> bool:
+    return load_pack() is not None
+
+
+def unavailable_reason() -> str:
+    load_pack()
+    return _PACK_ERR or ""
+
+
+def preflight():
+    """开工前校验：节点包 + 时序权重 + 空间放大器都能真正解析到文件。
+
+    返回 (ok, reason)。渲染档在派发时先调本函数 —— 缺件就当场报错，
+    绝不让一次几十段的长跑在段尾才失败（也不做静默降级）。
+    """
+    pack = load_pack()
+    if pack is None:
+        return False, "缺少节点包 custom_nodes/Minimax-H3-Temporal-Latent-Upscaler: " + (unavailable_reason() or "")
+    try:
+        t_path = pack._resolve_folder_file(pack.TEMPORAL_MODELS, DEFAULTS["checkpoint"])
+    except Exception as e:
+        return False, (f"时序权重解析失败 models/{pack.TEMPORAL_MODELS}/"
+                       f"{DEFAULTS['checkpoint']}: {type(e).__name__}: {e}")
+    if not t_path or not os.path.isfile(t_path):
+        return False, f"时序权重不存在: {t_path}"
+    try:
+        s_path, s_name = pack._resolve_spatial_checkpoint(DEFAULTS["spatial_checkpoint"])
+    except Exception as e:
+        return False, (f"空间放大器解析失败 models/latent_upscale_models/"
+                       f"{DEFAULTS['spatial_checkpoint']}: {type(e).__name__}: {e}")
+    if not s_path or not os.path.isfile(s_path):
+        return False, f"空间放大器不存在: {DEFAULTS['spatial_checkpoint']}"
+    try:
+        if not pack._is_h3_spatial_upscaler(s_path):
+            return False, f"空间放大器不是纯 H3 24 通道空间放大器: {s_name or s_path}"
+    except Exception as e:
+        return False, f"空间放大器校验失败 {s_name or s_path}: {type(e).__name__}: {e}"
+    print(
+        f"[BSAI H3 Temporal4x] 开工前校验 OK: 时序={os.path.basename(t_path)} "
+        f"空间={os.path.basename(s_path)} 一采 {FIRST_PASS_MEGAPIXELS}MP -> "
+        f"{DEFAULTS['spatial_scale']}x", flush=True,
+    )
+    return True, ""
+
+
+# ---------------------------------------------------------------- 小工具
+def _args(res):
+    """io.NodeOutput -> tuple(args)。"""
+    a = getattr(res, "args", None)
+    if a is not None:
+        return tuple(a)
+    if isinstance(res, (tuple, list)):
+        return tuple(res)
+    return (res,)
+
+
+def _split_av(samples):
+    """NestedTensor/tensor -> (video, audio|None)。"""
+    try:
+        import comfy.nested_tensor as _nt
+
+        if isinstance(samples, _nt.NestedTensor):
+            parts = list(samples.unbind())
+            if len(parts) >= 2:
+                return parts[0], parts[1]
+            if parts:
+                return parts[0], None
+    except Exception:
+        pass
+    if isinstance(samples, dict):
+        return samples.get("samples"), None
+    return samples, None
+
+
+def _rewrap(samples, audio):
+    """把 video 成员与指定 audio 成员重新打包成同型 latent。"""
+    try:
+        import comfy.nested_tensor as _nt
+
+        if isinstance(samples, _nt.NestedTensor):
+            vid, _aud = _split_av(samples)
+            if audio is not None:
+                return _nt.NestedTensor((vid, audio))
+            return _nt.NestedTensor((vid,))
+    except Exception:
+        pass
+    if isinstance(samples, dict) and audio is not None:
+        out = dict(samples)
+        out["samples"] = _rewrap(samples.get("samples"), audio)
+        return out
+    return samples
+
+
+# ---------------------------------------------------------------- hold_map
+def hold_starts(hold_map_json):
+    """hold_map JSON -> 原始帧在膨胀解码序列里的起始下标列表。"""
+    if not hold_map_json:
+        return None
+    try:
+        data = json.loads(hold_map_json) if isinstance(hold_map_json, str) else hold_map_json
+        holds = [max(1, int(h)) for h in (data.get("holds") or [])]
+    except Exception:
+        return None
+    if not holds:
+        return None
+    starts = [0]
+    acc = 0
+    for h in holds[:-1]:
+        acc += h
+        starts.append(acc)
+    return starts, sum(holds)
+
+
+def apply_hold_map(video, hold_map_json, tag: str = ""):
+    """把膨胀时钟的解码结果收回原始 24fps 帧序列（取每组的首帧）。
+
+    支持 4D [T,H,W,C] 与 5D [B,C,T,H,W]。
+
+    H3 的 VAE 解码会把 latent 时间轴按 17k+5 网格补齐尾部 pad 块，所以解出的
+    帧数通常 **大于** hold_map 的 sum(holds)（多出来的是尾部 pad 帧，位置在最后）。
+    这里按插件 MiniMaxH3TemporalVAEDecode 的同一口径处理：
+      · 帧数 >= 最后一组首帧下标+1 → 取 starts 各帧，尾部 pad 直接丢弃；
+      · 帧数不足 → 只告警不裁（调用方随后会因帧数不符自行报错）。
+    """
+    info = hold_starts(hold_map_json)
+    if info is None or video is None:
+        return video
+    starts, total = info
+    if video.dim() == 5:
+        n = int(video.shape[2])
+    elif video.dim() == 4:
+        n = int(video.shape[0])
+    else:
+        return video
+    need = int(starts[-1]) + 1
+    if n < need:
+        LOG.warning(
+            "[Temporal4x]%s 解码帧数 %d < hold_map 需要 %d，跳过时序还原",
+            (" " + tag) if tag else "", n, need,
+        )
+        print(
+            f"[BSAI H3 Temporal4x]{(' ' + tag) if tag else ''} ⚠️ 解码 {n} 帧不足 "
+            f"hold_map 需要的 {need} 帧，本段不做时序还原", flush=True,
+        )
+        return video
+    if n > int(total):
+        LOG.info(
+            "[Temporal4x]%s 丢弃尾部 pad 帧 %d 帧 (解码 %d -> 保留 %d)",
+            (" " + tag) if tag else "", n - int(total), n, len(starts),
+        )
+    idx = None
+    try:
+        import torch as _t
+
+        idx = _t.as_tensor(starts, dtype=_t.long, device=video.device)
+    except Exception:
+        return video
+    if video.dim() == 5:
+        return video.index_select(2, idx)
+    return video.index_select(0, idx)
+
+
+# ---------------------------------------------------------------- 段内就地修复
+def apply(
+    samples,
+    conditioning,
+    model,
+    sample_fn,
+    seed=0,
+    checkpoint=None,
+    motion_mode=None,
+    spatial_scale=None,
+    spatial_checkpoint=None,
+    pass2_scheduler=None,
+    pass2_sampler=None,
+    handle_blocks=None,
+    latent_sharpen=None,
+    tag="",
+):
+    """段尾就地时序修复 + 空间放大。
+
+    参数
+    ----
+    samples : 本段一采（及用户手动二采，若开）产出的最终 latent（NestedTensor）
+    conditioning : 与该 latent 对应的 H3 conditioning
+    model : 采样模型（Pass-2 蒸馏采样 + 调度器都要用）
+    sample_fn : (cropped_latent_dict, conditioning, sigmas) -> sampled_samples
+                由 extender 注入（必须与工厂主采样同一条 guider/sampler 口径）
+    seed : Pass-2 采样种子
+
+    返回 dict：{"samples", "hold_map", "world_len", "dilated_frames", "report"}
+    失败返回 None（调用方保留原 latent）。
+    """
+    pack = load_pack()
+    if pack is None:
+        raise RuntimeError(
+            "[Temporal4x] 缺少时序放大节点包 custom_nodes/Minimax-H3-Temporal-Latent-Upscaler："
+            + (unavailable_reason() or "")
+        )
+
+    cfg = dict(DEFAULTS)
+    for k, v in (
+        ("checkpoint", checkpoint),
+        ("motion_mode", motion_mode),
+        ("spatial_scale", spatial_scale),
+        ("spatial_checkpoint", spatial_checkpoint),
+        ("pass2_scheduler", pass2_scheduler),
+        ("pass2_sampler", pass2_sampler),
+        ("handle_blocks", handle_blocks),
+        ("latent_sharpen", latent_sharpen),
+    ):
+        if v is not None:
+            cfg[k] = v
+
+    _video0, _audio0 = _split_av(samples)
+    if _video0 is None or _video0.dim() != 5:
+        LOG.warning("[Temporal4x]%s latent 形状不支持时序放大: %s", tag, type(samples))
+        return None
+
+    # v2.219 真渲踩坑: 节点包的 _video()/_audio() 只认 ComfyUI LATENT **字典**
+    # （samples["samples"]），而工厂在这个钩子上拿到的是裸 NestedTensor。
+    # 直接传裸 NestedTensor 会走到 NestedTensor.__getitem__("samples") ->
+    # `IndexError: too many indices for tensor of dimension 5`。这里入口处统一
+    # 包一层字典，出口处再按调用方原本的类型还原，两边契约都不破。
+    _in_is_dict = isinstance(samples, dict)
+    _samples_dict = samples if _in_is_dict else {"samples": samples}
+
+    def _log(msg):
+        print(f"[BSAI H3 Temporal4x]{(' ' + tag) if tag else ''} {msg}", flush=True)
+
+    _t0_shape = tuple(_video0.shape)
+    _log(f"进入段内时序修复: latent={_t0_shape} mode={cfg['motion_mode']} "
+         f"spatial={cfg['spatial_scale']}x")
+
+    # ---- Pass-2a: 高运动段沿时间轴膨胀（纯时序，spatial 1.0）
+    try:
+        res = pack.MiniMaxH3TemporalUpscaler.execute(
+            samples=_samples_dict,
+            conditioning=conditioning,
+            checkpoint=cfg["checkpoint"],
+            motion_mode=cfg["motion_mode"],
+            spatial_scale=1.0,
+            spatial_checkpoint="auto",
+            manual_ranges="",
+            four_x_method="auto",
+            latent_sharpen=0.0,
+        )
+        dil, cond_d, hold_json, world_len, report, _guide = (_args(res) + (None,) * 6)[:6]
+    except Exception as e:
+        LOG.exception("[Temporal4x] 时序膨胀失败")
+        _log(f"❌ 时序膨胀失败，本段保留原始 latent: {type(e).__name__}: {e}")
+        return None
+
+    if dil is None:
+        _log("❌ 时序膨胀未返回 latent，本段保留原始 latent")
+        return None
+
+    info = hold_starts(hold_json)
+    if info is None:
+        _log("⚠️ 未取得 hold_map，本段保留原始 latent")
+        return None
+    _starts, _dilated = info
+    _vid_d, _ = _split_av(dil)
+    _t_dil = int(_vid_d.shape[2]) if _vid_d is not None else -1
+    # v2.219 真渲踩坑 #4: 节点包的 world_len 是**膨胀后**世界长度(full_2x 时 158),
+    # 不是原始帧数。原始帧数恒等于 hold_map 的组数 len(starts)。早前拿 world_len
+    # 当原始帧数比较, full_2x 下 158<=158 成立 -> 明明膨胀了却"跳过 Pass-2 重绘",
+    # 消拖影等于白做。这里统一以 len(starts) 为原始帧数。
+    _world_out = len(_starts)
+    _log(
+        f"膨胀完成: 原始 {_world_out} 帧 -> 膨胀 {_dilated} 帧 (pack world_len={world_len}) "
+        f"latent_t {_t0_shape[2]}->{_t_dil} "
+        f"平均膨胀={(_dilated / float(max(1, _world_out))):.2f}x"
+    )
+    if isinstance(report, str) and report.strip():
+        for _line in report.strip().splitlines()[:8]:
+            _log(f"  · {_line.strip()}")
+
+    # ---- Pass-2b: 只重绘高运动窗口（Crop → 2 步蒸馏采样 → Merge）
+    if _dilated <= _world_out:
+        _log("全段静态（无膨胀窗口），跳过 Pass-2 重绘")
+    else:
+        try:
+            _c = _args(
+                pack.MiniMaxH3CropMotionWindow.execute(
+                    samples=dil, conditioning=cond_d, handle_blocks=int(cfg["handle_blocks"])
+                )
+            )
+            cropped, cropped_cond, plan_json, _cg = (_c + (None,) * 4)[:4]
+            _plan = {}
+            try:
+                _plan = json.loads(plan_json) if isinstance(plan_json, str) else (plan_json or {})
+            except Exception:
+                _plan = {}
+            if not _plan.get("cropped", False):
+                # v2.219 真渲踩坑 #5: 整段都在膨胀(full_2x / 高运动满屏)时, 插件给的是
+                # cropped=False + reason=full_span —— 它的意思是"不用裁, 直接在整段膨胀
+                # latent 上跑蒸馏重绘", 不是"不用画"。早前直接跳过, 插入 token 就只剩
+                # bridge 生成值, 拖影修复力度大打折扣。这里补上整段重绘分支。
+                if str(_plan.get("reason") or "") == "full_span":
+                    _log(f"整段膨胀（full_span）→ 在整段 latent 上跑 "
+                         f"{int(cfg['pass2_steps'])} 步蒸馏重绘")
+                    _sig_res = pack.MiniMaxH3UpscaleSchedule.execute(
+                        model=model,
+                        samples=dil,
+                        scheduler=str(cfg["pass2_scheduler"]),
+                        skip_if_unmasked=True,
+                    )
+                    _sigmas = _args(_sig_res)[0] if _args(_sig_res) else None
+                    if _sigmas is None or int(getattr(_sigmas, "numel", lambda: 0)()) < 2:
+                        _log("⚠️ Pass-2 调度为空（mask 全零），跳过重绘")
+                    else:
+                        _sampled = sample_fn(dil, cond_d, _sigmas, int(seed))
+                        _full = dil if isinstance(dil, dict) else {"samples": dil}
+                        _nr = dict(_full)
+                        if isinstance(_sampled, dict):
+                            _nr["samples"] = _sampled.get("samples", _sampled)
+                        else:
+                            _nr["samples"] = _sampled
+                        _nr.pop("noise_mask", None)
+                        dil = _nr
+                        _log("Pass-2 整段重绘完成")
+                else:
+                    _log(f"无需裁切重绘（{_plan.get('reason', 'unmasked')}）")
+            else:
+                _cv, _ = _split_av(cropped)
+                _log(
+                    f"裁切窗口 tokens[{_plan.get('t0')}:{_plan.get('t1')}]/"
+                    f"{_plan.get('t_full')} → 采样 latent_t={int(_cv.shape[2]) if _cv is not None else -1}"
+                )
+                _sig_res = pack.MiniMaxH3UpscaleSchedule.execute(
+                    model=model,
+                    samples=cropped,
+                    scheduler=str(cfg["pass2_scheduler"]),
+                    skip_if_unmasked=True,
+                )
+                _sigmas = _args(_sig_res)[0] if _args(_sig_res) else None
+                if _sigmas is None or int(getattr(_sigmas, "numel", lambda: 0)()) < 2:
+                    _log("⚠️ Pass-2 调度为空（mask 全零），跳过重绘")
+                else:
+                    _sampled = sample_fn(cropped, cropped_cond, _sigmas, int(seed))
+                    _m = _args(
+                        pack.MiniMaxH3MergeMotionWindow.execute(
+                            full_samples=dil,
+                            sampled_crop={"samples": _sampled},
+                            stitch_plan=plan_json,
+                        )
+                    )
+                    if _m and isinstance(_m[0], dict) and _m[0].get("samples") is not None:
+                        dil = _m[0]
+                        _log("Pass-2 重绘回贴完成")
+                    else:
+                        _log("⚠️ Merge 未返回 latent，保留膨胀结果（未重绘）")
+        except Exception as e:
+            LOG.exception("[Temporal4x] Pass-2 裁切重绘失败")
+            _log(f"⚠️ Pass-2 重绘失败，保留膨胀结果（可出片，拖影修复力度下降）: "
+                 f"{type(e).__name__}: {e}")
+
+    # ---- Pass-3: 标量空间放大（不改画布朝向，0 步重绘）
+    _sp = float(cfg["spatial_scale"] or 1.0)
+    if _sp > 1.0:
+        try:
+            _r3 = _args(
+                pack.MiniMaxH3TemporalUpscaler.execute(
+                    samples=dil,
+                    conditioning=cond_d,
+                    checkpoint=cfg["checkpoint"],
+                    motion_mode="off (spatial only)",
+                    spatial_scale=_sp,
+                    spatial_checkpoint=cfg["spatial_checkpoint"],
+                    latent_sharpen=float(cfg["latent_sharpen"] or 0.0),
+                )
+            )
+            if _r3 and _r3[0] is not None:
+                dil = _r3[0]
+                _v3, _ = _split_av(dil)
+                _log(f"空间放大完成: {_sp}x → latent={tuple(_v3.shape) if _v3 is not None else '?'}")
+            else:
+                _log("⚠️ 空间放大未返回 latent，保留原分辨率")
+        except Exception as e:
+            LOG.exception("[Temporal4x] 空间放大失败")
+            _log(f"⚠️ 空间放大失败，保留 {_t_dil} 帧原分辨率 latent: {type(e).__name__}: {e}")
+
+    # ---- 收尾：音频成员换回一采原样（音频不参与重绘，解码必须留在原始时钟）
+    try:
+        final = _rewrap(dil, _audio0)
+        if isinstance(final, dict):
+            final.pop("noise_mask", None)
+            if not _in_is_dict and final.get("samples") is not None:
+                # 调用方给的是裸 NestedTensor —— 原样还回去, 后续 v1.74b 链对齐等
+                # 代码按裸 latent 处理, 不能中途换类型。
+                final = final["samples"]
+    except Exception as e:
+        _log(f"⚠️ 音频成员还原失败: {type(e).__name__}: {e}")
+        final = dil
+
+    return {
+        "samples": final,
+        "hold_map": hold_json,
+        "world_len": int(_world_out),
+        "dilated_frames": int(_dilated),
+        "report": report if isinstance(report, str) else "",
+    }
+
+

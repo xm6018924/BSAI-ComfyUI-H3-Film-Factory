@@ -1,4 +1,30 @@
 {
+ "2": {
+  "denoise": 1.0,
+  "refine_denoise": 0.45,
+  "refine_enable": true,
+  "refine_steps": 2,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "beta",
+  "shift_audio": 8.0,
+  "shift_video": 12.0,
+  "speed_preset": "True",
+  "steps": 6,
+  "tunable": false,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.45,
+   "refine_enable": true,
+   "refine_steps": 2,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "beta",
+   "shift_audio": 8.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
  "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)": {
   "denoise": 1.0,
   "refine_denoise": 0.7207,
@@ -20,6 +46,32 @@
    "refine_upscale_factor": 2.0,
    "sampler_name": "euler",
    "scheduler": "bsai6plus2_high",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
+ "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)": {
+  "denoise": 1.0,
+  "refine_denoise": 0.0,
+  "refine_enable": false,
+  "refine_steps": 0,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "beta",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": false,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.0,
+   "refine_enable": false,
+   "refine_steps": 0,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "beta",
    "shift_audio": 3.0,
    "shift_video": 12.0,
    "steps": 6
@@ -182,6 +234,32 @@
    "steps": 6
   }
  },
+ "BSAI 时序4x放大 (0.5MP→2.0x 消拖影)": {
+  "denoise": 1.0,
+  "refine_denoise": 0.0,
+  "refine_enable": false,
+  "refine_steps": 0,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "beta",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": true,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.0,
+   "refine_enable": false,
+   "refine_steps": 0,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "beta",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
  "BSAI6+2高低噪采样": {
   "denoise": 1.0,
   "refine_denoise": 0.7207,
@@ -236,7 +314,7 @@
  },
  "BSAI高清二采3步 (euler3步 0.55)": {
   "denoise": 1.0,
-  "refine_denoise": 0.7,
+  "refine_denoise": 0.55,
   "refine_enable": true,
   "refine_steps": 3,
   "refine_upscale_factor": 2.0,
@@ -249,7 +327,7 @@
   "tunable": false,
   "widgets": {
    "denoise": 1.0,
-   "refine_denoise": 0.7,
+   "refine_denoise": 0.55,
    "refine_enable": true,
    "refine_steps": 3,
    "refine_upscale_factor": 2.0,
@@ -339,9 +417,9 @@
  },
  "Sol-H3 Self-Lift 双采 (默认)": {
   "denoise": 1.0,
-  "refine_denoise": 0.55,
+  "refine_denoise": 0.45,
   "refine_enable": true,
-  "refine_steps": 3,
+  "refine_steps": 2,
   "refine_upscale_factor": 2.0,
   "sampler_name": "euler",
   "scheduler": "beta",
@@ -352,9 +430,9 @@
   "tunable": false,
   "widgets": {
    "denoise": 1.0,
-   "refine_denoise": 0.55,
+   "refine_denoise": 0.45,
    "refine_enable": true,
-   "refine_steps": 3,
+   "refine_steps": 2,
    "refine_upscale_factor": 2.0,
    "sampler_name": "euler",
    "scheduler": "beta",

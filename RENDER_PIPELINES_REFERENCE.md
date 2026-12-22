@@ -1,6 +1,6 @@
 # BSAI-H3-Film-Factory 渲染管道 / 模式 / LoRA 搭配速查表
 
-> 基于 `extender.py` v14.339 源码整理（2026-11-08；v14.322 起整理，新增第 33 档「视频替换」，v14.337 起该档改为人物区域掩码重绘；v14.339 新增第 34 档 HyperFlow H3 Flash 14B；v14.402 新增第 41 档 Rhythm Music 音乐卡点节奏）。
+> 基于 `extender.py` v14.339 源码整理（2026-11-08；v14.322 起整理，新增第 33 档「视频替换」，v14.337 起该档改为人物区域掩码重绘；v14.339 新增第 34 档 HyperFlow H3 Flash 14B；v14.402 新增第 41 档 Rhythm Music 音乐卡点节奏；v2.219 新增第 60 档 BSAI H3 Temporal Upscaler 4x 时序消拖影）。
 > LoRA 一律挂在 H3 Loader 的标准 LoRA 槽，强度按各档推荐。
 
 ---
@@ -294,6 +294,22 @@
 | 57 | `LongVideo Guide 22 (camera change)` | 长视频·引导22帧（换机位） | 给 22 帧参考但不锁：机位/景别可以换，人物仍连续 | 0（只给引导） | 0 | `22` / `0` |
 | 58 | `LongVideo Hard AV 39 (locked A/V seam)` | 长视频·硬衔接39帧（锁音画） | 39 帧画面 + 音频一起锁死（11 行 / 62 tick），接缝完全不重画 | 11 行（39 帧） | 11 行 / 62 tick | `39` / `39` |
 | 59 | `LongVideo Soft AV 39 (video exact, audio feather)` | 长视频·软衔接39帧（画面锁死·音频羽化） | 画面与 58 一致锁死；音频前 54 tick 锁 0，末 8 tick 半余弦 0→1 羽化 | 11 行 | 54 锁 + 8 羽化 | `39` / `39` |
+| 60 | `BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)` | BSAI 时序4x放大 (0.5MP→2.0x 消拖影) | 段内就地 4 倍时序潜空间放大：高运动块沿时间轴膨胀（最多 4x，插入 token 由 De-Smear V2 重生成）+ 高运动窗口 2 步蒸馏重绘 + 标量 2.0x 空间放大，解码后按 hold_map 收回精确 24fps。一采 0.5MP(960×544)→1920×1088 | 沿用用户参数（本档不锁段头） | 不重绘（音频不参与） | 跟随用户 |
+
+**第 60 档「BSAI H3 Temporal Upscaler 4x」怎么用（v2.219）**
+
+| 项 | 口径 |
+|---|---|
+| 一采画布 | **0.5MP 面积目标**（960×544 @16:9，32px 对齐），只走 Director 面积接管，**不注入绝对横版尺寸**（竖版仍是竖版） |
+| 空间档位 | **标量 2.0x** → 1920×1088；2.857x 方案作废 |
+| 时序档位 | `auto_adaptive_4x (1x/2x/3x/4x)`，平均膨胀上限 2.40（教程 02 生产档同款） |
+| 重绘 | 只重绘 mask 命中的高运动窗口，`distilled_2step`=[0.80,0.42,0.0] + euler，`handle_blocks=1` |
+| 步数/采样器/调度器 | **完全沿用用户手动参数**（本档不内置固定配方）；手动只设一采就跑一采 |
+| 工厂二采 | 自动关闭（`refine_enable=False`），二采由本档的时序重绘承担 |
+| 帧数/时长 | 与不修时**完全一致**（hold_map 取每组首帧回到原始 24fps） |
+| 权重 | `models/h3_temporal_models/minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors`（659MiB）+ `models/latent_upscale_models/h3_temporal_models/TaoMate-RefVSR-upsampler.safetensors`（1318MiB），两者可同目录管理 |
+| 节点包 | `custom_nodes/Minimax-H3-Temporal-Latent-Upscaler`（v2.1.0）；缺件在派发时**直接报错**，不静默降级 |
+| 成片解码 | 逐段单独解码（膨胀时钟不做 latent 级 pair 拼接），接缝不做 pair 校正、`seam_shift=0` |
 
 **选档口诀**
 
