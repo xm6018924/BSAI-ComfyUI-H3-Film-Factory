@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -17757,6 +17757,11 @@ class BSAIH3FilmFactory:
         # v2.220: 第 60 档「BSAI 时序4x放大」的 2.0x 是档位内置空间放大(refine 关闭),
         # 声明输出倍率每轮复位 —— 别的档绝不许继承 1920x1088 的声明尺寸。
         globals()["_FF_TEMPORAL_DECL_SCALE"] = None
+        # v2.231 (2026-12-22): 与 refine_enable 无关的「档位内置空间倍率」。
+        # TELA 档的二采在引擎内部完成(draft_scale), 工厂侧 refine_enable 常被面板判成
+        # False -> 两处声明都按 1.0 算 -> 解码端把已经真绘到 1920x1088 的画面 bicubic
+        # 压回 960x544(成片实测)。这里单独记档位内置倍率，每轮复位。
+        globals()["_FF_BUILTIN_DECL_SCALE"] = None
         # ===== BSAI LongVideo5 (v1) ===== 每轮复位(不许别的档继承切场/引导语义)
         global _BSAI_LONGVIDEO_MODE, _BSAI_LONGVIDEO_CUT, _BSAI_LONGVIDEO_NOLOCK
         _BSAI_LONGVIDEO_MODE = None
@@ -18265,6 +18270,9 @@ class BSAIH3FilmFactory:
             refine_enable = True
             refine_steps, refine_denoise = 3, 0.2
             refine_upscale_factor, refine_align_to = 2.0, 32
+            # v2.231: TELA 的二采由引擎内部 draft_scale 完成, 声明倍率必须独立记录,
+            # 否则 refine_enable 被面板判 False 时声明算成 1.0 -> 成片被压回一采尺寸。
+            globals()["_FF_BUILTIN_DECL_SCALE"] = float(_tela_cfg.get("draft_scale") or 2.0)
             shift_video, shift_audio = 12.0, 3.0
             if _tela_cfg.get("upscaler_model"):
                 refine_upscaler_model = _tela_cfg["upscaler_model"]
@@ -22324,7 +22332,8 @@ class BSAIH3FilmFactory:
         try:
             # v2.220: 第 60 档「BSAI 时序4x放大」的空间 2.0x 是档位内置的(refine 关闭),
             # 声明倍率必须并进来, 否则解码像素会被压回一采 960x544。
-            _tdecl_scale = float(globals().get("_FF_TEMPORAL_DECL_SCALE") or 0.0)
+            _tdecl_scale = max(float(globals().get("_FF_TEMPORAL_DECL_SCALE") or 0.0),
+                               float(globals().get("_FF_BUILTIN_DECL_SCALE") or 0.0))
             _decl_lat_f = (float(refine_upscale_factor) if bool(refine_enable) else 1.0)
             if _tdecl_scale > 1.0:
                 _decl_lat_f = max(_decl_lat_f, _tdecl_scale)
@@ -22517,7 +22526,8 @@ class BSAIH3FilmFactory:
             # 的 output_width 做 bicubic 下采样 → 成片 960x544（日志实锤：
             # "v14.157 声明输出尺寸 ... -> 1920x1088" 之后紧跟
             # "输出重采样: 1920x1088 -> 960x544"）。档位内置空间倍率必须并进来。
-            _tdecl2 = float(globals().get("_FF_TEMPORAL_DECL_SCALE") or 0.0)
+            _tdecl2 = max(float(globals().get("_FF_TEMPORAL_DECL_SCALE") or 0.0),
+                          float(globals().get("_FF_BUILTIN_DECL_SCALE") or 0.0))
             _decl_lat2 = (float(refine_upscale_factor) if bool(refine_enable) else 1.0)
             if _tdecl2 > 1.0:
                 _decl_lat2 = max(_decl_lat2, _tdecl2)
@@ -25441,8 +25451,15 @@ class BSAIH3FilmFactory:
                     # 32 对齐后的 5:3) . 改成传 resolved x refine_upscale_factor,
                     # 草稿自动落回工厂一采尺寸, 二采直接在 1408x800 原生 refine,
                     # 工厂后置重采样变成 1:1 no-op, 不再有插值与拉伸。
-                    width=max(64, int(round(float(resolved_width) * float(refine_upscale_factor)))),
-                    height=max(64, int(round(float(resolved_height) * float(refine_upscale_factor)))),
+                    # v2.231: 成片画布倍率 = max(面板 refine 倍率, 档位内置倍率)。
+                    # TELA 的 2X 是档位内置(draft_scale), 面板把 refine_upscale_factor
+                    # 手改成 1.0 时也必须按 2X 传画布, 否则 TELA 内部草稿再缩一半。
+                    width=max(64, int(round(float(resolved_width) * max(
+                        float(refine_upscale_factor),
+                        float(globals().get("_FF_BUILTIN_DECL_SCALE") or 0.0))))),
+                    height=max(64, int(round(float(resolved_height) * max(
+                        float(refine_upscale_factor),
+                        float(globals().get("_FF_BUILTIN_DECL_SCALE") or 0.0))))),
                     seed=int(cfg["seed"]),
                     lip_segment=(lip_audio_segments[i] if lip_audio_segments is not None else None),
                 ) if globals().get("_BSAI_TELA_ACTIVE") else _sample_h3(

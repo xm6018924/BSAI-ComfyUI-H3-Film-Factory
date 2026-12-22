@@ -34,6 +34,11 @@ ADVANCED_OPTIONS = (
     ("ram_budget", "ram-budget"),
     ("spill_dir", "spill-dir"),
     ("preload_codecs", "preload-codecs"),
+    # v2.231 (2026-12-22): H3 专用显存调度 —— refiner 常驻 host RAM(约 1.5 GiB 系统内存)，
+    # 把省下的显存让给 DiT 权重常驻块。二采 1.99MP 时 activation 挤占导致
+    # resident 24/50 + cuda_graph 关闭(实测 285 s/步 vs 理论 132 s/步)，本项用于抬高驻留比。
+    # 值 auto|host，空字符串=不下发。
+    ("refiner_residency", "refiner-residency"),
 )
 SUPPORTED_H3_ABIS = (2, 4, 5)
 PREVIEW_DEFAULTS = {"interval": 1.0, "size": 256, "frames": 1, "fps": 12, "decoder": "Latent2RGB"}

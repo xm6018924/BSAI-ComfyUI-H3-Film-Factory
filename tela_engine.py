@@ -188,6 +188,15 @@ def default_cfg() -> dict:
         "swiglu_quant": str(os.environ.get("BSAI_TELA_SWIGLU_QUANT", "") or ""),
         "plato_key": str(os.environ.get("BSAI_TELA_PLATO_KEY", "") or ""),
         "upscaler": str(os.environ.get("BSAI_TELA_UPSCALER", "") or ""),
+        # v2.231: H3 二采显存调度 —— refiner 常驻 host RAM(约 1.5 GiB 系统内存)，
+        # 给 DiT 权重让出显存常驻块。auto=引擎自决，host=强制放系统内存。
+        "refiner_residency": "host",
+        # v2.231: 二采显存预算。工厂进程内跑时 ComfyUI 自身还占 ~6 GiB，
+        # 引擎按 auto 读到的空闲值偏大 -> 权重被挤成流式(resident 24/50、
+        # cuda_graph 关、DiT 855 s/294 帧)。实测同样 1.99MP 下 16gb+host 是
+        # resident 50/50、峰值 15.6 GiB、DiT 254 s/147 帧(折算 294 帧约 509 s)。
+        # 空字符串 = 沿用 vram_budget（auto）。
+        "refine_vram_budget": "16gb",
         "canvas": str(os.environ.get("BSAI_TELA_CANVAS", "") or ""),
         "canvas_mask": str(os.environ.get("BSAI_TELA_CANVAS_MASK", "") or ""),
         "canvas_denoise": float(os.environ.get("BSAI_TELA_CANVAS_DENOISE", "0") or 0),
@@ -389,6 +398,13 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
         if _v:
             _adv[_k] = _v
             _adv2[_k] = _v
+    # v2.231: 只给二采。二采 1.99MP 的 activation 峰值会把 DiT 权重挤到
+    # resident=24/50 并关掉 cuda_graph(实测 285 s/步 vs 理论 132 s/步)。
+    # refiner 常驻 host RAM 后腾出的显存用于抬高权重驻留比；一采 0.50MP 已 50/50
+    # 常驻 + cuda_graph ON，无需干预。
+    _rres = str(conf.get("refiner_residency") or "").strip()
+    if _rres:
+        _adv2["refiner_residency"] = _rres
     _reblock = str(conf.get("spark_reblock_reuse") or "").strip()
     if _reblock:
         _adv["spark_reblock_reuse"] = _reblock
@@ -485,10 +501,17 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
         raise RuntimeError("BSAI Tela: 2采需要 H3 positive conditioning")
     sigmas = native["simple_refine_sigmas"](int(conf["refine_steps"]), float(conf["refine_denoise"]),
                                          float(conf["video_shift"]))
+    # v2.231: 二采用独立显存预算（默认 16gb）。工厂进程内 ComfyUI 还占着显存，
+    # auto 会让引擎误判可用量、把 DiT 权重挤成流式；显式预算让它提前分块、
+    # 权重全常驻。留空则回退 vram_budget。
+    _rvb = str(conf.get("refine_vram_budget") or "").strip() or conf["vram_budget"]
+    if _rvb != str(conf["vram_budget"]):
+        log(f"[H3 Tela] 二采显存预算: {_rvb} (一采/vram_budget={conf['vram_budget']}), "
+            f"refiner={conf.get('refiner_residency') or 'auto'}")
     refined = native["refine_latent"](
         video_up, audio_latent,
         _strip_keyframes(positive),
-        conf["checkpoint"], (taomate_lora,), _sampler2, sigmas, int(seed), conf["vram_budget"],
+        conf["checkpoint"], (taomate_lora,), _sampler2, sigmas, int(seed), _rvb,
         **_adv2,
     )
     video_out = refined["samples"]

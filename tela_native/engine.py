@@ -219,6 +219,8 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
                   # v2.222 (2026-12-22) 稀疏注意力细调 + 资源预算；None/"" => 不传
                   spark_topk=None, spark_warmup=None, spark_reblock_reuse=None,
                   ram_budget=None, spill_dir=None, preload_codecs=None,
+                  # v2.231: H3 专用 —— refiner 常驻 host RAM 换取更多 DiT 权重常驻块
+                  refiner_residency=None,
                   # v2.228: True=二采也走常驻（失败自动回退 CLI）
                   residency=True,
                   **_unused):
@@ -256,6 +258,7 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
         ("--ram-budget", ram_budget),
         ("--spill-dir", spill_dir),
         ("--preload-codecs", preload_codecs),
+        ("--refiner-residency", refiner_residency),
     ):
         if _value is not None and str(_value) != "":
             command.extend((_flag, str(_value)))
@@ -267,6 +270,12 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
     replay_options = [
         f"checkpoint={checkpoint_path}", "audio=none", "preview=off",
         f"vram-budget={vram_budget}", "lora=none",
+        # v2.231 (2026-12-22): 必须与 CLI 同口径。CLI 在 rows>32k 时自动开 qkv_chunk
+        # 分块 attention，294 帧 / 1.99MP 实测为 qkv_chunk=ON(4096) ->
+        # resident=50/50 全常驻。h3_set 里不给本项时引擎按未分块处理，activation
+        # 整块驻留把 26/50 个 DiT 权重块挤成流式，连带 cuda_graph 被关
+        # (真机实测 resident=24/50、DiT 855 s vs CLI 同几何 719 s)。
+        "qkv-chunk=auto",
     ]
     if spark is not None:
         replay_options.append(f"spark={spark}")
@@ -285,6 +294,7 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
         ("ram-budget", ram_budget),
         ("spill-dir", spill_dir),
         ("preload-codecs", preload_codecs),
+        ("refiner-residency", refiner_residency),
     ):
         if _value is not None and str(_value) != "":
             replay_options.append(f"{_flag}={_value}")

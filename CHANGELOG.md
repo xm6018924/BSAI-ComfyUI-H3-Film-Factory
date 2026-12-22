@@ -7,6 +7,46 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.231 TELA 档：二采真 2X 成片 + 二采流式归因（2026-12-22）
+
+**两个必须修的问题**
+
+1. **成片没有 2X**（用户以 `h3_clip_2456_1_1797952884.mp4` = 960×544 为证）。二采其实**已经真重绘到 1920×1088**（引擎日志 `at 1.99 MP`、latent `[24,87,68,120]`、H3 VAE 16× 下采样），但 manifest 的 `declared_refine_factor` 落盘成 `1.0` → 解码端按 manifest 的 `output_width=960` 做 bicubic 回压 → 成片 960×544。
+   根因：TELA 档的二采在引擎内部按 `draft_scale` 完成，工厂侧 `refine_enable` 是一条独立的面板参数，`_take("refine_enable", ...)` 按面板值落成 `False`，两处声明写入都写成 `float(refine_upscale_factor) if refine_enable else 1.0` → `1.0`。
+   修法：新增与 `refine_enable` 无关的 `_FF_BUILTIN_DECL_SCALE`（每轮复位），TELA 档分支写入 `draft_scale`；两处声明写入取 `max(_FF_TEMPORAL_DECL_SCALE, _FF_BUILTIN_DECL_SCALE)`；TELA 调用点的画布倍率同样取 `max(面板倍率, 档位内置倍率)`。
+
+2. **二采慢**（改前 3% 提速，不达标）。逐项排除后把原因钉死在**引擎拿到的显存预算**上：
+
+| 场景（294 帧 / 1920×1088 / 3 步） | resident | cuda_graph | DiT | peak |
+|---|---|---|---|---|
+| CLI 独占 GPU，`auto` | **50/50** | ON(nodes=15900) | **719.3 s** | 22.06 GiB |
+| CLI 独占 GPU，`--request` 路径，`auto` | **50/50** | ON(nodes=15900) | **691.3 s** | 21.99 GiB |
+| 真机 replay（工厂进程内），旧 | 24/50（streamed 26） | OFF(streamed_blocks) | 855.0 s | 22.82 GiB |
+
+**不是**片段长度、不是 `--request`/canvas 的 latent 输入、不是 `spark-reblock-reuse=off`、不是 TaoMate LoRA、也不是 `qkv-chunk`（147 帧强制 `--qkv-chunk off` 仍 50/50、DiT 254.2 s）。真机唯一差别是**工厂进程里 ComfyUI 自身还占着约 6 GiB**，引擎按 `auto` 读到的空闲值偏大、到真正分配时被挤成流式，`cuda_graph` 随之被关。
+
+修法：二采改用独立显存预算 `refine_vram_budget`（默认 `16gb`，留空回退 `vram_budget`）+ `refiner-residency host`（refiner 放系统内存，约 1.5 GiB）。
+
+**147 帧对照（1920×1088 / 3 步）**
+
+| 配置 | resident | DiT | peak |
+|---|---|---|---|
+| `auto` | 50/50 | 254.2 s | 22.08 GiB |
+| `16gb` + `refiner host` | **50/50** | **254.4 s** | **15.62 GiB** |
+| `auto` + `--qkv-chunk off` | 50/50 | 254.2 s | 22.08 GiB |
+
+同样的速度、少用 6.5 GiB 显存——这正是把权重留在显存所需的那 6 GiB 余量。**新增透传**：`refiner_residency`（官方 `--refiner-residency auto|host`，H3 专用），默认 `host`，只给二采。
+
+**294 帧收口（修复口径 = `16gb` + `refiner host`）**
+
+| 配置 | resident | cuda_graph | DiT | peak |
+|---|---|---|---|---|
+| 真机旧（工厂进程内，`auto`） | 24/50 | OFF | 855.0 s | 22.82 GiB |
+| `16gb` + `refiner host` | 31/50 | OFF | **724.1 s** | **16.23 GiB** |
+| CLI 独占 GPU，`auto`（不可在工厂进程内复现） | 50/50 | ON | 719.3 s | 22.06 GiB |
+
+**净提速 131 s/段（−15%）**，且峰值从 22.8 GiB 降到 16.2 GiB，给 ComfyUI 留出了安全余量。物理上限在 1.99 MP × 294 帧的 activation：18 GiB 可用显存装不下「11.1 GiB 权重 + 全尺寸 activation」，所以运行时仍流式 19/50 块（加载瞬间是 50/50，`dit_stream` 阶段降到 31/50）。若要进一步回到 50/50，只剩时间分窗（`--window-frames`），会引入窗间接缝，未擅自开启。
+
 ### v2.230 TELA 档二采并入常驻：精修不再重载 11 GiB 权重（2026-12-22）
 
 **结论**：`v2.227` 让一采跨段常驻，二采仍走 `tela.exe render --request` 的一次性进程，每段仍要重新加载 11 GiB INT4 权重 + 13.9 GiB 编码器。本版把二采也接到同一个常驻 worker 上，一段完整「一采 + 二采」只加载一次权重。
