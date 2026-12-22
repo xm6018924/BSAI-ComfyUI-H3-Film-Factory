@@ -261,6 +261,15 @@ try:
 except Exception as e:
     print(f"[H3 Film Factory] server module load failed: {e}")
 
+# === Tela 运行时每日自动更新（v2.216）===
+# 只起一个 daemon 线程自己排期，不建计划任务、不改启动器。
+# 关掉的方式：tela_runtime\auto_update.json 里 enabled=false。
+try:
+    from .tela_native import updater as _tela_updater
+    _tela_updater.start_daemon()
+except Exception as e:
+    print(f"[H3 Film Factory] tela autoupdate daemon failed: {e}")
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
 
 WEB_DIRECTORY = "./web"

@@ -485,3 +485,76 @@ if _HAS_SERVER:
                     result[key].append(entry)
 
         return web.json_response(result)
+
+
+# ===================================================================== #
+# Tela 运行时自动更新（v2.216）
+# 全部逻辑在 tela_native/updater.py，这里只暴露只读状态 + 手动触发/改配置。
+# ===================================================================== #
+@PromptServer.instance.routes.get("/bsai/tela/update_status")
+async def tela_update_status(request):
+    try:
+        from .tela_native import updater
+        return web.json_response(updater.status())
+    except Exception as error:
+        return web.json_response({"error": str(error)}, status=500)
+
+
+@PromptServer.instance.routes.post("/bsai/tela/update_now")
+async def tela_update_now(request):
+    """立即跑一次检查。检查会下载 ~460MB，必须放到线程里，不能阻塞事件循环。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    force = bool(payload.get("force", True))
+    try:
+        from .tela_native import updater
+    except Exception as error:
+        return web.json_response({"error": str(error)}, status=500)
+
+    import threading as _threading
+
+    def _worker():
+        try:
+            updater.check_once(force=force)
+        except Exception as error:  # 后台线程不能让异常逃逸
+            updater.log(f"手动检查异常: {error}")
+
+    _threading.Thread(target=_worker, name="tela-update-manual", daemon=True).start()
+    return web.json_response({"started": True, "force": force})
+
+
+@PromptServer.instance.routes.post("/bsai/tela/update_config")
+async def tela_update_config(request):
+    """改配置：enabled / interval_hours / keep_versions / channel / auto_install。"""
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid json"}, status=400)
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "expect object"}, status=400)
+    try:
+        from .tela_native import updater
+    except Exception as error:
+        return web.json_response({"error": str(error)}, status=500)
+
+    allowed = {"enabled", "interval_hours", "keep_versions", "channel", "auto_install",
+               "startup_delay_seconds", "defer_when_busy_seconds"}
+    config = updater.load_config()
+    changed = {}
+    for key, value in payload.items():
+        if key not in allowed:
+            continue
+        if key == "channel" and value not in ("stable", "any"):
+            return web.json_response({"error": "channel must be stable|any"}, status=400)
+        if key == "interval_hours":
+            value = max(1.0, float(value))
+        if key == "keep_versions":
+            value = max(1, int(value))
+        if key in ("enabled", "auto_install"):
+            value = bool(value)
+        config[key] = value
+        changed[key] = value
+    updater.write_json(updater.config_path(), config)
+    return web.json_response({"ok": True, "changed": changed, "config": config})

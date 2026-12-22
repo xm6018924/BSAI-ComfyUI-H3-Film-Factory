@@ -51,6 +51,13 @@ def _release_vram():
     from comfy import model_management
 
     prepare_vram_for_subprocess(model_management)
+    # v2.227: 顺手把常驻 worker 的显存让出钩子挂上（幂等）。
+    try:
+        from . import residency
+
+        residency.install_memory_hook(model_management)
+    except Exception:  # noqa: BLE001 - 挂不上就用一次性 spawn
+        logger.debug("[H3-Tela] 常驻显存钩子安装失败", exc_info=True)
 
 
 def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, knots, loras,
@@ -62,7 +69,14 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
                     strict_runtime_options=False, live_preview=None, preview_settings=None,
                     # v2.180 (2026-12-11) Tela 0.5.19 新增能力，默认 None => 不下发
                     swiglu_quant=None, plato_key=None, upscaler=None,
-                    canvas=None, mask=None, canvas_denoise=None):
+                    canvas=None, mask=None, canvas_denoise=None,
+                    # v2.215 (2026-12-22) Tela 0.5.23+ Spectral Tracing：off|on|speed
+                    spectral=None,
+                    # v2.222 (2026-12-22) 稀疏注意力细调 + 资源预算（None/"" => 不下发）
+                    spark_topk=None, spark_warmup=None, spark_reblock_reuse=None,
+                    ram_budget=None, spill_dir=None, preload_codecs=None,
+                    # v2.227 (2026-12-22) 跨段常驻：True=尝试常驻（失败自动回退一次性）
+                    residency=True):
     if live_preview:
         raise NotImplementedError("工厂链路不使用 Tela 实时预览")
     executable = find_executable()
@@ -140,6 +154,15 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
             "canvas": str(canvas) if canvas else "",
             "mask": str(mask) if mask else "",
             "canvas_denoise": canvas_denoise,
+            # v2.215: 0.5.23+ Spectral Tracing（空字符串 => latent_worker 不下发）
+            "spectral": spectral or "",
+            # v2.222: 稀疏注意力细调 + 资源预算（空字符串/None => 不下发）
+            "spark_topk": "" if spark_topk is None else str(spark_topk),
+            "spark_warmup": "" if spark_warmup is None else str(spark_warmup),
+            "spark_reblock_reuse": "" if spark_reblock_reuse is None else str(spark_reblock_reuse),
+            "ram_budget": "" if ram_budget is None else str(ram_budget),
+            "spill_dir": "" if spill_dir is None else str(spill_dir),
+            "preload_codecs": "" if preload_codecs is None else str(preload_codecs),
             **out,
         }), encoding="utf-8")
 
@@ -147,13 +170,30 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
         _release_vram()
         try:
             description = "原生 H3 latent"
-            run_output_process(
-                [sys.executable, str(worker), str(config), str(output)],
-                output, _check_interrupted, description,
-                progress_file=progress_file,
-                on_progress=make_comfy_progress_callback(False),
-                env=tela_subprocess_env(executable, library=library), cwd=work,
-            )
+            env = tela_subprocess_env(executable, library=library)
+            progress_cb = make_comfy_progress_callback(False)
+            used_resident = False
+            if residency:
+                # v2.227: 同参数的段直接复用常驻引擎，省掉 33~105 s 的权重加载。
+                try:
+                    from . import residency as residency_module
+
+                    used_resident = residency_module.try_render(
+                        config, output, _check_interrupted, description,
+                        env=env, cwd=work,
+                        key=(str(library), library.stat().st_mtime_ns),
+                        progress_file=progress_file, on_progress=progress_cb,
+                    )
+                except Exception as error:  # noqa: BLE001 - 常驻失败一律回退一次性
+                    logger.warning("[H3-Tela] 常驻渲染失败，回退一次性 spawn：%s", error)
+                    used_resident = False
+            if not used_resident:
+                run_output_process(
+                    [sys.executable, str(worker), str(config), str(output)],
+                    output, _check_interrupted, description,
+                    progress_file=progress_file, on_progress=progress_cb,
+                    env=env, cwd=work,
+                )
             import torch
 
             with np.load(output, allow_pickle=False) as data:
@@ -171,7 +211,11 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
 
 def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, seed, vram_budget,
                   video_shift=VIDEO_SHIFT, *, spark=None, audio_shift=AUDIO_SHIFT,
-                  swiglu_quant=None, plato_key=None, upscaler=None):
+                  swiglu_quant=None, plato_key=None, upscaler=None, spectral=None,
+                  # v2.222 (2026-12-22) 稀疏注意力细调 + 资源预算；None/"" => 不传
+                  spark_topk=None, spark_warmup=None, spark_reblock_reuse=None,
+                  ram_budget=None, spill_dir=None, preload_codecs=None,
+                  **_unused):
     import torch
     from safetensors.torch import load_file, save_file
 
@@ -194,6 +238,21 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
         command.extend(("--plato-key", str(plato_key)))
     if upscaler:
         command.extend(("--upscaler", str(upscaler)))
+    # v2.215: Spectral Tracing（0.5.23+）。CLI 侧显式传 off 也是有意义的：
+    # 引擎默认 off，但用户可能在 cfg 里选 speed。
+    if spectral:
+        command.extend(("--spectral", str(spectral)))
+    # v2.222 (2026-12-22): 稀疏注意力细调 + 资源预算，与一采 C API 侧同名同义
+    for _flag, _value in (
+        ("--spark-topk", spark_topk),
+        ("--spark-warmup", spark_warmup),
+        ("--spark-reblock-reuse", spark_reblock_reuse),
+        ("--ram-budget", ram_budget),
+        ("--spill-dir", spill_dir),
+        ("--preload-codecs", preload_codecs),
+    ):
+        if _value is not None and str(_value) != "":
+            command.extend((_flag, str(_value)))
     for lora in loras:
         command.extend(("--lora", lora.argument()))
 

@@ -2,6 +2,7 @@
   "_comment": "v2.208 插件内置口径。目的：不再依赖任何启动脚本 / 环境变量，工厂自己就能跑到定稿口径。规则：外部显式设置的同名环境变量优先（只用于临时对照实验）；没有外部设置时用这里的值。改本文件需重启 ComfyUI 生效。",
   "_source": "本表的值 = 预设① 完全对齐 084 V3 工作流（#610/#506 euler 二采 2 步 + #606 3D fp32 放大器）+ 预设③/④ 对齐（0.55 / 一采 6 步）+ 084 期已跑通的整帧/显存口径。19 号干净口径（二采 lcm + lms 平滑放大）仍可随时用 BSAI_H3_6P2_LOW_SAMPLER=lcm 与 BSAI_H3_6P2_AMP=lms 取回。原先散落在 start_8181_*.ps1 里的 BSAI_* 环境变量已全部迁入此处并从此表供默认值。",
   "_note_dump": "BSAI_H3_6P2_DUMP 默认 0（不落盘 latent）。做诊断对照时临时改成 1，会写 %TEMP%\\h3dump。",
+  "_note_headlock": "v2.215：段头锁两处 EXTRA 由 0 提到 2 —— 实测 trim=22 帧(311 帧渲染/289 帧落盘)时 6 行锁(≈20.4 帧)的解冻带正好压在裁切线上，成片首 0.3~0.7s 仍在解冻(前段尾 corr 0.81 到第 6 帧才断、第 8~11 帧 lapvar 350 vs 段中 1100)。收到 4 行(≈13.6 帧)后锁区整体落在 trim 内、留 8.4 帧全重绘余量。回退：两项改回 0。",
   "defaults": {
     "BSAI_H3_6P2_WHOLEFRAME": "1",
     "BSAI_H3_6P2_TST": "0",
@@ -20,8 +21,8 @@
     "BSAI_H3_REFINE_PIN_HEADROOM": "6.0",
     "BSAI_H3_REFINE_STEP_RECLAIM": "1",
     "BSAI_H3_REFINE_PARTIAL_PIN": "0",
-    "BSAI_H3_REFINE_HEAD_LOCK_EXTRA": "0",
-    "BSAI_H3_HEAD_LOCK_EXTRA": "0",
+    "BSAI_H3_REFINE_HEAD_LOCK_EXTRA": "2",
+    "BSAI_H3_HEAD_LOCK_EXTRA": "2",
     "BSAI_H3_FIRSTPASS_RESERVE": "4.0",
     "BSAI_H3_REF_MAX_EDGE": "896",
     "BSAI_H3_REFINE_DETAIL_LORA": "",

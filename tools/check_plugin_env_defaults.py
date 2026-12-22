@@ -38,6 +38,9 @@ EXPECT = {
     "BSAI_H3_REFINE_KF_HIRES": "1",
     "BSAI_H3_FIRSTPASS_RESERVE": "4.0",
     "BSAI_H3_REF_MAX_EDGE": "896",
+    # v2.215: 段头锁解冻带必须整体落在 trim 内(实测 trim=22 帧 / 6 行锁时越界 ~0.6 行)
+    "BSAI_H3_HEAD_LOCK_EXTRA": "2",
+    "BSAI_H3_REFINE_HEAD_LOCK_EXTRA": "2",
 }
 
 # 明令禁止出现在口径表里的旧值

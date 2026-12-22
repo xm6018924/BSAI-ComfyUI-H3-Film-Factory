@@ -191,6 +191,28 @@ def default_cfg() -> dict:
         "canvas": str(os.environ.get("BSAI_TELA_CANVAS", "") or ""),
         "canvas_mask": str(os.environ.get("BSAI_TELA_CANVAS_MASK", "") or ""),
         "canvas_denoise": float(os.environ.get("BSAI_TELA_CANVAS_DENOISE", "0") or 0),
+        # v2.215 (2026-12-22): Tela 0.5.23+ Spectral Tracing 提速（off|on|speed|on:<delta>）。
+        # 默认 "" = 不下发 = 与 0.5.24 逐位一致（已实测 0.5.24 vs 0.5.26 同参数 PSNR=inf/SSIM=1.000）。
+        # 这台 5090 Laptop(sm_120) 24G 上实测：spectral on 让 DiT 15.45s->11.33s（1.36x），
+        # 但 SSIM 只有 0.57/PSNR 16.4dB，属有损近似；要快就显式开，默认保画质。
+        "spectral": "",
+        # v2.222 (2026-12-22): 稀疏注意力细调 + 资源预算（对齐官方 recipe 与 Mie-Tela 的参数编排）
+        #   spark_topk / spark_warmup   : 稀疏块采样比例/预热比例。官方 recipe 用 0.15/0.12 提速；
+        #                                 "" = 引擎默认（0.2/0.2），与 v2.221 逐位一致。
+        #   spark_reblock_reuse         : 块排序跨窗复用。官方口径：steps<=4 应设 off
+        #                                 （多 +1% DiT 时间，换跨窗主体连续性不被稀疏排序带偏）。
+        #                                 "" = 自动：二采步数<=4 时下发 off，其余不下发。
+        #   ram_budget                  : host RAM 上限（如 56gb）。"" = 引擎默认=物理内存。
+        #                                 63.5G 机器被撑满会走 heap_host_pageable 换页，反而变慢。
+        #   spill_dir                   : 磁盘溢写目录。引擎默认落 ~/.cache/tela/spill（C 盘）。
+        #                                 给个 D/G 盘路径可避免系统盘写满，NVMe 直读也更快。
+        #   preload_codecs              : on/off。CLI 默认 off、serve 默认 on；二采显式 on 省编解码预载。
+        "spark_topk": str(os.environ.get("BSAI_TELA_SPARK_TOPK", "") or ""),
+        "spark_warmup": str(os.environ.get("BSAI_TELA_SPARK_WARMUP", "") or ""),
+        "spark_reblock_reuse": str(os.environ.get("BSAI_TELA_SPARK_REBLOCK_REUSE", "") or ""),
+        "ram_budget": str(os.environ.get("BSAI_TELA_RAM_BUDGET", "") or ""),
+        "spill_dir": str(os.environ.get("BSAI_TELA_SPILL_DIR", "") or ""),
+        "preload_codecs": str(os.environ.get("BSAI_TELA_PRELOAD_CODECS", "") or ""),
     }
 
 
@@ -359,6 +381,24 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
         _v = str(conf.get(_k) or "").strip()
         if _v:
             _adv[_k] = _v
+    # v2.222: 稀疏注意力细调 + 资源预算。一采二采都吃，但 spark_reblock_reuse 的
+    # 自动取值不同（见下），所以二采另建一份 _adv2。
+    _adv2 = {}
+    for _k in ("spark_topk", "spark_warmup", "ram_budget", "spill_dir", "preload_codecs"):
+        _v = str(conf.get(_k) or "").strip()
+        if _v:
+            _adv[_k] = _v
+            _adv2[_k] = _v
+    _reblock = str(conf.get("spark_reblock_reuse") or "").strip()
+    if _reblock:
+        _adv["spark_reblock_reuse"] = _reblock
+        _adv2["spark_reblock_reuse"] = _reblock
+    elif int(conf.get("refine_steps") or 0) <= 4:
+        # 官方口径：steps<=4 时块排序跨窗复用会让稀疏块排序在窗与窗之间漂，
+        # 主体/背景连续性先被带偏。二采默认 3 步，属下限区间，这里只给二采下发 off。
+        _adv2["spark_reblock_reuse"] = "off"
+    # v2.215: Spectral Tracing 只给一采（草稿）。二采是精修，粗到细会毁细节，永远不下发。
+    _spectral1 = str(conf.get("spectral") or "").strip()
     if str(conf.get("canvas") or "").strip():
         _adv["canvas"] = str(conf["canvas"]).strip()
         if str(conf.get("canvas_mask") or "").strip():
@@ -373,7 +413,7 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
         log(f"[H3 Tela] ⚠️ 2采不支持 sampler={_sampler2}，本段二采仍用 euler")
         _sampler2 = "euler"
     if _adv or _sampler1 != "lcm" or _sampler2 != "euler":
-        log(f"[H3 Tela] 0.5.19 能力位: sampler {_sampler1}/{_sampler2} "
+        log(f"[H3 Tela] 能力位: sampler {_sampler1}/{_sampler2} "
             f"{' '.join(f'{k}={v}' for k, v in _adv.items()) or '(无)'}")
 
     # ---- v2.182: 一采 knots。留空 = Pika 官方 6 步曲线（0.5.18 原配方，逐位不变）----
@@ -393,6 +433,7 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
             (pika_lora,), images, None, _audio,
             preview=False, video_shift=float(conf["video_shift"]), audio_mode=_mode,
             text_encoder=conf["text_encoder"], video_vae=conf["video_vae"], audio_vae=conf["audio_vae"],
+            spectral=_spectral1 or None,
             **_adv,
         )
 
@@ -448,7 +489,7 @@ def render_clip(*, prompt, ref_images, frames, width, height, seed,
         video_up, audio_latent,
         _strip_keyframes(positive),
         conf["checkpoint"], (taomate_lora,), _sampler2, sigmas, int(seed), conf["vram_budget"],
-        **_adv,
+        **_adv2,
     )
     video_out = refined["samples"]
     log(f"[H3 Tela] 2采完成: video latent {tuple(video_out.shape)} "

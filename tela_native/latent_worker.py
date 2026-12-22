@@ -22,6 +22,18 @@ ADVANCED_OPTIONS = (
     ("upscaler", "upscaler"),
     ("canvas", "canvas"),
     ("mask", "mask"),
+    # v2.215 (2026-12-22): Tela 0.5.23+ Spectral Tracing（前几步跑 0.65x 潜空间 + DCT 提到全分辨率）。
+    # 值为 off|on|speed，空字符串=不下发（退回 0.5.22 的选项集）。
+    ("spectral", "spectral"),
+    # v2.222 (2026-12-22): 稀疏注意力细调 + 资源预算直通项。
+    # 官方 CLI 是 `--spark-topk 0.15` 形式，C API 侧统一写成 `spark-topk=0.15`（与 vram-budget 同构）。
+    # 空值不下发 => 选项集与 v2.221 完全一致。
+    ("spark_topk", "spark-topk"),
+    ("spark_warmup", "spark-warmup"),
+    ("spark_reblock_reuse", "spark-reblock-reuse"),
+    ("ram_budget", "ram-budget"),
+    ("spill_dir", "spill-dir"),
+    ("preload_codecs", "preload-codecs"),
 )
 SUPPORTED_H3_ABIS = (2, 4, 5)
 PREVIEW_DEFAULTS = {"interval": 1.0, "size": 256, "frames": 1, "fps": 12, "decoder": "Latent2RGB"}
@@ -485,11 +497,109 @@ def bind(library):
     library.h3_set_progress.restype = None
     library.h3_close.argtypes = [c.c_void_p]
     library.h3_close.restype = None
+    # v2.227 (2026-12-22): 常驻会话需要的两个符号。0.5.20+ 导出为 tela_ 前缀，
+    # NativeLibrary 代理会自动回退；旧运行时没有这两个符号时保持一次性语义。
+    try:
+        library.h3_free_vram.argtypes = [c.c_void_p]
+        library.h3_free_vram.restype = c.c_int
+        library.h3_set.argtypes = [c.c_void_p, c.POINTER(c.c_char_p), c.c_int]
+        library.h3_set.restype = c.c_int
+    except AttributeError:
+        pass
     return abi, input_type
+
+
+def supports_residency(library) -> bool:
+    """运行时是否具备常驻所需符号（h3_free_vram / h3_set）。"""
+    return hasattr(library, "h3_free_vram") and hasattr(library, "h3_set")
 
 
 def dll_search_path(path):
     return os.add_dll_directory(str(path.parent)) if os.name == "nt" else nullcontext()
+
+
+class EngineSession:
+    """常驻引擎会话（v2.227）。
+
+    与一次性 render 的差别：library / engine 跨多次 render 复用。
+      load()       首次加载 dll + bind；同一 dll 后续直接返回
+      configure()  options 不变 => 复用（零成本）；变了 => h3_set "reset"+options 重配
+      free_vram()  h3_free_vram —— 让出显存但保留引擎（park）
+      close()      h3_close + 卸载 dll 搜索目录
+
+    实测依据：本机 11 GiB INT4 权重 + 13.9 GiB 编码器首次加载约 33.4 s，
+    复用后每段只剩 DiT + 解码。多段任务的加速就来自这里。
+    """
+
+    def __init__(self):
+        self.library = None
+        self.engine = None
+        self.options = None
+        self.path = None
+        self.abi = None
+        self.input_type = None
+        self._search = None
+
+    def load(self, path):
+        if self.library is None:
+            self._search = dll_search_path(path)
+            self._search.__enter__()
+            self.library = load_library(path)
+            self.abi, self.input_type = bind(self.library)
+            self.path = str(path)
+        elif str(path) != self.path:
+            raise RuntimeError(
+                f"常驻 worker 内 Tela 库发生切换（{self.path} -> {path}），已中止本次渲染。")
+        return self.library, self.abi, self.input_type
+
+    def configure(self, options, path_encoding):
+        encoded = [encode_native_option(option, path_encoding) for option in options]
+        if self.engine is None:
+            argv = (c.c_char_p * len(encoded))(*encoded)
+            self.engine = self.library.h3_open(argv, len(encoded))
+            if not self.engine:
+                raise RuntimeError(native_error(self.library.h3_error(None)))
+            print(f"tela_worker engine=open pid={os.getpid()}", file=sys.stderr, flush=True)
+        elif list(options) != self.options:
+            argv = (c.c_char_p * (len(encoded) + 1))(b"reset", *encoded)
+            if self.library.h3_set(self.engine, argv, len(encoded) + 1):
+                error = native_error(self.library.h3_error(self.engine))
+                self.close_engine()
+                raise RuntimeError(error)
+            print(f"tela_worker engine=updated pid={os.getpid()}", file=sys.stderr, flush=True)
+        else:
+            print(f"tela_worker engine=reused pid={os.getpid()}", file=sys.stderr, flush=True)
+        self.options = list(options)
+        return self.engine
+
+    def free_vram(self):
+        if self.engine is not None:
+            if self.library.h3_free_vram(self.engine):
+                raise RuntimeError(native_error(self.library.h3_error(self.engine)))
+
+    def close_engine(self):
+        if self.engine:
+            self.library.h3_close(self.engine)
+            self.engine = None
+            self.options = None
+
+    def close(self):
+        try:
+            self.close_engine()
+        finally:
+            if self._search is not None:
+                try:
+                    self._search.__exit__(None, None, None)
+                except OSError:
+                    pass
+                self._search = None
+            self.library = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 
 def load_pcm(job, key):
@@ -535,7 +645,7 @@ def populate_media(inputs, abi, guide, fps, guide_sound, guide_rate, sound, soun
         inputs.audio_ref_count = len(audio_refs)
 
 
-def render(job, output):
+def render(job, output, session=None):
     import numpy as np
     from PIL import Image
 
@@ -545,14 +655,18 @@ def render(job, output):
     print(f"render_settings sampling={sampling} frames={job['frames']} "
           f"size={job['width']}x{job['height']} budget={job['vram_budget']}", file=sys.stderr, flush=True)
     path = Path(job["library"]).resolve()
-    with dll_search_path(path):
-        library = load_library(path)
-        abi, input_type = bind(library)
-        print(f"render_settings H3 ABI {abi} library={path} symbols={library.symbol_prefix}*",
-              file=sys.stderr, flush=True)
-        options = generation_options(job, abi) if "sampler" in job else pika_options(job, abi)
+    resident = session is not None
+    with (nullcontext() if resident else dll_search_path(path)):
+        if resident:
+            library, abi, input_type = session.load(path)
+        else:
+            library = load_library(path)
+            abi, input_type = bind(library)
+        print(f"render_settings H3 ABI {abi} library={path} symbols={library.symbol_prefix}* "
+              f"mode={'resident' if resident else 'oneshot'}", file=sys.stderr, flush=True)
+        raw_options = generation_options(job, abi) if "sampler" in job else pika_options(job, abi)
         path_encoding = "utf-8" if library.symbol_prefix == "tela_" else "mbcs"
-        options = [encode_native_option(option, path_encoding) for option in options]
+        options = [encode_native_option(option, path_encoding) for option in raw_options]
         native_options = (c.c_char_p * len(options))(*options)
         references = []
         for image_path in job["references"]:
@@ -574,9 +688,12 @@ def render(job, output):
         audio_refs = [(np.load(item["path"], mmap_mode="r", allow_pickle=False), item["rate"])
                       for item in job.get("audio_refs", ())]
         populate_media(inputs, abi, guide, job.get("guide_fps", 24), guide_sound, guide_rate, sound, sound_rate, audio_refs)
-        engine = library.h3_open(native_options, len(options))
-        if not engine:
-            raise RuntimeError(native_error(library.h3_error(None)))
+        if resident:
+            engine = session.configure(raw_options, path_encoding)
+        else:
+            engine = library.h3_open(native_options, len(options))
+            if not engine:
+                raise RuntimeError(native_error(library.h3_error(None)))
         callback_ref = None
         progress_path = Path(job["progress_file"]) if job.get("progress_file") else None
         if progress_path is not None:
@@ -640,11 +757,71 @@ def render(job, output):
         finally:
             if callback_ref is not None:
                 library.h3_set_progress(engine, None, None)
-            library.h3_close(engine)
+            if not resident:
+                # 常驻会话由 EngineSession 统一 close，这里只清进度回调。
+                library.h3_close(engine)
+
+
+def serve_worker():
+    """常驻 worker（v2.227）：stdin 每行一条 JSON，结果写回 response 文件。
+
+    operation:
+      render   渲染一段（config=render.json 路径，output=npz 路径）
+      park     让出显存但保留引擎（ComfyUI 申请显存时由宿主侧触发）
+      stop     退出
+
+    任何一次渲染失败都写 ok=false 并结束进程：宿主持有者会关掉 worker、
+    回退到一次性 spawn，不会让坏状态留在常驻进程里。
+    """
+    import traceback
+
+    home = Path.cwd()
+    with EngineSession() as session:
+        for line in sys.stdin.buffer:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            operation = message.get("operation")
+            response = Path(message["response"])
+            if operation == "stop":
+                return
+            result = {"ok": True}
+            try:
+                if operation == "park":
+                    session.free_vram()
+                    print("tela_worker engine=parked", file=sys.stderr, flush=True)
+                elif operation == "render":
+                    config = Path(message["config"])
+                    job = json.loads(config.read_text(encoding="utf-8"))
+                    os.chdir(config.parent)
+                    try:
+                        for key in ("first_frame", "last_frame"):
+                            if job.get(key):
+                                job[key] = str(Path(job[key]).resolve())
+                        render(job, message["output"], session)
+                    finally:
+                        os.chdir(home)
+                else:
+                    raise ValueError(f"未知的 Tela worker 命令: {operation}")
+            except Exception as error:  # noqa: BLE001 - 任何异常都必须回报并退出
+                traceback.print_exc()
+                session.close_engine()
+                result = {"ok": False, "message": f"{type(error).__name__}: {error}"}
+            pending = response.with_suffix(".tmp")
+            pending.write_text(json.dumps(result), encoding="utf-8")
+            pending.replace(response)
+            if not result["ok"]:
+                return
 
 
 if __name__ == "__main__":
-    if sys.argv[1] in ("--abi", "--verify-abi"):
+    if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        serve_worker()
+    elif sys.argv[1] in ("--abi", "--verify-abi"):
         path = Path(sys.argv[2]).resolve()
         with dll_search_path(path):
             library = load_library(path)
