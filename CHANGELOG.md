@@ -7,6 +7,40 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.239 一镜到底段间交接全部搬回 trim 区（2026-12-23）
+
+**用户口径**：全球全网搜集最佳一镜到底实现机制，把这个插件的机制完善掉。
+
+**调研**：官方 ComfyUI H3 文档（`ContextWindows` 的 fuse_method=pyramid/overlap-linear + freenoise、
+`MotionContext` 的 anchor_mode=head + keyframes + trim、`MotionContextTrim` 的 match_tail / geiru_drop）、
+tritant MiniMax H3 Extender、Contex-Loop、FramePack anti-drifting、FreeNoise、BlockVid 块级噪声调度、
+Rolling Forcing、Wan ContextWindows 的 fuse/causal_window_fix —— 全部指向同一条：**重叠区渲完就裁掉，
+交接只在重叠区里完成，成片可见区必须是完全生成的画面**。详见
+`docs/一镜到底机制-全球最佳实践调研与v2.239落地-20261223.md`。
+
+**根因（v2.236~v2.238 的结构错误）**：`_n_head = trim_rows(17) + thaw_rows(12) = 29 行`，
+强锁只覆盖被裁掉的 17 行，**解冻带 12 行落在成片开头**；v2.237 又用"重复上段末行 12 次"补齐，
+于是每段成片前 ≈40 帧（1.67s）是**半冻结**状态。二采只有 2 步 / denoise 0.45，必须在这段里
+"从近乎静止的 latent 硬撑出运动" —— 成片第 13 帧塌成色块（lapvar 34.9 vs 段中 458）、
+第 56 帧后突然换成模型自编构图（"段2段首跳变新的渲染画面"）。两个症状是同一个几何错误。
+
+**改法**：
+- 新增 `_ff_oneshot_seam_geometry()`：`n_head` 恒等于 trim 行数，三段式分配
+  强锁 → 交权 → 全自由。084 期（trim 56 帧 / 17 行）= `3 + 12 + 2`（≈10.2 + 40.8 + 6.8 帧）。
+- 新增 `_ff_oneshot_seam_weights()`：mask 与初始噪声共用一条 smoothstep 曲线，
+  强锁段噪声恒 0（锚点零污染），ramp 段 0→0.20，全自由段 0.20。
+- 一采：`_src` 与上一段尾**真帧一一对应**，**删除 v2.237 的"末行重复 12 行"**（那正是成片里的死帧）。
+- 二采（非分块 + 分块首块）：`pad_rows` 归零、同曲线重建 mask；几何参数经 `_FF_SEAM_CACHE`
+  （`head_lock_strict_rows/ramp_rows/burn_rows/seam_mode`）直传，两遍逐行一致。
+- 成片首帧因此 mask=1.0 —— 完全生成的干净画面，二采只做超分/细节。
+- 开关：代码默认 `trim`；`plugin_env_defaults.json` 同步 `BSAI_H3_ONESHOT_SEAM_MODE=trim`、
+  `BSAI_H3_ONESHOT_THAW_ROWS=12`。对照实验可临时 `=legacy` 回到 v2.236 旧结构。
+
+**自检**：`py_compile` OK；`check_plugin_env_defaults` 全通过；`check_seam_guards` FAIL 0；
+`check_pipeline_recipes` 全通过；`check_quickbar_enum_sync` SYNC OK；`check_one_shot_route_rules`
+仍是改动前那 5 项既有失败（段中换场簇）；离线几何脚本验证 10 组 trim 行数（1/3/5/8/12/17/21/26/29/34）
+全部严格相加、strict 段噪声为 0、ramp 单调 0→1。
+
 ### v2.238 一镜到底永久取消硬切拦截（2026-12-23）
 
 **用户口径**：取消一镜到底模式下的硬切拦截，从此不再需要该功能。一镜到底必须靠自身机制做到不切镜、不转场、不硬切过渡。

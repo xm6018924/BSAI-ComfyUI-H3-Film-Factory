@@ -38,7 +38,11 @@ EXPECT = {
     "BSAI_H3_REFINE_KF_HIRES": "1",
     "BSAI_H3_FIRSTPASS_RESERVE": "4.0",
     "BSAI_H3_REF_MAX_EDGE": "896",
-    # v2.215: 段头锁解冻带必须整体落在 trim 内(实测 trim=22 帧 / 6 行锁时越界 ~0.6 行)
+    # v2.239: 一镜到底段间交接整体落在被裁掉的 trim 区内(新默认口径),
+    # 交权带 12 行; legacy 才是 v2.236「成片开头解冻」的旧结构。
+    "BSAI_H3_ONESHOT_SEAM_MODE": "trim",
+    "BSAI_H3_ONESHOT_THAW_ROWS": "12",
+    # v2.236 起代码已忽略的两项(保留只为老工作流不报错)
     "BSAI_H3_HEAD_LOCK_EXTRA": "2",
     "BSAI_H3_REFINE_HEAD_LOCK_EXTRA": "2",
 }

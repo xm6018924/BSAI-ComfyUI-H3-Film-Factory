@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -6635,6 +6635,88 @@ def _ff_head_lock_rows_2x(dst, hrows, clip_index, mode=None, pad_rows=0):
         return None
 
 
+# ══ v2.239 一镜到底段间交接几何(全球机制对齐) ════════════════════════════════
+# 调研结论(官方 ComfyUI MiniMax H3 文档 + MiniMax H3 Extender + Motion Context
+# V2 + FramePack anti-drifting + FreeNoise + Wan/ContextWindows fuse):
+#   一镜到底的段间处理**只做两件事** —— (1) 上一段尾帧作为**条件**(keyframe /
+#   motion context)喂给下一段; (2) 下一段多渲一段重叠区, 渲完把重叠区**裁掉**。
+#   官方 MotionContextTrim 的重叠区是 22 帧级(我们 trim=56 帧), 官方没有任何
+#   "在成片区里冻结若干行再解冻"的做法 —— 冻结必然带来两种下场: 冻结段死帧
+#   (观感=画面顿住) 和解冻瞬间模型突然自编新构图(观感=段首跳变/色块)。
+# v2.236/v2.236b 把解冻带放在 **成片开头**(trim 之后的 12 行), 于是每一段的
+# 前 1.67s 都在"半冻结"状态里: 成片第 13 帧塌成色块、第 56 帧突然换成模型自己
+# 的画面 —— 两个症状是同一个几何错误的两种表现。
+# v2.239: 交接全部搬回 **被裁掉的 trim 区** 内完成 ——
+#   [0, strict)              强锁: 一一对应上一段尾真帧(不再重复末行 → 无死帧)
+#   [strict, strict+ramp)    金字塔/smoothstep 权重把控制权交回模型
+#   [trim- burn, trim)       全自由(成片首帧之前模型已能自己走 2 行≈7 帧)
+#   成片首帧(mask=1)因此是**完全生成**的干净画面, 而不是"冻住的上一帧"
+#   被 2 步二采(denoise 0.45)硬撑出来的块状贴图。
+# 开关(只用于对照实验, 默认口径写死在代码里): BSAI_H3_ONESHOT_SEAM_MODE=legacy
+_OS_SEAM_MODE_DEFAULT = "trim"
+
+
+def _ff_oneshot_seam_geometry(trim_rows, thaw_rows=None):
+    """v2.239: 一镜到底段头交接的几何分配 → (n_head, strict_rows, ramp_rows, burn_rows)。
+
+    n_head = 需要锁/扰动的总行数, 恒等于 trim 行数(全部落在被裁掉的区域)。
+    strict = 强锁行(与上一段尾真帧一一对应); ramp = 平滑交权行(smoothstep);
+    burn   = 成片首帧之前的全自由行(让二采有"已经走起来"的画面可承接)。
+    """
+    try:
+        n = int(trim_rows)
+    except (TypeError, ValueError):
+        n = 0
+    if n < 1:
+        return 0, 0, 0, 0
+    if n < 3:
+        # 极短重叠(trim<10 帧): 没有空间做交权, 整行强锁(它本来就会被裁掉)
+        return n, n, 0, 0
+    try:
+        ramp_cap = int(thaw_rows) if thaw_rows else 12
+    except (TypeError, ValueError):
+        ramp_cap = 12
+    ramp_cap = max(1, min(ramp_cap, 16))
+    burn = min(2, max(0, n - 3))
+    strict = max(1, min(n - burn, int(round(n * 0.18))))
+    ramp = n - strict - burn
+    if ramp < 1:
+        ramp = 1
+        strict = max(0, n - ramp - burn)
+        burn = n - strict - ramp
+    elif ramp > ramp_cap:
+        # 交权行数封顶, 多出来的行退回强锁(锚点更硬, 曲线不被拉平)
+        strict += ramp - ramp_cap
+        ramp = ramp_cap
+    return n, strict, ramp, burn
+
+
+def _ff_oneshot_seam_weights(n_head, strict_rows, ramp_rows, burn_rows,
+                             device=None, dtype=None):
+    """v2.239: 段头交接的 (重绘权重 w, 初始噪声权重 nw) 两个 1D 张量。
+
+    w 与 noise_mask 同义: 0=原样保留上一段尾, 1=完全由本段重绘。
+    nw 只用于一采初始 latent 的轻扰动(strict 段恒 0, 绝不污染锚点)。
+    """
+    n = max(0, int(n_head or 0))
+    if n < 1:
+        return None, None
+    kw = {"device": device, "dtype": (dtype or torch.float32)}
+    w = torch.zeros(n, **kw)
+    s = max(0, min(int(strict_rows or 0), n))
+    r = max(0, min(int(ramp_rows or 0), n - s))
+    if r > 0:
+        # smoothstep(3t²-2t³): 两端导数为 0 → 起步仍贴锚点, 收尾不再突然放开
+        t = torch.linspace(0.0, 1.0, r + 1, device=device, dtype=kw["dtype"])[1:]
+        w[s:s + r] = t * t * (3.0 - 2.0 * t)
+    if s + r < n:
+        w[s + r:] = 1.0
+    nw = w * 0.20
+    if s > 0:
+        nw[:s] = 0.0
+    return w, nw
+
+
 def _ff_upscaler_weight_path(name):
     """权重文件名 -> 绝对路径; 找不到返回空串。"""
     if not name:
@@ -8712,6 +8794,10 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     # 重绘 → 段间跳帧/漂移(双采无缝档实测跳帧根因)。二采对同样行数锁 keep。
     _os_head_rows = 0
     _os_trim_rows2 = 0
+    _os_strict2 = 0
+    _os_ramp2 = 0
+    _os_burn2 = 0
+    _os_seam_mode2 = "legacy"
     try:
         _nm_os = latent.get("noise_mask")
         if _nm_os is not None:
@@ -8739,9 +8825,26 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     _os_head_rows = max(1, min(int(round(_ch_rows * _sc_os)), _t2_os))
                     _os_trim_rows2 = max(1, min(int(round(_ch_trim * _sc_os)),
                                                 _os_head_rows))
-                    print(f"[H3 Extender] v2.236 二采段头锚点: 一采锁 {_ch_rows} 行(T={_ch_t1}) → "
-                          f"二采锁 {_os_head_rows} 行(T={_t2_os}: 真锁 {_os_trim_rows2} 行 + "
-                          f"解冻带 {_os_head_rows - _os_trim_rows2} 行), 锁源=上一段 2x 高清尾 latent",
+                    # v2.239: 交接几何(强锁/交权/全自由)也由一采直传, 二采按同一条
+                    # 曲线重建 mask —— 两遍口径必须逐行一致, 否则二采会把一采已经
+                    # 交给模型的成片首帧又按旧曲线冻回去。
+                    _ch_strict = int(_FF_SEAM_CACHE.get("head_lock_strict_rows", 0) or 0)
+                    _ch_burn = int(_FF_SEAM_CACHE.get("head_lock_burn_rows", 0) or 0)
+                    _os_seam_mode2 = str(
+                        _FF_SEAM_CACHE.get("head_lock_seam_mode", "legacy") or "legacy")
+                    if _os_seam_mode2 == "trim":
+                        _os_strict2 = max(0, min(int(round(_ch_strict * _sc_os)),
+                                                 _os_head_rows))
+                        _os_burn2 = max(0, min(int(round(_ch_burn * _sc_os)),
+                                               _os_head_rows - _os_strict2))
+                        _os_ramp2 = max(0, int(_os_head_rows) - _os_strict2 - _os_burn2)
+                    else:
+                        _os_strict2 = _os_trim_rows2
+                        _os_ramp2 = max(0, int(_os_head_rows) - _os_strict2)
+                        _os_burn2 = 0
+                    print(f"[H3 Extender] v2.239 二采段头锚点: 一采 {_ch_rows} 行(T={_ch_t1}) → "
+                          f"二采 {_os_head_rows} 行(T={_t2_os}: 强锁 {_os_strict2} + 交权 {_os_ramp2}"
+                          f" + 全自由 {_os_burn2}, 模式={_os_seam_mode2}), 锁源=上一段 2x 高清尾 latent",
                           flush=True)
                 else:
                     # 兜底(旧路径): 只有 mask 头部确实存在 0.0 行时才命中
@@ -8754,11 +8857,19 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     if _zr_os >= 1:
                         _os_head_rows = _zr_os
                         _os_trim_rows2 = _zr_os
+                        _os_strict2 = _zr_os
+                        _os_ramp2 = 0
+                        _os_burn2 = 0
+                        _os_seam_mode2 = "legacy"
                         print(f"[H3 Extender] v2.236 二采段头锚点(兜底计数): {_os_head_rows} 行",
                               flush=True)
     except Exception:
         _os_head_rows = 0
         _os_trim_rows2 = 0
+        _os_strict2 = 0
+        _os_ramp2 = 0
+        _os_burn2 = 0
+        _os_seam_mode2 = "legacy"
 
     x0_output = {}
     total_steps = sigmas.shape[0] - 1
@@ -10738,9 +10849,12 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                             #   (形状/几何与二采 latent 一致), 段首从此是高清延续而不是放大块。
                             # 关掉回到旧行为: BSAI_H3_HEAD_LOCK_SRC=off
                             _hl_src = "samples"
+                            # v2.239: trim 模式下 _src 与上段 2x 尾 latent **一一对应**
+                            # (锁区整体落在被裁掉的 trim 内), 不再需要 pad_rows 重复末行。
                             _rows_hl = _ff_head_lock_rows_2x(
                                 _s_v_os, _hrows_os, clip_index,
-                                pad_rows=(int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else 0))
+                                pad_rows=(0 if _os_seam_mode2 == "trim" else
+                                          (int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else 0)))
                             if _rows_hl is not None:
                                 _s_v_os = torch.cat([_rows_hl, _s_v_os[:, :, _hrows_os:]], dim=2)
                                 _hl_src = "prev2x"
@@ -10754,17 +10868,30 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 _rlm_os[0] = _rv_os
                                 _r_latent["samples"] = _ff_wrap_members(_rlm_os, _rln_os)
                                 _vmask_os = torch.ones_like(_rv_os)
-                                # v2.236 (2026-12-23): 段头 mask 由"全 0 糊死"改为
-                                # 真锁(trim 行) 0.0 + 解冻带 0→1·t² —— 真锁区严格延续
-                                # 上一段 2x 尾 latent, 解冻带落在成片开头平滑放开。
-                                # 全 0 糊死会让段首 0.58s 完全静止; 直接 1.0 又会重绘。
-                                _tr2_os = int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else int(_hrows_os)
-                                _tr2_os = max(1, min(_tr2_os, int(_hrows_os)))
-                                _vmask_os[:, :, :_tr2_os] = 0.0
-                                for _k2_os in range(_tr2_os, int(_hrows_os)):
-                                    _t2n_os = (_k2_os - _tr2_os + 1) / max(1, int(_hrows_os) - _tr2_os)
-                                    _u2_os = min(1.0, max(0.0, _t2n_os))
-                                    _vmask_os[:, :, _k2_os] = _u2_os * _u2_os * (3.0 - 2.0 * _u2_os)
+                                # v2.239: 二采段头 mask 与一采同一曲线(强锁0.0 → smoothstep
+                                # 交权 → 全自由1.0), 整段在 trim 内; 成片首帧起 mask=1.0,
+                                # 二采只做超分/细节, 不再把冻住的上一帧硬撑成块状贴图。
+                                # 旧(v2.236)口径把解冻带放在成片开头, 已由 legacy 保留。
+                                if _os_seam_mode2 == "trim":
+                                    _w2_v, _ = _ff_oneshot_seam_weights(
+                                        int(_hrows_os), int(_os_strict2),
+                                        int(_os_ramp2), int(_os_burn2),
+                                        device=_rv_os.device, dtype=_rv_os.dtype)
+                                    if _w2_v is not None:
+                                        _vmask_os[:, :, :int(_hrows_os)] = _w2_v.view(
+                                            1, 1, int(_hrows_os), 1, 1)
+                                    _lock_txt2 = (f"强锁 {_os_strict2} 行 0.0 + 交权 {_os_ramp2} 行"
+                                                  f" + 全自由 {_os_burn2} 行(全在 trim 内)")
+                                else:
+                                    _tr2_os = int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else int(_hrows_os)
+                                    _tr2_os = max(1, min(_tr2_os, int(_hrows_os)))
+                                    _vmask_os[:, :, :_tr2_os] = 0.0
+                                    for _k2_os in range(_tr2_os, int(_hrows_os)):
+                                        _t2n_os = (_k2_os - _tr2_os + 1) / max(1, int(_hrows_os) - _tr2_os)
+                                        _u2_os = min(1.0, max(0.0, _t2n_os))
+                                        _vmask_os[:, :, _k2_os] = _u2_os * _u2_os * (3.0 - 2.0 * _u2_os)
+                                    _lock_txt2 = (f"真锁 {_tr2_os} 行 0.0 + 解冻带 "
+                                                  f"{int(_hrows_os) - _tr2_os} 行 0→1·smoothstep")
                                 _a_part_os = _rlm_os[1]
                                 if float(_r_audio) >= 0.5:
                                     _amask_os = torch.ones((1, 1, 1, int(_a_part_os.shape[-1])),
@@ -10773,8 +10900,8 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     _amask_os = torch.zeros((1, 1, 1, int(_a_part_os.shape[-1])),
                                                            dtype=_rv_os.dtype, device=_rv_os.device)
                                 _r_latent["noise_mask"] = comfy.nested_tensor.NestedTensor((_vmask_os, _amask_os))
-                                print(f"[H3 Extender] v2.236 非分块二采段头锚点: 段头 {_hrows_os} 行"
-                                      f"(真锁 {_tr2_os} 行 0.0 + 解冻带 {int(_hrows_os) - _tr2_os} 行 0→1·smoothstep) "
+                                print(f"[H3 Extender] v2.239 非分块二采段头锚点: 段头 {_hrows_os} 行"
+                                      f"({_lock_txt2}) "
                                       f"锁定为"
                                       f"{'上一段 2x 尾 latent(v2.160 高清源)' if _hl_src == 'prev2x' else '一采延续画面'}"
                                       f"(接缝零二次重绘)", flush=True)
@@ -12410,7 +12537,8 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                         # v2.160: 段头锁行改用上一段 2x 尾 latent 内容(同非分块路径)
                                         _rows_hl0 = _ff_head_lock_rows_2x(
                                             _s_v_os, _hrows_os, clip_index,
-                                            pad_rows=(int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else 0))
+                                            pad_rows=(0 if _os_seam_mode2 == "trim" else
+                                                      (int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else 0)))
                                         if _rows_hl0 is not None:
                                             _s_v_os = torch.cat([_rows_hl0, _s_v_os[:, :, _hrows_os:]], dim=2)
                                         else:
@@ -12422,14 +12550,23 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                             _cl_m0[0] = _cv_os
                                             _chunk_latent["samples"] = _ff_wrap_members(_cl_m0, _cl_n0)
                                             _mask_h0 = torch.ones_like(_cv_os)
-                                            # v2.236: 真锁(trim 行)0.0 + 解冻带 0→1·t²
-                                            _tr2_h0 = int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else int(_hrows_os)
-                                            _tr2_h0 = max(1, min(_tr2_h0, int(_hrows_os)))
-                                            _mask_h0[:, :, :_tr2_h0] = 0.0
-                                            for _k2_h0 in range(_tr2_h0, int(_hrows_os)):
-                                                _t2n_h0 = (_k2_h0 - _tr2_h0 + 1) / max(1, int(_hrows_os) - _tr2_h0)
-                                                _u2_h0 = min(1.0, max(0.0, _t2n_h0))
-                                                _mask_h0[:, :, _k2_h0] = _u2_h0 * _u2_h0 * (3.0 - 2.0 * _u2_h0)
+                                            # v2.239: 与一采/非分块二采同一条交接曲线
+                                            if _os_seam_mode2 == "trim":
+                                                _w0_v, _ = _ff_oneshot_seam_weights(
+                                                    int(_hrows_os), int(_os_strict2),
+                                                    int(_os_ramp2), int(_os_burn2),
+                                                    device=_cv_os.device, dtype=_cv_os.dtype)
+                                                if _w0_v is not None:
+                                                    _mask_h0[:, :, :int(_hrows_os)] = _w0_v.view(
+                                                        1, 1, int(_hrows_os), 1, 1)
+                                            else:
+                                                _tr2_h0 = int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else int(_hrows_os)
+                                                _tr2_h0 = max(1, min(_tr2_h0, int(_hrows_os)))
+                                                _mask_h0[:, :, :_tr2_h0] = 0.0
+                                                for _k2_h0 in range(_tr2_h0, int(_hrows_os)):
+                                                    _t2n_h0 = (_k2_h0 - _tr2_h0 + 1) / max(1, int(_hrows_os) - _tr2_h0)
+                                                    _u2_h0 = min(1.0, max(0.0, _t2n_h0))
+                                                    _mask_h0[:, :, _k2_h0] = _u2_h0 * _u2_h0 * (3.0 - 2.0 * _u2_h0)
                                             _a_h0 = _cl_m0[1]
                                             if float(_r_audio) >= 0.5:
                                                 _amask_h0 = torch.ones((1, 1, 1, int(_a_h0.shape[-1])),
@@ -25397,16 +25534,35 @@ class BSAIH3FilmFactory:
                         if _thaw_rows <= 0:
                             _thaw_rows = 12
                         _thaw_rows = max(1, min(_thaw_rows, 16))
-                        _n_head = int(_trim_rows) + int(_thaw_rows)
+                        # v2.239: 交接几何(默认 trim 模式) —— 全部落在被裁掉的 trim 区内,
+                        # 成片首帧已是完全生成画面。legacy 才回到 "trim 强锁 + 成片开头
+                        # 12 行解冻带" 的旧结构(留作 A/B 对照, 不作默认)。
+                        try:
+                            _os_seam_mode = str(
+                                os.environ.get("BSAI_H3_ONESHOT_SEAM_MODE", "")
+                            ).strip().lower() or _OS_SEAM_MODE_DEFAULT
+                        except Exception:
+                            _os_seam_mode = _OS_SEAM_MODE_DEFAULT
+                        if _os_seam_mode == "legacy":
+                            _n_head = int(_trim_rows) + int(_thaw_rows)
+                            _os_strict_rows = int(_trim_rows)
+                            _os_ramp_rows = int(_thaw_rows)
+                            _os_burn_rows = 0
+                        else:
+                            (_n_head, _os_strict_rows,
+                             _os_ramp_rows, _os_burn_rows) = _ff_oneshot_seam_geometry(
+                                int(_trim_rows), int(_thaw_rows))
                         _fpr = 3.4  # 帧/行(17 帧 5 行 = 3.4)
                         if trim_frames:
-                            print(f"[H3 Extender] v2.236 一镜到底段头锚点: trim {_trim_n} 帧 → "
-                                  f"真锁 {_trim_rows} 行(≈{_trim_rows * _fpr:.1f} 帧, 覆盖整个 trim) + "
-                                  f"解冻带 {_thaw_rows} 行(≈{_thaw_rows * _fpr:.1f} 帧, 落在成片开头) = "
-                                  f"共锁 {_n_head} 行(≈{_n_head * _fpr:.1f} 帧); "
-                                  f"成片段首从上一段尾延续态原位接上, 不再自由重绘", flush=True)
+                            print(f"[H3 Extender] v2.239 一镜到底段间交接({_os_seam_mode}): trim {_trim_n} 帧 → "
+                                  f"强锁 {_os_strict_rows} 行(≈{_os_strict_rows * _fpr:.1f} 帧, 一一对应上段尾真帧) + "
+                                  f"交权带 {_os_ramp_rows} 行(≈{_os_ramp_rows * _fpr:.1f} 帧, smoothstep) + "
+                                  f"全自由 {_os_burn_rows} 行(≈{_os_burn_rows * _fpr:.1f} 帧) = "
+                                  f"共 {_n_head} 行(≈{_n_head * _fpr:.1f} 帧); "
+                                  f"整段落在被裁掉的 trim 区内, 成片段首从全生成画面开始(无死帧/无解冻跳变)",
+                                  flush=True)
                             if str(os.environ.get("BSAI_H3_HEAD_LOCK_EXTRA", "")).strip() not in ("", "0"):
-                                print("[H3 Extender] v2.236 注: 旧 env BSAI_H3_HEAD_LOCK_EXTRA 的"
+                                print("[H3 Extender] v2.239 注: 旧 env BSAI_H3_HEAD_LOCK_EXTRA 的"
                                       "「削减锁行」语义已废弃(削减=把锚点让给裁切刀), 本版忽略该值",
                                       flush=True)
                         _prev_samples = previous_proxy.get("samples") if isinstance(previous_proxy, dict) else previous_proxy
@@ -25493,43 +25649,23 @@ class BSAIH3FilmFactory:
                                             print(f"[H3 Extender] v14.215 接缝锚点重采样失败(可忽略): {_rs_err}")
                                             raise
                                     if one_shot_enabled:
-                                        # v2.236 (2026-12-23): 真锁区(整个 trim)**零扰动** ——
-                                        # 原样复制上一段尾 latent, 采样器从这里起不再发散;
-                                        # 解冻带 0.02→0.20 轻扰动, 沿 smoothstep 在成片开头
-                                        # 约 41 帧(v2.236b 起 12 行)内平滑放开。旧版 8%→20%
-                                        # 凸形扰动覆盖了全部锁行, 连 trim 区都被打散 ——
-                                        # 等于给接缝锚点预先注了噪声。
-                                        _tr_os = min(int(_trim_rows), int(_n_head))
-                                        # v2.237: 段头锁内容对齐 trim(与
-                                        # _ff_head_lock_rows_2x(pad_rows=...) 同口径)。
-                                        # 旧做法把上段尾 _n_head 行原样摊到本段头 _n_head 行,
-                                        # 成片首帧接的是"上段倒数第 _n_head-_tr_os 行"而不是
-                                        # 末帧 → 实测 clip2 首帧 = clip1 第 254 帧, 而 clip1
-                                        # 末帧是第 293 帧, 接缝倒退 39 帧(1.6s) = 跳变明显。
-                                        _need_pv = int(_n_head) - int(_tr_os)
-                                        if _need_pv >= 1 and int(_src.shape[2]) > _need_pv:
-                                            _src = torch.cat([
-                                                _src[:, :, -_need_pv:],
-                                                _src[:, :, -1:].expand(
-                                                    -1, -1, int(_tr_os), -1, -1),
-                                            ], dim=2)
-                                            print(f"[H3 Extender] v2.237 一采段头锁对齐 trim: "
-                                                  f"上段尾 {_need_pv} 行 + 末行重复 {int(_tr_os)} 行 "
-                                                  f"→ 成片首帧 = 上一段末帧", flush=True)
-                                        _nw = torch.zeros(
-                                            (1, 1, int(_n_head), 1, 1),
-                                            device=_src.device, dtype=_src.dtype,
-                                        )
-                                        _tb_os = int(_n_head) - int(_tr_os)
-                                        if _tb_os > 0:
-                                            _tw = torch.linspace(
-                                                0.0, 1.0, _tb_os,
+                                        # v2.239: 初始 latent 不再"强锁 trim + 成片开头解冻",
+                                        # 也不再重复末行凑数 —— _src 是上一段尾真帧、与本段
+                                        # 头 _n_head 行**一一对应**(同一段真实时间), 所以既没有
+                                        # 死帧(重复末行=画面顿住 1.6s)也没有解冻跳变。
+                                        # 噪声权重与 mask 同曲线: 强锁段恒 0(锚点零污染),
+                                        # 交权段随 smoothstep 抬到 0.20, 全自由段 0.20。
+                                        _mw_v, _nw_v = _ff_oneshot_seam_weights(
+                                            int(_n_head), int(_os_strict_rows),
+                                            int(_os_ramp_rows), int(_os_burn_rows),
+                                            device=_src.device, dtype=_src.dtype)
+                                        if _nw_v is None:
+                                            _nw = torch.zeros(
+                                                (1, 1, int(_n_head), 1, 1),
                                                 device=_src.device, dtype=_src.dtype,
-                                            ).clamp(0.0, 1.0)
-                                            # v2.236b: t² → smoothstep, 与 mask 曲线同步
-                                            _ts = _tw * _tw * (3.0 - 2.0 * _tw)
-                                            _nw[:, :, int(_tr_os):] = (
-                                                0.02 + 0.18 * _ts).view(1, 1, _tb_os, 1, 1)
+                                            )
+                                        else:
+                                            _nw = _nw_v.view(1, 1, int(_n_head), 1, 1)
                                         _vv2[:, :, :_n_head] = (
                                             _src * (1.0 - _nw)
                                             + torch.randn_like(_src) * _nw
@@ -25559,29 +25695,32 @@ class BSAIH3FilmFactory:
                                         _mv, _ma = torch.ones_like(_vv2), torch.ones_like(_aa)
                                     _mv = _mv.clone()
                                     if one_shot_enabled:
-                                        # v2.236 (2026-12-23): mask 0.0 真锁**覆盖整个 trim**,
-                                        # 解冻带 0→1·t² 落在成片开头 —— 成片首帧(渲染第 trim+1 帧)
-                                        # 因此正好处在"从上一段尾刚解冻"的位置, 画面严格延续。
-                                        # 旧版前 1/3 只给 0.15 轻锁、渐变从 0.3 起, 且锁行数
-                                        # 被削到 trim 以内 → 成片首帧是自由重绘画面(实测跳变)。
-                                        _tr_os = min(int(_trim_rows), int(_n_head))
-                                        for _k in range(int(_n_head)):
-                                            if _k < int(_tr_os):
-                                                _mv[:, :, _k] = 0.0
-                                            else:
-                                                _t = (_k - int(_tr_os) + 1) / max(
-                                                    1, int(_n_head) - int(_tr_os))
-                                                # v2.236b: t² → smoothstep(3t²-2t³) ——
-                                                # 两端导数为 0, 成片首帧几乎仍锁死、过渡末端
-                                                # 也不再突然放开; 12 行分摊后单行增量 ≈0.12。
-                                                _u = min(1.0, max(0.0, _t))
-                                                _mv[:, :, _k] = _u * _u * (3.0 - 2.0 * _u)
+                                        # v2.239: mask 与初始噪声共用同一条权重曲线 ——
+                                        # 强锁 0.0(严格延续上段尾真帧) → smoothstep 交权 →
+                                        # 全自由 1.0, **整段落在被裁掉的 trim 区内**。
+                                        # 成片首帧(渲染第 trim+1 行)因此 mask=1.0, 是模型
+                                        # 完全生成的画面: 不再有"冻结若干帧再突然放开"造成的
+                                        # 段首色块/重影, 也不会在成片开头突然换成新的构图。
+                                        _w_v = _mw_v
+                                        if _w_v is None:
+                                            _w_v, _ = _ff_oneshot_seam_weights(
+                                                int(_n_head), int(_os_strict_rows),
+                                                int(_os_ramp_rows), int(_os_burn_rows),
+                                                device=_mv.device, dtype=_mv.dtype)
+                                        if _w_v is not None:
+                                            _mv[:, :, :int(_n_head)] = _w_v.view(
+                                                1, 1, int(_n_head), 1, 1)
                                         _lock_desc = (
-                                            f"真锁keep(前{_tr_os}行0.0覆盖trim)"
-                                            f"+解冻带{int(_n_head) - int(_tr_os)}行0→1·smoothstep")
+                                            f"强锁{int(_os_strict_rows)}行0.0+交权{int(_os_ramp_rows)}行"
+                                            f"0→1·smoothstep+全自由{int(_os_burn_rows)}行"
+                                            f"(全在trim内, 成片首帧=全生成)")
                                         try:
                                             _FF_SEAM_CACHE["head_lock_rows"] = int(_n_head)
-                                            _FF_SEAM_CACHE["head_lock_trim_rows"] = int(_tr_os)
+                                            _FF_SEAM_CACHE["head_lock_trim_rows"] = int(_trim_rows)
+                                            _FF_SEAM_CACHE["head_lock_strict_rows"] = int(_os_strict_rows)
+                                            _FF_SEAM_CACHE["head_lock_ramp_rows"] = int(_os_ramp_rows)
+                                            _FF_SEAM_CACHE["head_lock_burn_rows"] = int(_os_burn_rows)
+                                            _FF_SEAM_CACHE["head_lock_seam_mode"] = str(_os_seam_mode)
                                             _FF_SEAM_CACHE["head_lock_t1"] = int(_vv2.shape[2])
                                             _FF_SEAM_CACHE["head_lock_at_clip"] = int(i)
                                         except Exception:
