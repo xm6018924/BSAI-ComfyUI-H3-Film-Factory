@@ -7,6 +7,33 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.232 段头解冻带裁切 + 成片帧数口径收口（2026-12-23）
+
+**真渲验收发现的两件事（3 段 v2.221 链）**
+
+1. **段首 0~19 帧发软**：clip2 成片逐帧 lapvar 173 / 543 / … / 115，第 20 帧才跳回 1549，0–8 均值只有体内的 **0.25 倍**。即「上一段尾 → 本段自由生成」的解冻带（约 20 帧 ≈0.83s）被裁切线切在中间，留在了成片开头。接缝本身是好的（1→2 末帧→首帧差 18.9 vs 体内 25.7 = **0.73×**）。
+2. **成片多 12 帧**：clip2/clip3 出片 306 帧（12.75s）而非 294 帧，AV 链 906 帧。根因两处：`_decode_clip_to_av` 复用 MP4 blob 的分支没走 `out_frames` 截尾；`_decode_single_clip_to_blob` 里 `out_frames = frames - trim`（362−56=306），尾部网格补齐帧被编进了 blob。
+
+**改法（全部在插件内部）**
+
+| 位置 | 改动 |
+|---|---|
+| `extender.py` 续接段规划 | 头部 trim 由 `ctx=22` 抬到 `_align_frame_count(ctx+20)=56`（17k+5 网格），渲染 `_align_frame_count(294+56)=362`，`out_frames=294` |
+| `extender.py` `_decode_clip_to_av` | MP4 blob 分支 + DWD 像素分支补 `out_frames` 截尾（画面与音轨同步） |
+| `motion_context_disk.py` `_decode_single_clip_to_blob` | `out_frames` 取 manifest 正片帧数（不再用 frames−trim），解码后先截尾再编码；音轨按同帧数锁尾；blob 版本 6→**7**（v6 blob 自动只重解码、不重采样） |
+| `extender.py` 导出侧 | 新增 `_ff_cap_mp4_frames()`：per-clip / clip_videos 导出后按 `out_frames` 精确裁帧（兜住旧口径 blob）；`clip_videos` 的 frames 改取 manifest `out_frames` |
+
+**v2.232 真渲复验（同工作流同参，2 段）**
+
+| 指标 | v2.221 | v2.232 |
+|---|---|---|
+| clip2 段首 0–8 / 体内 lapvar | **0.25** | **1.21** |
+| 成片帧数 | 294 / **306** / 306 | 294 / **294** |
+| AV 链总帧 | 906 | **588** |
+| 1→2 接缝比值 | 0.73× | 2.92×（S1 门口 → S2 门厅 是剧本换场，目视为正常切场） |
+
+注：段头锁行数随 trim 自动变为 14 行（≈47.6 帧 < 56，余量 8.4 帧），越界检查日志照旧打。
+
 ### v2.231 TELA 档：二采真 2X 成片 + 二采流式归因（2026-12-22）
 
 **两个必须修的问题**
