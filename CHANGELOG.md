@@ -47,6 +47,19 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 **净提速 131 s/段（−15%）**，且峰值从 22.8 GiB 降到 16.2 GiB，给 ComfyUI 留出了安全余量。物理上限在 1.99 MP × 294 帧的 activation：18 GiB 可用显存装不下「11.1 GiB 权重 + 全尺寸 activation」，所以运行时仍流式 19/50 块（加载瞬间是 50/50，`dit_stream` 阶段降到 31/50）。若要进一步回到 50/50，只剩时间分窗（`--window-frames`），会引入窗间接缝，未擅自开启。
 
+**8181 真机验收（2026-12-23，单段 294 帧，面板 `refine_enable` 仍为 `False`）**
+
+| 项目 | 旧基线 | 修复后实测 | 差值 |
+|---|---|---|---|
+| 一采 960×544 / 294 帧 | 224.7 s | **188.3 s**（DiT 170.8） | −36.4 s（−16.2%） |
+| 二采 1920×1088 / 294 帧 | 855.0 s | **806.4 s**（DiT 805.2） | −48.6 s（−5.7%） |
+| 段合计 | 1079.7 s | **994.7 s** | −85.0 s（−7.9%） |
+
+- **2X 生效证据链**：manifest `declared_refine_factor=2.0`、`output 1920×1088`、`first_pass 960×544`；二采 `latent_shape=[24,87,68,120]`（68×16=1088、120×16=1920）、引擎日志 `at 1.99 MP`；成片 `h3_clip_2456_1_1797958749.mp4` = **1920×1088 / 294 帧 / 26.6 MB**（旧 960×544 / 7.8 MB）。面板 `refine_enable=False` 下声明仍为 2.0，证明 `_FF_BUILTIN_DECL_SCALE` 与面板开关已完全解耦。
+- **二采预算生效**：日志 `dit_load budget_mib=15422 refiner=host resident=50/50`。
+- **二采未回到 50/50 的原因**：运行时 `dit_stream resident=21/50 streamed=29` → `cuda_graph=OFF(streamed_blocks)`，比 CLI 对照的 31/50 更低，差别是 **TaoMate LoRA branch 常驻 1246 MiB**（`branch_mib=1246`）叠加工厂进程占用；全程 GPU 采样峰值 **23.4 / 24 GiB 已贴顶**，继续抬 `refine_vram_budget` 只会 OOM，21/50 是当前硬件的物理边界。回到 50/50 需减 LoRA 常驻或开时间分窗，两项均未擅自启用。
+- **第 2 段（328 帧）同构复现**：一采 224.9 s（DiT 202.4）、二采 `latent_shape=[24,97,68,120]` → 1920×1088，`vram-budget=16gb` / `refiner-residency=host` 一致下发。
+
 ### v2.230 TELA 档二采并入常驻：精修不再重载 11 GiB 权重（2026-12-22）
 
 **结论**：`v2.227` 让一采跨段常驻，二采仍走 `tela.exe render --request` 的一次性进程，每段仍要重新加载 11 GiB INT4 权重 + 13.9 GiB 编码器。本版把二采也接到同一个常驻 worker 上，一段完整「一采 + 二采」只加载一次权重。
