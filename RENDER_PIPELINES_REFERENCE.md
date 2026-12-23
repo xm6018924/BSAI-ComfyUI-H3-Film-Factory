@@ -16,10 +16,10 @@
 
 | 档 | 一采+二采 | 接缝漂移 | 配套 |
 |---|---|---|---|
-| **Single-pass seamless（推荐）** | 一采N步，跳过二采 | 零漂移（链 latent 不被重绘） | turbo 8步 LoRA + beta scheduler + 6~8步 |
-| **Dual-pass HD (seam risk)** | 保留二采放大，可达2K | 有像素漂移（模糊/抖动） | 只在需要 HD 放大时用 |
-| **Dual-pass seamless (8+4)** | 8一采 + 4二采，denoise 0.45 | 已修双采接缝锚点 | 常规一镜到底 |
-| **Dual-pass seamless 2K (8+4)** | 同上 + 强制输出宽2560（1280→x2.0 / 1920→x1.33） | 已修 | 直出2K成片 |
+| **01 Single (seamless)** | 一采N步（选中回填 20，可手改），跳过二采 | 零漂移（链 latent 不被重绘） | euler/beta 完整曲线到 σ=0 |
+| **02 Dual-pass HD (seam risk)** | 1采/2采步数全按面板 | 有像素漂移（模糊/抖动） | 纯手动档：不覆盖、不夹取、不过结构闸门 |
+| **03 Dual-pass seamless (6+2)** | 6一采跑满 σ=0 + 2二采，denoise 0.45 | 已修双采接缝锚点 | 常规一镜到底（默认推荐） |
+| **04 Dual-pass seamless 2K (8+4)** | 8一采 + 4二采，denoise 0.45 + 强制输出宽2560（1280→x2.0 / 1920→x1.33） | 已修 | 直出2K成片 |
 
 ---
 
@@ -189,12 +189,12 @@
 
 | 场景 | render_pipeline | one_shot_mode | one_shot_sampling | LoRA |
 |---|---|---|---|---|
-| **日常一镜到底 MV** | Sol-H3 Self-Lift Dual-Pass | on | Dual-pass seamless (8+4) | 无（默认）或 Turbo-v4 |
-| **一镜到底 2K 成片** | 同上 | on | Dual-pass seamless 2K (8+4) | 同上 |
+| **日常一镜到底 MV** | Sol-H3 Self-Lift Dual-Pass | on | 03 Dual-pass seamless (6+2) | 无（默认）或 Turbo-v4 |
+| **一镜到底 2K 成片** | 同上 | on | 04 Dual-pass seamless 2K (8+4) | 同上 |
 | **极速预览/草稿** | PDMD 2-step Turbo Draft | off | — | pdmd_2step_lora |
-| **少步高质量一镜到底** | PDMD 4-step SelfLift Dual-Pass | on | Single-pass seamless | pdmd_4step_lora |
-| **直出1080p** | PIKA H3 Flex 6+2 | on | Single-pass seamless | pika_h3_flex_ref2va_v1 |
-| **高动态动作/长视频** | SingularityV2+Pika H3 8步 高动态长视频 | on | Dual-pass seamless (8+4) 或 Single-pass seamless | pika_h3_flex_turbo_8step_hd_ref2va + 动作LoRA三选一（一采 0.5~0.6 / 二采 0.3~0.4） |
+| **少步高质量一镜到底** | PDMD 4-step SelfLift Dual-Pass | on | 01 Single (seamless) | pdmd_4step_lora |
+| **直出1080p** | PIKA H3 Flex 6+2 | on | 01 Single (seamless) | pika_h3_flex_ref2va_v1 |
+| **高动态动作/长视频** | SingularityV2+Pika H3 8步 高动态长视频 | on | 04 Dual-pass seamless 2K (8+4) 或 01 Single (seamless) | pika_h3_flex_turbo_8step_hd_ref2va + 动作LoRA三选一（一采 0.5~0.6 / 二采 0.3~0.4） |
 | **结构控制分镜** | SolarRenderer Structure Control | off 或 on | 按需 | solarrenderer 控制LoRA + 4步LoRA |
 | **直播带货一键出片** | Live Commerce (fully automatic) | off | — | 无（12+4 配方） |
 | **4K 电影感** | 4K Direct Secret Sauce | off | — | turbo_v4_step600 + MysticXXX_V4 |

@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -8693,55 +8693,54 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     # 一采已把段头锁成上一段尾延续画面; 二采若从加噪底重绘段头, 接缝被二次
     # 重绘 → 段间跳帧/漂移(双采无缝档实测跳帧根因)。二采对同样行数锁 keep。
     _os_head_rows = 0
+    _os_trim_rows2 = 0
     try:
         _nm_os = latent.get("noise_mask")
         if _nm_os is not None:
             _nmm_os, _ = _ff_extract_members(_nm_os)
             _mvv_os = _nmm_os[0]
             if _mvv_os is not None and _mvv_os.dim() in (4, 5):
-                _zr_os = 0
-                for _r_os in range(int(_mvv_os.shape[2])):
-                    if float(_mvv_os[:, :, _r_os].min()) <= 0.0:
-                        _zr_os += 1
-                    else:
-                        break
-                if _zr_os >= 1:
-                    # v14.583 (2026-12-04 实机取证): 段头锁行必须砍到 trim 边界以内。
-                    # 一采段头锁行覆盖的是"上一段尾延续画面"(低分辨率 1 采 latent),
-                    # 二采把这些行原样挪过来并 mask=0 不重绘 → 它们在成片里就是
-                    # 1920 尺寸下的"直接 2 倍放大块"。实测 clip4 大特写: 输出第 0~8 帧
-                    # 块状 MSE 9~11(正常帧 24~53)、lapvar 230 vs 530, 肉眼就是马赛克;
-                    # 第 9 帧突然变清晰 = 锁区正好在 trim(22) 之后还残留约 3 行。
-                    # 处置: 锁行数减去 env 给的额外行数(默认 0 兼容旧行为), 让锁区
-                    # 在 trim 边界前结束; 接缝连续性仍由二采保留的尾帧 keyframe 兜底。
-                    try:
-                        _hextra_os = int(str(os.environ.get("BSAI_H3_REFINE_HEAD_LOCK_EXTRA", "0")).strip() or 0)
-                    except (TypeError, ValueError):
-                        _hextra_os = 0
-                    if _hextra_os > 0:
-                        _zr_before_os = _zr_os
-                        _zr_os = max(0, _zr_os - _hextra_os)
-                        print(f"[H3 Extender] v14.583 二采段头锁行削减: {_zr_before_os} -> {_zr_os} 行 "
-                              f"(减 {_hextra_os} 行, 防止 1 采放大块残留在成片段首)")
+                _t2_os = int(_mvv_os.shape[2])
+                # ══ v2.236 (2026-12-23): 二采段头锁行数改由一采 cache 直传 ══
+                # 旧逻辑靠"数一采 noise_mask 头部连续 min<=0 的行"推断; 但 v14.282 把
+                # 一采前几行 mask 从 0.0 改成 0.15 之后, 这个计数**恒为 0** →
+                # 整块二采段头锁被静默跳过(日志里连 v14.240 都不打印)。于是二采
+                # denoise 0.45 从加噪底重绘整段, 一采刚锁好的段头被二次重画 ——
+                # 这是"一采锁了、成片段首仍是新画面"的第二杀手。
+                # 现在: 一采锁行数按 T 比例映射到二采空间, 真锁(trim)与解冻带分别换算。
+                _ch_rows = int(_FF_SEAM_CACHE.get("head_lock_rows", 0) or 0)
+                _ch_trim = int(_FF_SEAM_CACHE.get("head_lock_trim_rows", 0) or 0)
+                _ch_t1 = int(_FF_SEAM_CACHE.get("head_lock_t1", 0) or 0)
+                _ch_clip = _FF_SEAM_CACHE.get("head_lock_at_clip", None)
+                _cache_ok = (
+                    _ch_rows >= 1 and _ch_t1 >= 1 and _t2_os >= 1
+                    and (_ch_clip is None or int(_ch_clip) == int(clip_index))
+                )
+                if _cache_ok:
+                    _sc_os = float(_t2_os) / float(_ch_t1)
+                    _os_head_rows = max(1, min(int(round(_ch_rows * _sc_os)), _t2_os))
+                    _os_trim_rows2 = max(1, min(int(round(_ch_trim * _sc_os)),
+                                                _os_head_rows))
+                    print(f"[H3 Extender] v2.236 二采段头锚点: 一采锁 {_ch_rows} 行(T={_ch_t1}) → "
+                          f"二采锁 {_os_head_rows} 行(T={_t2_os}: 真锁 {_os_trim_rows2} 行 + "
+                          f"解冻带 {_os_head_rows - _os_trim_rows2} 行), 锁源=上一段 2x 高清尾 latent",
+                          flush=True)
+                else:
+                    # 兜底(旧路径): 只有 mask 头部确实存在 0.0 行时才命中
+                    _zr_os = 0
+                    for _r_os in range(_t2_os):
+                        if float(_mvv_os[:, :, _r_os].min()) <= 0.0:
+                            _zr_os += 1
+                        else:
+                            break
                     if _zr_os >= 1:
                         _os_head_rows = _zr_os
-                        # v14.240+B (实验, env 显式置位才生效, 默认不改路径):
-                        # 把二采段头锁行放宽到覆盖可见首帧, 锁源仍为 prev2x 高清尾 latent。
-                        # env BSAI_H3_REFINE_HEAD_LOCK_ROWS>0 时覆盖锁行数(上限 latent T)。
-                        try:
-                            _rows_ovr = int(str(os.environ.get("BSAI_H3_REFINE_HEAD_LOCK_ROWS", "0")).strip() or 0)
-                        except (TypeError, ValueError):
-                            _rows_ovr = 0
-                        if _rows_ovr > 0 and _mvv_os is not None:
-                            _os_head_rows = min(_rows_ovr, int(_mvv_os.shape[2]))
-                            print(f"[H3 Extender] v14.240 二采段头锁行 env 覆盖: -> {_os_head_rows} 行 (BSAI_H3_REFINE_HEAD_LOCK_ROWS)")
-                        print(f"[H3 Extender] v14.240 二采段头锁: 检测到一采段头锁 {_os_head_rows} latent 行, 二采将保持该区(不二次重绘)")
-                    else:
-                        _os_head_rows = 0
-                        print(f"[H3 Extender] v14.583 二采段头锁已全部解除: 段首改由二采全量重绘 "
-                              f"(尾帧 keyframe 继续锚定接缝)")
+                        _os_trim_rows2 = _zr_os
+                        print(f"[H3 Extender] v2.236 二采段头锚点(兜底计数): {_os_head_rows} 行",
+                              flush=True)
     except Exception:
         _os_head_rows = 0
+        _os_trim_rows2 = 0
 
     x0_output = {}
     total_steps = sigmas.shape[0] - 1
@@ -10735,7 +10734,17 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 _rlm_os[0] = _rv_os
                                 _r_latent["samples"] = _ff_wrap_members(_rlm_os, _rln_os)
                                 _vmask_os = torch.ones_like(_rv_os)
-                                _vmask_os[:, :, :_hrows_os] = 0.0
+                                # v2.236 (2026-12-23): 段头 mask 由"全 0 糊死"改为
+                                # 真锁(trim 行) 0.0 + 解冻带 0→1·t² —— 真锁区严格延续
+                                # 上一段 2x 尾 latent, 解冻带落在成片开头平滑放开。
+                                # 全 0 糊死会让段首 0.58s 完全静止; 直接 1.0 又会重绘。
+                                _tr2_os = int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else int(_hrows_os)
+                                _tr2_os = max(1, min(_tr2_os, int(_hrows_os)))
+                                _vmask_os[:, :, :_tr2_os] = 0.0
+                                for _k2_os in range(_tr2_os, int(_hrows_os)):
+                                    _t2n_os = (_k2_os - _tr2_os + 1) / max(1, int(_hrows_os) - _tr2_os)
+                                    _u2_os = min(1.0, max(0.0, _t2n_os))
+                                    _vmask_os[:, :, _k2_os] = _u2_os * _u2_os * (3.0 - 2.0 * _u2_os)
                                 _a_part_os = _rlm_os[1]
                                 if float(_r_audio) >= 0.5:
                                     _amask_os = torch.ones((1, 1, 1, int(_a_part_os.shape[-1])),
@@ -10744,9 +10753,11 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     _amask_os = torch.zeros((1, 1, 1, int(_a_part_os.shape[-1])),
                                                            dtype=_rv_os.dtype, device=_rv_os.device)
                                 _r_latent["noise_mask"] = comfy.nested_tensor.NestedTensor((_vmask_os, _amask_os))
-                                print(f"[H3 Extender] v14.240 非分块二采段头锁 keep: 段头 {_hrows_os} 行锁定为"
+                                print(f"[H3 Extender] v2.236 非分块二采段头锚点: 段头 {_hrows_os} 行"
+                                      f"(真锁 {_tr2_os} 行 0.0 + 解冻带 {int(_hrows_os) - _tr2_os} 行 0→1·smoothstep) "
+                                      f"锁定为"
                                       f"{'上一段 2x 尾 latent(v2.160 高清源)' if _hl_src == 'prev2x' else '一采延续画面'}"
-                                      f"(接缝零二次重绘)")
+                                      f"(接缝零二次重绘)", flush=True)
                     except Exception as _rlock_err:
                         print(f"[H3 Extender] v14.240 二采段头锁失败(可忽略): {_rlock_err}")
                 # v14.347: 第 35 档人物替换 —— 把一采的人物掩码带进二采。
@@ -12389,7 +12400,14 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                             _cl_m0[0] = _cv_os
                                             _chunk_latent["samples"] = _ff_wrap_members(_cl_m0, _cl_n0)
                                             _mask_h0 = torch.ones_like(_cv_os)
-                                            _mask_h0[:, :, :_hrows_os] = 0.0
+                                            # v2.236: 真锁(trim 行)0.0 + 解冻带 0→1·t²
+                                            _tr2_h0 = int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else int(_hrows_os)
+                                            _tr2_h0 = max(1, min(_tr2_h0, int(_hrows_os)))
+                                            _mask_h0[:, :, :_tr2_h0] = 0.0
+                                            for _k2_h0 in range(_tr2_h0, int(_hrows_os)):
+                                                _t2n_h0 = (_k2_h0 - _tr2_h0 + 1) / max(1, int(_hrows_os) - _tr2_h0)
+                                                _u2_h0 = min(1.0, max(0.0, _t2n_h0))
+                                                _mask_h0[:, :, _k2_h0] = _u2_h0 * _u2_h0 * (3.0 - 2.0 * _u2_h0)
                                             _a_h0 = _cl_m0[1]
                                             if float(_r_audio) >= 0.5:
                                                 _amask_h0 = torch.ones((1, 1, 1, int(_a_h0.shape[-1])),
@@ -14089,10 +14107,11 @@ def _one_shot_scene_name(text, catalog=None):
             break
     if not head:
         return None
+    # v2.236: 先剥前导时间码区间 —— 084 期标题是「00:00–00:12 S1 会所门口」,
+    # 不剥的话 @图 标签搜索与 catalog 前缀匹配都拿不到场景名。
+    head = _os_strip_lead_timecode(head)
     m = _OS_PICTURE_TAG_RE.search(head)
-    if not m:
-        return None
-    pre = head[:m.start()]
+    pre = head[:m.start()] if m else head
     pre = re.sub(r"^\s*\[[^\[\]]*\]\s*", "", pre)   # 去掉 [分镜N] 前缀
     pre = re.split(r"[，,。；;：:\n]", pre)[-1]           # 取最后一段
     pre = pre.strip(" \t：:，,、-—·【】[]")
@@ -14100,7 +14119,16 @@ def _one_shot_scene_name(text, catalog=None):
         return None
     for nm in (catalog or []):
         if pre.startswith(nm) or nm.startswith(pre):
-            return nm
+            return _os_short_scene(nm)
+    # v2.236: 无 @图 标签的标题(084 期)走这里: 「S1 会所门口」与 catalog 项
+    # 「S1 会所门口（深夜/雨），…」不是互相 startswith, 但要按「S编号 + 名」认同一处空间。
+    _tag = _OS_ROUTE_TAG_RE.match(pre)
+    if _tag:
+        _lab = f"{_tag.group(1).upper()}{int(_tag.group(2))}"
+        for nm in (catalog or []):
+            if str(nm).startswith(_lab):
+                return _os_short_scene(nm)
+        return pre
     if len(pre) > 24:
         return None
     return pre
@@ -14177,6 +14205,42 @@ _OS_EMPTY_PAREN_RE = re.compile(r"[（(]\s*[）)]")
 _OS_ROUTE_TAG_RE = re.compile(r"([ST])\s?(\d{1,2})")
 _OS_ROUTE_NAME_CUT_RE = re.compile(r"[@<（(\n【\[]")
 
+# v2.236 (2026-12-23, 084 期一镜到底接缝取证): 段首标题有两种写法 ——
+#   ① 旧写法 "[分镜3]：滨海堤岸@图3-登上海堤石阶"  (场景名靠 @图N 标签切)
+#   ② 084 期写法 "00:00–00:12 S1 会所门口"      (时间码在前, **没有 @图N**)
+# 旧实现只认 ①：_OS_ROUTE_TAG_RE.match() 从 "00:00–…" 起匹配恒失败,
+# _one_shot_scene_name 找不到图片标签恒返回 None → 实机日志里
+# "v14.363 一镜到底 clip[N]: 行程" 与 "v14.294 空间规则" **整部片一条都没出现**,
+# 段间「同场景延续 / 空间过渡」判定全灭 → 每段都照自己正文从头起画 →
+# clip1 12 秒一路走到二层走廊、clip2 又回到门厅 = 空间倒退的硬切。
+_OS_LEAD_TIMECODE_RE = re.compile(
+    r"^\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[.．]\s*\d{1,2})?\s*"
+    r"(?:[–—\-~～至]\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[.．]\s*\d{1,2})?)?\s*"
+)
+
+
+def _os_strip_lead_timecode(text):
+    """v2.236: 剥掉段首标题前导的「00:00–00:12」时间码区间(可连续多个)。"""
+    s = str(text or "")
+    for _ in range(3):
+        _new = _OS_LEAD_TIMECODE_RE.sub("", s, count=1)
+        if _new == s:
+            break
+        s = _new
+    return s.strip()
+
+
+def _os_short_scene(name):
+    """v2.236: 场景名取短名(到第一个括注/逗号为止), 供规则文本与日志使用。
+
+    catalog 里的场景项是「S1 会所门口（深夜/雨），洋红与青色霓虹 6500K→…」这种
+    整段描述, 直接塞进注入规则会把每段提示词再撑长几百字; 判等只需要前缀名。
+    """
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    return re.split(r"[（(，,、；;]", s)[0].strip(" \t·-—】]：:")
+
 
 def _one_shot_scene_route(text, catalog=None):
     """v14.341: 解析本段自己的行程。
@@ -14211,9 +14275,13 @@ def _one_shot_scene_route(text, catalog=None):
             _cut = min(_cut, _p)
     route = head[:_cut].strip(" \t：:，,、；;")
     route = re.sub(r"^\[[^\[\]]{0,12}\]\s*[：:]?\s*", "", route)
+    # v2.236: 剥前导时间码 —— 084 期标题「00:00–00:12 S1 会所门口」,
+    # 不剥时间码时 _OS_ROUTE_TAG_RE.match() 从 "00:00" 起匹配恒失败, 行程恒为空。
+    route = _os_strip_lead_timecode(route)
     if not route:
         return _empty
-    segs = [x.strip(" \t：:，,、；;-—") for x in re.split(r"→|->", route)]
+    segs = [_os_strip_lead_timecode(x.strip(" \t：:，,、；;-—"))
+            for x in re.split(r"→|->", route)]
     scenes, transit = [], None
     for seg in segs:
         _m = _OS_ROUTE_TAG_RE.match(seg)
@@ -14227,7 +14295,7 @@ def _one_shot_scene_route(text, catalog=None):
         for _nm in (catalog or []):
             if (_nm == _name or _nm.startswith(_name) or _name.startswith(_nm)
                     or _nm.startswith(_label + " ")):
-                _name = _nm
+                _name = _os_short_scene(_nm) or _name
                 break
         if _kind == "S":
             scenes.append(_name)
@@ -16671,8 +16739,12 @@ _SPEED_PRESET_EN2ZH = {
 _ONE_SHOT_SAMPLING_EN2ZH = {
     "Single-pass seamless (recommended)": "单采无缝 (推荐)",
     "Dual-pass HD (seam risk)": "双采高清 (接缝风险)",
-    "Dual-pass seamless (8+4)": "双采无缝 (8+4)",
+    "Dual-pass seamless (6+2)": "双采无缝 (6+2)",
     "Dual-pass seamless 2K (8+4)": "双采无缝 2K (8+4)",
+    # v2.235 (2026-12-23): 第三档改名 8+4 -> 6+2(该档改为 1采6步+2采2步)。
+    # 旧工作流/旧探针里存的是老字面量, 一律归一到新档, 否则会落到"未识别档"分支。
+    "Dual-pass seamless (8+4)": "双采无缝 (6+2)",
+    "双采无缝 (8+4)": "双采无缝 (6+2)",
 }
 
 
@@ -17139,10 +17211,10 @@ class BSAIH3FilmFactory:
         # v14.215 (2026-10-26): 新增第三档「双采无缝 (8+4)」—— 一镜到底 + 二采
         # (1采8步 + 2采4步), 并修掉双采接缝漂移的根因(段头锁 keep 在双采分辨率下静默失效)。
         optional["one_shot_sampling"] = (
-            ["Single-pass seamless (recommended)", "Dual-pass HD (seam risk)", "Dual-pass seamless (8+4)", "Dual-pass seamless 2K (8+4)"],
+            ["Single-pass seamless (recommended)", "Dual-pass HD (seam risk)", "Dual-pass seamless (6+2)", "Dual-pass seamless 2K (8+4)"],
             {
                 "default": "Single-pass seamless (recommended)",
-                "tooltip": "One-shot sampling tier (only effective when one_shot_mode=on): Single-pass seamless = skip the refine pass, chained latents are never redrawn, seams have zero drift; recommended with the turbo 8-step LoRA + beta scheduler + 6-8 steps. Dual-pass HD = keep the refine upscale/refinement (can reach 2K), but the reference workflow shows dual-pass chaining introduces pixel drift at seams (blur/jitter between segments), so pick it only when you need HD upscaling. v14.215 adds 'Dual-pass seamless (8+4)': runs the refine pass (8 first-pass steps + 4 refine steps, denoise 0.45) AND repairs the inter-segment anchor so the join stays seamless - the head keep-lock used to die silently whenever the previous clip's tail was at the refined 2x resolution, which is exactly why dual-pass drifted. The 8+4 counts still come from the widget (speed_preset=custom); this tier never overrides them. v14.272 adds 'Dual-pass seamless 2K (8+4)': the same seamless dual-pass chain but as a self-contained 2K recipe - it forces 8 first-pass steps + 4 refine steps + denoise 0.45 + euler + shift 12/3, enables refine, and sets the refine scale so the output width lands on 2560 (2K) whatever the first-pass width is (1280 -> x2.00, 1920 -> x1.33, clamped to 1.0..2.0; a 3D latent upscaler model is used only at exactly x2.00, otherwise bilinear).",
+                "tooltip": "One-shot sampling tier (v2.235, 2026-12-23; only effective when one_shot_mode=on). Each tier is authoritative over render_pipeline on sampling parameters - the pipeline keeps only the model/canvas layer. 01 Single-pass seamless = single pass, refine skipped; the tier back-fills steps=20 into the manual parameter panel when picked, and whatever steps you then type is what actually runs (no hidden clamp). 02 Dual-pass HD (seam risk) = pure manual: step counts, denoise, sampler, scheduler and refine scale all follow the manual panel verbatim; the content-lock denoise clamp and structure gate are exempted so your values are never rewritten. 03 Dual-pass seamless (6+2) = 1st pass 6 steps euler/beta denoise 1.0 (full curve to sigma=0) + 2nd pass 2 steps denoise 0.45 euler, refine scale x2.0 align 32, inter-segment anchor repaired. 04 Dual-pass seamless 2K (8+4) = pinned 8+4 (8 first-pass + 4 refine, denoise 0.45, euler, shift 12/3); the refine scale is derived so the output width lands on 2560 whatever the first-pass width is (1280 -> x2.00, 1920 -> x1.33, clamped 1.0..2.0; a 3D latent upscaler model is used only at exactly x2.00, otherwise bilinear).",
             },
         )
         # v14.238 MiniMaxH3 Director 极速双采移植参数 —— 追加在 optional 最末尾,
@@ -18105,6 +18177,15 @@ class BSAIH3FilmFactory:
         # 整段一次采样; 2K 在该卡上只能靠时间分块, 分块会闪烁+碎花, 已放弃。
         one_shot_dual_2k = (one_shot_enabled and one_shot_sampling.startswith("双采无缝")
                             and "2K" in one_shot_sampling)
+        # v2.235 (2026-12-23): 四档语义定稿 ——
+        #   01 单采无缝        = 单采, 步数吃面板(选中时前端回填 20), 用户改多少就跑多少;
+        #   02 双采高清        = 纯手动, 采样参数一律不覆盖(内容锁/结构闸门也豁免);
+        #   03 双采无缝 (6+2)  = 一采 6 步跑满 + 二采 2 步 denoise 0.45 (Self-Lift 结构);
+        #   04 双采无缝 2K (8+4) = 一采 8 步 + 二采 4 步 denoise 0.45。
+        # 02/03 的互斥标记(03 = 双采无缝且非 2K)。
+        one_shot_manual_dual = one_shot_enabled and one_shot_sampling.startswith("双采高清")
+        one_shot_6p2_selflift = (one_shot_enabled and one_shot_sampling.startswith("双采无缝")
+                                 and not one_shot_dual_2k)
         # v14.159: 一镜到底×歌曲自动分 CLIP 的每段目标时长(秒); 0=关闭自动分
         try:
             one_shot_clip_duration = int(kwargs.get("one_shot_clip_duration", 12) or 12)
@@ -21160,83 +21241,79 @@ class BSAIH3FilmFactory:
         # 2K 档走自身 180k token 预算折减 + global 全上下文(16258 块), 其余档沿用
         # 面板设定, 外部档不得改写。
         if one_shot_enabled and _rp_mode:
-            # v2.214 (2026-12-20): 一镜到底 + 显式选择的渲染管道 -> 严格按所选管道执行,
-            # 内置固定配方(20/8 步、euler、二采开关)整体让位, 一个采样参数都不改。
-            print(f"[H3 Extender] 🎬 v2.214 一镜到底 + 所选渲染管道: 采样配方严格按「{_rp_mode}」执行"
-                  f"(一镜到底内置固定配方让位, 不改步数/采样器/二采开关/调度器); "
-                  f"「1采/2采管线」两个下拉同样按所选值执行", flush=True)
-        if one_shot_enabled and not _rp_mode:
+            # v2.235 (2026-12-23): 修正 v2.214 —— 管道不再吞掉档位配方。
+            # 一镜到底下 one_shot_sampling 四档对采样参数（步数/采样器/调度器/denoise/
+            # shift/二采开关/二采步数/二采起点σ）拥有最终决定权；render_pipeline 只保留
+            # 模型栈 + 画布 + 分块/显存层，模型配方照旧生效。
+            print(f"[H3 Extender] 🎬 v2.235 一镜到底 + 所选渲染管道「{_rp_mode}」: "
+                  f"模型栈/画布按管道, 采样参数(步数/采样器/调度器/denoise/二采)"
+                  f"由 OneShotSmp 档位最终决定", flush=True)
+        if one_shot_enabled:
             if one_shot_single_pass:
-                # 单采无缝(推荐) —— 用户口径(v2.210, 2026-12-20): 一镜到底只开一采时
-                # **一采固定 20 步, 谁也不许改**。官方链建议 20-25 步(音频 ≥12 可用),
-                # 旧的 8 步是蒸馏底模那套口径, 在半噪/纹理上明显吃不住。
-                # 这里是权威定义点; 末段还有一道绝对钳制兜底(见「v2.210 一镜到底·单采
-                # 固定 20 步」块), 任何后续覆盖(预设①②/不重绘归一/手调参数)都不得改它。
-                steps, sampler_name, scheduler = 20, "euler", "beta"
+                # 01 单采无缝 —— v2.235 用户口径(2026-12-23): 保持单采, 但步数改由面板
+                # 决定（前端选中本档时把 steps 回填为 20）；用户手动改成 N 步保存后,
+                # 就按 N 步单采渲染, 任何硬锁都不得再拉回 20。
+                try:
+                    steps = max(1, int(steps))
+                except Exception:
+                    steps = 20
+                sampler_name, scheduler = "euler", "beta"
                 denoise = 1.0
                 shift_video, shift_audio = 12.0, 3.0
                 refine_enable = False
                 refine_audio_denoise = 0.0
-                globals()["_BSAI_ONE_SHOT_SINGLE_STEPS"] = 20
-            elif one_shot_seamless_dual or (one_shot_sampling.startswith("双采")
-                                            and not one_shot_single_pass):
-                if one_shot_sampling.startswith("双采高清"):
-                    # v14.59x (2026-12-18) 路径甲: one-shot 双采高清对齐 079 完美片 6+2 同源续算。
-                    # 旧路径: 一采整条 beta 跑到干净 σ=0, 二采独立 β 从干净末端加噪重绘,
-                    # 干净末端被当强先验, 中远景细节补不回、易叠残影/拖影。
-                    # 本路径: 同一条 8 步 beta 曲线在 step=6 切开 —— 一采 hi 腿停在切点 σ
-                    # (半噪骨架), 二采 lo 腿同源 ε 续算到 0; _FF_SPLIT_SIGMA_MODE 豁免
-                    # 内容锁 0.55 夹取与结构闸门(与 18465「BSAI6+2」块同一契约)。
-                    refine_enable = True
-                    refine_audio_denoise = 0.0
-                    steps, refine_steps = 6, 2
-                    sampler_name = "euler"
-                    scheduler = "bsai6plus2_high"
-                    denoise = 1.0
-                    shift_video, shift_audio = 12.0, 3.0
-                    refine_upscale_factor = 2.0
-                    refine_align_to = 32
-                    # 用户明确不要空间分块: 二采整帧直跑(对齐 env BSAI_H3_6P2_WHOLEFRAME=1)。
-                    _refine_wholeframe = True
-                    tiled_refine = False
-                    tile_count = 1
-                    tile_overlap = 0
-                    globals()["_BSAI_6P2_TILE_FORCE"] = False
-                    # 对齐参考工作流: 无 SelfLift TST 节点(默认关)。
-                    selflift_tst_enable = False
-                    selflift_tst_tau = 0.2
-                    _rp_no_temp_chunk = True
-                    refine_sampler = "euler"
-                    # v2.207: 一镜到底「双采高清」= 预设① 的同源 6+2 续算, 二采同样硬锁 2 步。
-                    globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = 2
-                    if refine_sigmas is not None:
-                        print("[H3 Extender] 🔒 一镜到底双采高清 锁定 2 步: 忽略外接 refine_sigmas "
-                              f"({int(getattr(refine_sigmas, 'shape', [0])[0]) if hasattr(refine_sigmas, 'shape') else '?'} 段)",
-                              flush=True)
-                    try:
-                        _b62_hi, _b62_lo = _bsai_6plus2_split(model, tag="one-shot 6+2 续算(锁2步)")
-                        refine_sigmas = _b62_lo
-                        # denoise 仅作日志/预算口径: 真实起点是切点 σ(<lo[0]>),
-                        # 本档不受 0.55 内容锁夹取(_FF_SPLIT_SIGMA_MODE)。
-                        refine_denoise = float(_b62_lo[0])
-                        refine_steps = max(1, int(_b62_lo.shape[0]) - 1)
-                    except Exception as _s62_err:
-                        print(f"[H3 Extender] one-shot 6+2 切分曲线计算失败"
-                              f"({type(_s62_err).__name__}: {_s62_err}), 回退内部 beta 链路")
-                    _FF_SPLIT_SIGMA_MODE = True
-                    # 运动上下文对齐完美片 22 帧(旧 39 过长, 加重前序帧拖尾/残影)。
-                    context_length = "22"
-                else:
-                    # 双采无缝(8+4) / 双采无缝 2K(8+4):
-                    # 一采 8 步 + 二采 4 步 denoise 0.45, euler, shift 12/3, 开二采。
-                    # 2K 档的倍率折减/global/不分块由 16258 后备块单独处理。
-                    steps, refine_steps, refine_denoise = 8, 4, 0.45
-                    sampler_name = "euler"
-                    shift_video, shift_audio = 12.0, 3.0
-                    refine_enable = True
-                    refine_audio_denoise = 0.0
-            print("[H3 Extender] v14.437 🎬 一镜到底内置固定配方已接管(外部 render/speed/"
-                  f"first/second/omni/直播别名 已屏蔽) 档={one_shot_sampling}: "
+                # 末段绝对钳制读这个值 = 面板步数本身, 所以钳制块不会再改动任何东西。
+                globals()["_BSAI_ONE_SHOT_SINGLE_STEPS"] = int(steps)
+                print(f"[H3 Extender] 🎬 v2.235 一镜到底·01 单采无缝: 按面板 steps={int(steps)} "
+                      f"euler/beta denoise=1.00 单采出片（二采关, 链式 latent 不重绘）", flush=True)
+            elif one_shot_manual_dual:
+                # 02 双采高清(接缝风险) —— v2.235: 纯手动。本档不覆盖任何采样参数,
+                # 一采几步/二采几步/denoise/采样器/调度器/倍率全部按面板执行;
+                # 同时豁免内容锁 denoise 夹取与结构相似度闸门, 用户填的值不被改写。
+                globals()["_FF_REFINE_LOCK_EXEMPT"] = True
+                if not refine_enable:
+                    print("[H3 Extender] ℹ️ v2.235 一镜到底·02 双采高清(纯手动): 面板 refine 开关"
+                          "当前关闭, 二采不会跑; 需要双采请手动打开 refine 再渲", flush=True)
+                print(f"[H3 Extender] 🎬 v2.235 一镜到底·02 双采高清(纯手动): 采样参数一律按面板 — "
+                      f"一采 {int(steps)} 步 {sampler_name}/{scheduler} denoise={float(denoise):.2f} | "
+                      f"二采 enable={bool(refine_enable)} {int(refine_steps)} 步 "
+                      f"denoise={float(refine_denoise):.2f} x{float(refine_upscale_factor):.2f}; "
+                      f"内容锁夹取与结构闸门对本档豁免", flush=True)
+            elif one_shot_6p2_selflift:
+                # 03 双采无缝 (6+2) —— v2.235 用户口径: 一采 6 步 euler/beta 沿完整曲线
+                # 跑满到 σ=0（干净 latent）→ 3D latent 放大 x2.0 → 二采 2 步 denoise 0.45
+                # 精修。注意这不是 8 步切分腿（SPLIT=False, 起点 σ=0.4381 而非 0.7207）。
+                steps, refine_steps, refine_denoise = 6, 2, 0.45
+                sampler_name, scheduler = "euler", "beta"
+                denoise = 1.0
+                shift_video, shift_audio = 12.0, 3.0
+                refine_enable = True
+                refine_audio_denoise = 0.0
+                refine_sampler = "euler"
+                refine_upscale_factor = 2.0
+                refine_align_to = 32
+                _FF_SPLIT_SIGMA_MODE = False
+                refine_sigmas = None
+                # 二采硬锁 2 步：后续任何覆盖（手调/配方回填）都不得改。
+                globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = 2
+                print("[H3 Extender] 🎬 v2.235 一镜到底·03 双采无缝(6+2): 一采 6 步 euler/beta "
+                      "跑满 σ=0 → 3D 放大 x2.0 → 二采 2 步 denoise 0.45", flush=True)
+            elif one_shot_dual_2k:
+                # 04 双采无缝 2K (8+4) —— v2.235 用户口径: 严格一采 8 步 + 二采 4 步
+                # denoise 0.45, euler, shift 12/3, 开二采。
+                # 2K 档的倍率折减/global/不分块由 16258 后备块单独处理。
+                steps, refine_steps, refine_denoise = 8, 4, 0.45
+                sampler_name = "euler"
+                shift_video, shift_audio = 12.0, 3.0
+                refine_enable = True
+                refine_audio_denoise = 0.0
+                _FF_SPLIT_SIGMA_MODE = False
+                refine_sigmas = None
+                globals()["_BSAI_6P2_LOCK_LOW_STEPS"] = None
+                print("[H3 Extender] 🎬 v2.235 一镜到底·04 双采无缝 2K(8+4): 一采 8 步 + "
+                      "二采 4 步 denoise 0.45 euler shift 12/3", flush=True)
+            print("[H3 Extender] v14.437 🎬 一镜到底档位定稿(外部 render/speed/first/second/"
+                  f"omni/直播别名 的采样配方已屏蔽; 管道只保留模型/画布层) 档={one_shot_sampling}: "
                   f"一采 {int(steps)} 步 {sampler_name}/{scheduler} denoise={float(denoise):.2f} "
                   f"shift={float(shift_video):g}-{float(shift_audio):g} | "
                   f"二采 enable={refine_enable} steps={int(refine_steps)} "
@@ -21257,9 +21334,11 @@ class BSAIH3FilmFactory:
         # 二采开 + 切分低噪腿(2 步, 由 LOW 锁再压一次) / 二采采样器 lcm。
         _lock_hi = globals().get("_BSAI_6P2_LOCK_HI_STEPS")
         _os_single_steps = globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS")
-        if _lock_hi and _os_single_steps:
-            print(f"[H3 Extender] 🔒 v2.210 一镜到底·单采 固定 {int(_os_single_steps)} 步 优先: "
-                  f"预设① 的 6+2 让位(同一次运行里只能有一套一采口径)", flush=True)
+        # v2.235 (2026-12-23): 一镜到底四档对步数/采样器/调度器/二采有最终决定权 ——
+        # 预设① 的 6+2 硬锁整体让位（原来只让单采，03/04 档会被误拉回 6+2）。
+        if _lock_hi and one_shot_enabled:
+            print(f"[H3 Extender] 🔒 v2.235 一镜到底·档位优先: 预设① 的 6+2 硬锁让位 "
+                  f"(档={one_shot_sampling}, 同一次运行只能有一套采样口径)", flush=True)
             _lock_hi = None
         if _lock_hi:
             try:
@@ -21370,12 +21449,12 @@ class BSAIH3FilmFactory:
             steps, denoise = 4, 1.0
             sampler_name, scheduler = "euler", "simple"
             shift_video, shift_audio = 12.0, 3.0
-        # ===== v2.210 (2026-12-20): 一镜到底·单采 固定 20 步(绝对钳制) =====
-        # 用户口径: "一镜到底只开一采, 就固定一采 20 步, 谁也不许更改"。
-        # 权威定义在 v14.437 单采分支(steps=20), 这里再兜一道 —— 因为后面还有
-        # 手调参数/配方回填两步(虽都带 `not one_shot_enabled` 守卫, 但守卫写法一变
-        # 就会漏), 而且二采不重绘归一、speed_preset 等都可能在中间插进来。
-        # 20 步必须配完整去噪曲线: 单采跑 beta 到 σ=0, 不能停在高噪切分腿(半噪马赛克)。
+        # ===== v2.210 → v2.235: 一镜到底·单采 步数钳制 =====
+        # 用户口径(v2.235, 2026-12-23): 01 单采档的步数 **由面板决定** —— 选中该档时
+        # 前端把 steps 回填 20, 用户改成 N 就按 N 跑, 谁也不许再拉回 20。
+        # 本块只保证: 一采 euler/beta/denoise 1.0/二采关 这套结构不被后续
+        # (手调回填 / 二采不重绘归一 / speed_preset)破坏, 步数取权威值本身。
+        # 20 步配完整 β 曲线跑到 σ=0 仍是默认建议值(半噪切分腿会出马赛克)。
         _os_lock_steps = globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS")
         if _os_lock_steps:
             try:
@@ -21402,9 +21481,9 @@ class BSAIH3FilmFactory:
             _FF_SPLIT_SIGMA_MODE = False
             refine_sigmas = None
             if _os_fix:
-                print("[H3 Extender] 🔒 v2.210 一镜到底·单采 固定 20 步: 已覆盖 "
+                print("[H3 Extender] 🔒 v2.235 一镜到底·单采 结构锁定: 已覆盖 "
                       + "; ".join(_os_fix), flush=True)
-            print(f"[H3 Extender] 🔒 v2.210 一镜到底·单采 定稿: 一采 {int(steps)} 步 "
+            print(f"[H3 Extender] 🔒 v2.235 一镜到底·单采 定稿: 一采 {int(steps)} 步 "
                   f"{sampler_name}/{scheduler} denoise={float(denoise):.2f} shift="
                   f"{float(shift_video):g}-{float(shift_audio):g} 二采关(单采出片)", flush=True)
         # v2.190: 锁定档(官方固定配方)的 widgets 必须记"实跑值", 不能记面板原值 ——
@@ -21603,15 +21682,16 @@ class BSAIH3FilmFactory:
             steps, denoise = 4, 1.0
             sampler_name, scheduler = "euler", "simple"
             shift_video, shift_audio = 12.0, 3.0
-        # v2.210: 一镜到底·单采 20 步是绝对口径 —— 手调保存/配方回填/pi-H3 钳制都在
-        # 这一层, 谁把它改了就再拉回来一次, 保证「EFFECTIVE-RECIPE 声明 == 实跑」。
+        # v2.235: 一镜到底·单采的步数权威值 = 面板值（选中档时回填 20, 用户可改）。
+        # 手调保存/配方回填/pi-H3 钳制都在这一层, 谁把结构改了就在这里拉回一次,
+        # 保证「EFFECTIVE-RECIPE 声明 == 实跑」, 但步数本身不再被硬改成 20。
         _os_lock_steps2 = globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS")
         if _os_lock_steps2:
             _os_lock_steps2 = max(1, int(_os_lock_steps2))
             if (int(steps) != _os_lock_steps2 or str(sampler_name) != "euler"
                     or str(scheduler) != "beta" or abs(float(denoise) - 1.0) > 1e-6
                     or refine_enable):
-                print("[H3 Extender] 🔒 v2.210 一镜到底·单采 固定 20 步: 复查又被动过 "
+                print("[H3 Extender] 🔒 v2.235 一镜到底·单采 结构复查又被动过 "
                       f"(steps={steps}/{sampler_name}/{scheduler}/denoise={denoise}/"
                       f"refine={refine_enable}) → 已拉回", flush=True)
             steps, sampler_name, scheduler = _os_lock_steps2, "euler", "beta"
@@ -23764,9 +23844,14 @@ class BSAIH3FilmFactory:
                 _ctx_os_raw = str(context_length)
                 _ctx_os_val = int(_ctx_os_raw) if str(_ctx_os_raw).isdigit() else 0
                 _os_ctx_floor = "0" if os.environ.get("BSAI_H3_OS_CTX", "") == "0" else "22"
-                if _ctx_os_val > 0 and _ctx_os_val < int(_os_ctx_floor):
-                    print(f"[H3 Extender] v14.241 一镜到底: context_length={_ctx_os_val} 帧(仅 {_ctx_os_val/float(FPS):.2f}s)过短, "
-                          f"段头延续不足→段内自切; 已自动提升到官方 {_os_ctx_floor} 帧 "
+                # v2.236 (2026-12-23): 旧条件 `_ctx_os_val > 0 and ...` 会放过
+                # context_length=0 —— 那等于"段与段之间不留重叠", 一镜到底的段头锁 /
+                # 噪声延续 / 裁切刀全部失去几何基础, 四档里任何一档只要面板填 0 就断缝。
+                # 一镜到底语义下必须强制 >= 22(官方 continuation 尾帧数), 0 也提升。
+                if _ctx_os_val < int(_os_ctx_floor):
+                    print(f"[H3 Extender] v2.236 一镜到底: context_length={_ctx_os_val} 帧"
+                          f"({_ctx_os_val/float(FPS):.2f}s) 不足以维持段间无缝, "
+                          f"已自动提升到官方 {_os_ctx_floor} 帧 "
                           f"(渲染帧数/锁区/音频切分联动, 净输出时长不变; 设 BSAI_H3_OS_CTX=0 关闭)")
                     context_length = _os_ctx_floor
             except (TypeError, ValueError):
@@ -23834,11 +23919,35 @@ class BSAIH3FilmFactory:
                           f"{_osr.get('end')}"
                           + ("（段中换场）" if _osr.get("cross") else "（单处空间）"))
         if one_shot_enabled:
-            _os_env_continuity = (
-                "\n[环境连续] 环境沿一条连续的物理路线逐步变化，每一处新环境都由"
-                "画面内可见的过渡物引入并逐渐展开，光线与色温随之平滑推移，"
-                "画面始终保持在同一片连续空间里。"
-            )
+            # v2.236 (2026-12-23, 084 期 clip1 段间倒推断案): 脚本每段只负责一处空间、
+            # 空间编号 S1→S11 链式推进时, 旧句「环境沿一条连续的物理路线逐步变化」会被
+            # 模型读成"这一段要把整条路线走完" —— 实测 clip1 在 12 秒里从 S1 门口
+            # 一路走到 S7 走廊, 而 clip2 又照自己正文从 S2 门厅起画 = 空间倒退硬切。
+            # 这类脚本改成"每段锁定本段那一处空间", 跨空间交给接缝完成。
+            try:
+                _os_single_space_chain = bool(
+                    _os_scene_routes
+                    and all(not r.get("cross") for r in _os_scene_routes)
+                    and len({r.get("start") for r in _os_scene_routes
+                             if r.get("start")}) >= 2
+                )
+            except Exception:
+                _os_single_space_chain = False
+            if _os_single_space_chain:
+                _os_env_continuity = (
+                    "\n[环境连续] 本段只发生在脚本写给本段的那一处空间里：地面、墙面、"
+                    "灯具、家具与标志物都按脚本写给这一处空间的原词出现，"
+                    "本段不走进第二处空间；跨到下一处空间由主体在接缝处走过门洞或台阶"
+                    "自然完成，画面始终保持在同一片连续空间里。"
+                )
+                print(f"[H3 Extender] v2.236 一镜到底: 每段单空间链式脚本 → "
+                      f"本段空间锁定口径(不再沿整条路线推进)")
+            else:
+                _os_env_continuity = (
+                    "\n[环境连续] 环境沿一条连续的物理路线逐步变化，每一处新环境都由"
+                    "画面内可见的过渡物引入并逐渐展开，光线与色温随之平滑推移，"
+                    "画面始终保持在同一片连续空间里。"
+                )
             try:
                 _os_locked_size = _one_shot_locked_size(global_prompt or "")
             except Exception:
@@ -23917,16 +24026,17 @@ class BSAIH3FilmFactory:
             # + 6-8 步; 蒸馏链 steps≥20 过采样会烧穿上下文一致性(历史诊断: 接缝
             # PSNR 18.95dB)。双采高清档保留旧 ≥20 校验(非蒸馏底模思路)。
             # steps/scheduler 由本节点 INPUT_TYPES 传入, 此处校验+显式警告, 不强制改写。
-            if one_shot_enabled and i == 0 and not _rp_mode:
+            # v2.235: 四档都校验(去掉了 not _rp_mode —— 管道不再影响档位配方)。
+            if one_shot_enabled and i == 0:
                 try:
                     _os_steps = int(steps)
                     _os_sched = str(scheduler)
                     if one_shot_single_pass:
-                        if _os_steps >= 20 and globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS"):
-                            # v2.213 单采 20 步是用户硬令(v2.210), 不再按 6-8 步口径劝降。
+                        if globals().get("_BSAI_ONE_SHOT_SINGLE_STEPS"):
+                            # v2.235 单采步数 = 面板值(选中档回填 20, 可手改成 N)
                             print(
-                                f"[H3 Extender] ℹ️ v2.213 一镜到底·单采: steps={_os_steps} 按固定 20 步口径执行"
-                                f"(用户硬锁), 不适用 6-8 步建议"
+                                f"[H3 Extender] ℹ️ v2.235 一镜到底·单采: steps={_os_steps} "
+                                f"按面板步数执行(euler/beta 完整曲线, 二采关), 不再硬锁 20"
                             )
                         elif _os_steps >= 20:
                             print(
@@ -23961,17 +24071,17 @@ class BSAIH3FilmFactory:
                         if (not locals().get("_os2k_recipe", False)) and _os_sched != "beta":
                             print(f"[H3 Extender] ℹ️ v14.272 一镜到底·2K双采: 当前调度器={_os_sched}, "
                                   f"参考工作流标准为 beta(仅提示, 不强制)")
+                    elif one_shot_manual_dual:
+                        # v2.235: 02 档 = 纯手动, 这里只回报实跑值, 不做任何建议或改写。
+                        print(f"[H3 Extender] ✅ v2.235 一镜到底·02 双采高清(纯手动): 一采 "
+                              f"{_os_steps} 步 {_os_sched} / 二采 {int(refine_steps)} 步 "
+                              f"denoise={float(refine_denoise):.2f} — 全部按面板执行, 档位不覆盖任何值")
                     elif one_shot_seamless_dual:
-                        # v14.215: 双采无缝档 = 蒸馏底模 8 步一采 + 4 步二采(不是老链的 >=20 步)
-                        if _os_steps >= 20:
-                            print(
-                                f"[H3 Extender] ⚠️ v14.215 一镜到底·双采无缝: 当前 steps={_os_steps} >= 20 —— "
-                                f"蒸馏底模过采样会烧穿上下文一致性, 推荐 8 步一采 + 4 步二采。"
-                            )
-                        else:
-                            print(f"[H3 Extender] ✅ v14.215 一镜到底·双采无缝: 一采 steps={_os_steps} "
-                                  f"+ 二采 {int(refine_steps)} 步 (denoise {float(refine_denoise):.2f}), "
-                                  f"接缝锚点已修复(双采段头锁 keep 真正生效)")
+                        # v2.235: 03 (6+2) / 04 (8+4) 都是无缝双采, 按实况回报。
+                        _os_tag = "6+2" if one_shot_6p2_selflift else "8+4"
+                        print(f"[H3 Extender] ✅ v2.235 一镜到底·双采无缝({_os_tag}): 一采 steps={_os_steps} "
+                              f"+ 二采 {int(refine_steps)} 步 (denoise {float(refine_denoise):.2f}), "
+                              f"接缝锚点已修复(双采段头锁 keep 真正生效)")
                         if _os_sched != "beta":
                             print(f"[H3 Extender] ℹ️ v14.215 一镜到底·双采无缝: 当前调度器={_os_sched}, "
                                   f"参考工作流标准为 beta(仅提示, 不强制)")
@@ -25198,52 +25308,54 @@ class BSAIH3FilmFactory:
                         # 覆盖整个 motion context trim 区, 采样器在段头严格从
                         # 上一段尾状态延续演化, 输出区起点自然衔接。
                         _trim_n = int(trim_frames)
+                        # ══ v2.236 (2026-12-23, 084 期 clip1→clip2 硬切取证) ══
+                        # 段头锁必须在几何上**覆盖整段 trim 并延伸到成片开头**, 否则接缝锚点
+                        # 会被裁切刀整块切掉 —— 这不是概率问题, 是算术问题。
+                        # 旧链路(实测日志 comfyui_8181.log 17:58 那轮):
+                        #   trim=56 帧 → ((56-5)//17)*5+2 = 17 行, 再 -1(v14.241), 再按
+                        #   env BSAI_H3_HEAD_LOCK_EXTRA=2 削减 → 14 行(≈47.6 帧); 而 mask 里
+                        #   前 4 行只是 0.15 轻锁 → 真强锁区仅 ≈34 帧, **整体落在 trim 之内**。
+                        #   成片首帧 = 渲染第 57 帧 = 强锁区之后 30 帧的自由演化画面。
+                        #   硬件侧证据: 一采 noise_mask 均值 0.9258, 模型侧"生成 token 占比 91.6%"。
+                        # 新结构:
+                        #   [0, trim_rows)                    -> mask 0.0 真锁: 原样延续上一段尾,
+                        #                                        采样器不重画(这段随后被裁掉)
+                        #   [trim_rows, trim_rows+thaw_rows)  -> mask 0→1 渐变: 在成片开头
+                        #                                        约 13.6 帧内平滑解冻
+                        # 于是成片段首严格落在上一段尾的延续态上, 而不是"模型重编的新画面"。
                         if _trim_n >= 5:
-                            _n_head = max(1, ((_trim_n - 5) // 17) * 5 + 2)
-                            # v14.241 (fix): 锁区比 trim 区少 1 latent 行 —— 行粒度
-                            # (≈3.4帧/行)使 7 行(≈23.8帧) > 22帧 trim, 残留 1~2 帧
-                            # 锁区(双采档下为 2x->1x 缩小的 clip1 尾)成为输出首帧,
-                            # 实测 clip2 首帧 lap_var=34.0 vs clip1 尾 43.7(模糊, 用户
-                            # 反馈"clip2 首帧模糊成鬼样")。少锁 1 行后锁区(≈20.4帧)
-                            # < trim(22帧), 残留区由模型在 mask 边界按锁区锚点画面
-                            # 自然重绘(延续语义保留), 输出首帧锐利且画面连续。
-                            _n_head = max(1, _n_head - 1)
-                            # v14.584 (2026-12-04 实机取证): 6 行凸形锁(≈20 帧)在实际
-                            # 双采档里仍会漏出约 9 帧到输出段首 —— clip4 前 9 帧块状
-                            # MSE 9~11(2x 放大特征)/lapvar 230, 第 10 帧突跳到 103/538。
-                            # 这里按 env 再削行数, 让锁区彻底落在 trim(22帧) 以内;
-                            # 段间连续性由二采保留的尾帧 keyframe + 8→20% 凸形扰动兜底。
-                            try:
-                                _hx = int(str(os.environ.get("BSAI_H3_HEAD_LOCK_EXTRA", "0")).strip() or 0)
-                            except (TypeError, ValueError):
-                                _hx = 0
-                            if _hx > 0:
-                                _n_head_old = _n_head
-                                _n_head = max(1, _n_head - _hx)
-                                print(f"[H3 Extender] v14.584 段头凸形锁行削减: {_n_head_old} -> {_n_head} 行 "
-                                      f"(减 {_hx} 行, 让锁区落在 trim 内, 成片段首全量重绘)")
+                            # 帧→行: 官方时序网格 17 帧 = 5 行(1 行 3.4 帧)。
+                            # v2.236: 旧式 ((trim-5)//17)*5+2 在 trim 较大时(>57 帧)
+                            # 会算少行 —— trim=68 时仍给 17 行(57.8 帧), 覆盖不满。
+                            # 改成先按帧数求所需行, 再向上取到 5k+2 网格。
+                            _need_rows = int(round((_trim_n - 2) / 3.4 + 0.5))
+                            _trim_rows = max(1, ((max(0, _need_rows - 2) + 4) // 5) * 5 + 2)
                         else:
-                            _n_head = 1
-                        # v2.215 (2026-12-21): 段头锁「越界检查」—— 锁区的释放带必须整体落在
-                        # trim 以内, 否则成片首 0.3~0.7s 仍处在"从上一段尾解冻"的过程里:
-                        # 实测 clip2 成片首帧与前段尾 corr 0.81、第 6 帧才断开, 第 8~11 帧
-                        # lapvar 350(段中 1100) —— 就是这段解冻带被裁切刀切在中间。
+                            _trim_rows = 1
+                        # 解冻带行数(默认 12 行 ≈40.6 帧)。v2.236b: 原来 4 行(13.6 帧)
+                        # 实测在 084 期 clip2 塌成色块 —— 成片第 13 帧 lapvar=34.9(正常 400~600),
+                        # 14~40 帧 86~211; 那正是 mask 从 0 突跳到 1.0 的位置, 二采只有 2 步
+                        # (denoise 0.45), 单行跨 0.25 的 sigma 跳跃收不住。加宽到 12 行后单行
+                        # 增量 ≈1/12, 每行的重绘压力降到二采 2 步能吸收的量级。
+                        try:
+                            _thaw_rows = int(str(os.environ.get("BSAI_H3_ONESHOT_THAW_ROWS", "")).strip() or 0)
+                        except (TypeError, ValueError):
+                            _thaw_rows = 0
+                        if _thaw_rows <= 0:
+                            _thaw_rows = 12
+                        _thaw_rows = max(1, min(_thaw_rows, 16))
+                        _n_head = int(_trim_rows) + int(_thaw_rows)
+                        _fpr = 3.4  # 帧/行(17 帧 5 行 = 3.4)
                         if trim_frames:
-                            try:
-                                _fpr = 3.4  # 帧/行(17 帧 5 行 = 3.4)
-                                _margin_f = float(trim_frames) - float(_n_head) * _fpr
-                                if _margin_f >= 0:
-                                    print(f"[H3 Extender] v2.215 段头锁越界检查: 锁 {int(_n_head)} 行"
-                                          f"(≈{_n_head * _fpr:.1f} 帧) vs trim {int(trim_frames)} 帧 "
-                                          f"→ 余量 {_margin_f:.1f} 帧(锁区整体落在裁切内)", flush=True)
-                                else:
-                                    print(f"[H3 Extender] ⚠️ v2.215 段头锁越界: 锁 {int(_n_head)} 行"
-                                          f"(≈{_n_head * _fpr:.1f} 帧) > trim {int(trim_frames)} 帧 "
-                                          f"→ 越界 {- _margin_f:.1f} 帧, 这段锁区会漏进成片段首(发闷/发糊); "
-                                          f"调 BSAI_H3_HEAD_LOCK_EXTRA 或 BSAI_H3_REFINE_HEAD_LOCK_EXTRA 收行",
-                                          flush=True)
-                            except Exception:
-                                pass
+                            print(f"[H3 Extender] v2.236 一镜到底段头锚点: trim {_trim_n} 帧 → "
+                                  f"真锁 {_trim_rows} 行(≈{_trim_rows * _fpr:.1f} 帧, 覆盖整个 trim) + "
+                                  f"解冻带 {_thaw_rows} 行(≈{_thaw_rows * _fpr:.1f} 帧, 落在成片开头) = "
+                                  f"共锁 {_n_head} 行(≈{_n_head * _fpr:.1f} 帧); "
+                                  f"成片段首从上一段尾延续态原位接上, 不再自由重绘", flush=True)
+                            if str(os.environ.get("BSAI_H3_HEAD_LOCK_EXTRA", "")).strip() not in ("", "0"):
+                                print("[H3 Extender] v2.236 注: 旧 env BSAI_H3_HEAD_LOCK_EXTRA 的"
+                                      "「削减锁行」语义已废弃(削减=把锚点让给裁切刀), 本版忽略该值",
+                                      flush=True)
                         _prev_samples = previous_proxy.get("samples") if isinstance(previous_proxy, dict) else previous_proxy
                         _tail_v = None
                         if isinstance(_prev_samples, comfy.nested_tensor.NestedTensor):
@@ -25328,27 +25440,27 @@ class BSAIH3FilmFactory:
                                             print(f"[H3 Extender] v14.215 接缝锚点重采样失败(可忽略): {_rs_err}")
                                             raise
                                     if one_shot_enabled:
-                                        # v14.282 (fix, 2026-11-03): 一镜到底段头锁 keep 解冻
-                                        # —— 实测 clip6+ 首帧与 clip5 完全相同(diff<4)。
-                                        # 根因: v14.249 的"2%→8% 扰动 + 前 1/3 行 0.0 完全锁
-                                        # keep + mask 0.1→1.0 缓坡"三重保险太激进:
-                                        # 前 2 latent 行 timestep=0(永不重建), 扰动仅 2%
-                                        # 导致 latent 几乎完全保留上段尾画面, 再叠加 motion
-                                        # context 的 keyframe 锚点 + clip 统一 seed, 模型
-                                        # 被锁死在上一段状态, 场景图(@图4→@图5)切换时无
-                                        # 力响应 → 每段首帧冻结成同一画面。
-                                        # 修复: ①扰动 2%→8% 凸形 提升到 8%→20%, 让 latent
-                                        # 更多样化; ②noise_mask 前 1/3 行从 0.0(完全锁)
-                                        # 改为 0.15(轻度锁), timestep 非零使模型可去噪;
-                                        # ③渐变初值 0.1 提到 0.3, 更快放开。锁 keep 仍覆盖
-                                        # trim 区前几帧(解码被裁), 但输出区首帧能自由演化。
-                                        _wv = torch.linspace(
-                                            0.0, 1.0, int(_n_head),
+                                        # v2.236 (2026-12-23): 真锁区(整个 trim)**零扰动** ——
+                                        # 原样复制上一段尾 latent, 采样器从这里起不再发散;
+                                        # 解冻带 0.02→0.20 轻扰动, 沿 smoothstep 在成片开头
+                                        # 约 41 帧(v2.236b 起 12 行)内平滑放开。旧版 8%→20%
+                                        # 凸形扰动覆盖了全部锁行, 连 trim 区都被打散 ——
+                                        # 等于给接缝锚点预先注了噪声。
+                                        _tr_os = min(int(_trim_rows), int(_n_head))
+                                        _nw = torch.zeros(
+                                            (1, 1, int(_n_head), 1, 1),
                                             device=_src.device, dtype=_src.dtype,
-                                        ) ** 2
-                                        _nw = (0.08 + 0.12 * _wv).view(
-                                            1, 1, int(_n_head), 1, 1
                                         )
+                                        _tb_os = int(_n_head) - int(_tr_os)
+                                        if _tb_os > 0:
+                                            _tw = torch.linspace(
+                                                0.0, 1.0, _tb_os,
+                                                device=_src.device, dtype=_src.dtype,
+                                            ).clamp(0.0, 1.0)
+                                            # v2.236b: t² → smoothstep, 与 mask 曲线同步
+                                            _ts = _tw * _tw * (3.0 - 2.0 * _tw)
+                                            _nw[:, :, int(_tr_os):] = (
+                                                0.02 + 0.18 * _ts).view(1, 1, _tb_os, 1, 1)
                                         _vv2[:, :, :_n_head] = (
                                             _src * (1.0 - _nw)
                                             + torch.randn_like(_src) * _nw
@@ -25378,24 +25490,33 @@ class BSAIH3FilmFactory:
                                         _mv, _ma = torch.ones_like(_vv2), torch.ones_like(_aa)
                                     _mv = _mv.clone()
                                     if one_shot_enabled:
-                                        # v14.282 (fix, 2026-11-03): noise_mask 解冻 ——
-                                        # 前 1/3 行从 0.0(完全锁, timestep=0 永不重建) 改为
-                                        # 0.15(轻度锁, timestep≈正常 15%), 让模型在锁区就有
-                                        # 一定去噪自由度; 渐变从 0.3→1.0(t²) 而非 0.1→1.0,
-                                        # 更快放开。根因: 全锁 + 弱扰动 + 统一 seed 把模型
-                                        # 锁死在上一段尾帧, 场景切换时无法响应新 prompt/@图N。
-                                        # 锁 keep 区仍覆盖 trim 前几帧(解码被裁), 输出区首帧
-                                        # 能自由演化、画面不冻结。
-                                        _n_locked_os = max(1, _n_head // 3)
-                                        for _k in range(_n_head):
-                                            if _k < _n_locked_os:
-                                                _mv[:, :, _k] = 0.15
+                                        # v2.236 (2026-12-23): mask 0.0 真锁**覆盖整个 trim**,
+                                        # 解冻带 0→1·t² 落在成片开头 —— 成片首帧(渲染第 trim+1 帧)
+                                        # 因此正好处在"从上一段尾刚解冻"的位置, 画面严格延续。
+                                        # 旧版前 1/3 只给 0.15 轻锁、渐变从 0.3 起, 且锁行数
+                                        # 被削到 trim 以内 → 成片首帧是自由重绘画面(实测跳变)。
+                                        _tr_os = min(int(_trim_rows), int(_n_head))
+                                        for _k in range(int(_n_head)):
+                                            if _k < int(_tr_os):
+                                                _mv[:, :, _k] = 0.0
                                             else:
-                                                _t = (_k - _n_locked_os) / max(
-                                                    1, _n_head - _n_locked_os - 1
-                                                )
-                                                _mv[:, :, _k] = 0.3 + 0.7 * (_t * _t)
-                                        _lock_desc = f"凸形渐变锁keep(前{_n_locked_os}行轻锁0.15→0.3→1.0·t²)"
+                                                _t = (_k - int(_tr_os) + 1) / max(
+                                                    1, int(_n_head) - int(_tr_os))
+                                                # v2.236b: t² → smoothstep(3t²-2t³) ——
+                                                # 两端导数为 0, 成片首帧几乎仍锁死、过渡末端
+                                                # 也不再突然放开; 12 行分摊后单行增量 ≈0.12。
+                                                _u = min(1.0, max(0.0, _t))
+                                                _mv[:, :, _k] = _u * _u * (3.0 - 2.0 * _u)
+                                        _lock_desc = (
+                                            f"真锁keep(前{_tr_os}行0.0覆盖trim)"
+                                            f"+解冻带{int(_n_head) - int(_tr_os)}行0→1·smoothstep")
+                                        try:
+                                            _FF_SEAM_CACHE["head_lock_rows"] = int(_n_head)
+                                            _FF_SEAM_CACHE["head_lock_trim_rows"] = int(_tr_os)
+                                            _FF_SEAM_CACHE["head_lock_t1"] = int(_vv2.shape[2])
+                                            _FF_SEAM_CACHE["head_lock_at_clip"] = int(i)
+                                        except Exception:
+                                            pass
                                     else:
                                         # 分镜模式(场景可跳变): 头部渐进锁 keep, 0.0→1.0
                                         # 线性渐降, 首步完全保持(无缝进入), 逐步放开重绘,
@@ -25527,12 +25648,21 @@ class BSAIH3FilmFactory:
                                       f"(一采 {int(steps)} 步 + 二采 {int(refine_steps)} 步, denoise {float(refine_denoise):.2f})，"
                                       f"二采 latent 放大 x{float(refine_upscale_factor):.2f}(按 token 预算取, 整段一次采样)；"
                                       "接缝沿用 v14.215 双采段头锚点修复")
-                    elif one_shot_seamless_dual:
-                        # v14.215: 双采无缝档 —— 二采照跑(1采8步+2采4步), 接缝靠
-                        # v14.215 的锚点重采样修复(段头锁 keep 真正生效)。
+                    elif one_shot_manual_dual:
+                        # v2.235: 02 纯手动 —— 二采按面板真重绘, 内容锁与结构闸门对本档豁免。
                         if not _os_pass_notice_done:
                             _os_pass_notice_done = True
-                            print("[H3 Extender] ✅ 一镜到底·双采无缝(8+4)：二采照跑"
+                            print("[H3 Extender] ✅ 一镜到底·02 双采高清(纯手动)：二采照跑"
+                                  f"(一采 {int(steps)} 步 + 二采 {int(refine_steps)} 步, "
+                                  f"denoise {float(refine_denoise):.2f})，参数全按面板；"
+                                  "内容锁 denoise 夹取与结构相似度闸门本档豁免，denoise 填多少就是多少")
+                    elif one_shot_seamless_dual:
+                        # v2.235: 03 (6+2) / 04 (8+4) —— 二采照跑, 接缝靠 v14.215 锚点修复
+                        # (段头锁 keep 真正生效)。
+                        if not _os_pass_notice_done:
+                            _os_pass_notice_done = True
+                            _os_tag = "6+2" if one_shot_6p2_selflift else "8+4"
+                            print(f"[H3 Extender] ✅ 一镜到底·双采无缝({_os_tag})：二采照跑"
                                   f"(一采 {int(steps)} 步 + 二采 {int(refine_steps)} 步, denoise {float(refine_denoise):.2f})，"
                                   "v14.215 已修复双采段头锚点(上一段尾 latent 按本段尺寸重采样后再锁 keep)，"
                                   "接缝不再因锁 keep 失效而跳变")

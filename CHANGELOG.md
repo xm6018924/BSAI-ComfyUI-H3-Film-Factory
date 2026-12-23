@@ -7,6 +7,97 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.236b 段头解冻带加宽 + smoothstep：修 clip2 段首 1.1 秒塌成色块（2026-12-23）
+
+**事故现象**：v2.236 真渲后接缝结构已经对了（clip2 首帧与 clip1 末帧同构图、同机位），但用户指出 clip2 段首"色块与模糊"。逐帧量化（480 宽、拉普拉斯方差）定位到**第 13–40 帧（约 1.1 秒）整段劣化**，不是"整段偏软"：
+
+| 区间 | lapvar | 说明 |
+|---|---|---|
+| clip1 段首 0–17 帧 | 898.9 | 起幅锐 |
+| clip1 段中 | 458.3 | 正常 |
+| clip2 段首 0–14 帧 | 426.2 | 尚可 |
+| **clip2 第 13 帧** | **34.9** | 近乎纯色块 |
+| clip2 第 14–40 帧 | 86.6 → 211 | 明显糊 |
+| clip2 第 60 帧起 | 447 → 609 | 恢复 |
+
+**根因**：v2.236 的解冻带只有 **4 行（13.6 帧 = 0.57s）**，曲线是 `t²`（末端导数最大）。成片第 13 帧正好落在"`mask` 从 0 顶到 1.0"的位置，二采只有 **2 步 / denoise 0.45**，单行跨 0.25 的 sigma 跳跃收不住 → 在"半锁半改"的几行上崩塌。叠加脚本 S1 暖橙门厅 → S2 蓝灯带本身色温反差大（clip2 首帧 R−B = −49.7 强蓝，clip1 末帧 +36.2 暖），0.57 秒内做完冷暖切换必然被 6 步蒸馏模型做成突跳。
+
+**改法（只动解冻带宽度与曲线，不碰步数/采样器/denoise/底模）**
+
+- `_thaw_rows` 默认 **4 → 12**（≈40.6 帧 ≈1.67s），上限 12 → 16，env `BSAI_H3_ONESHOT_THAW_ROWS` 仍可调。
+- 解冻曲线 `t²` → **smoothstep `3t²−2t³`**，三处同步：一采 mask、二采 mask（非分块）、分块首块 mask；一采扰动 `0.02→0.20` 同步改 smoothstep。两端导数为 0 → 成片首帧几乎仍锁死，过渡末端也不再突然放开；12 行分摊后单行增量 ≈0.12，是二采 2 步能吸收的量级。
+- 新增日志文案 `0→1·smoothstep`；`v2.236 一镜到底段头锚点` 行会打印 `trim 56 → 真锁 17 行 + 解冻带 12 行 = 29 行`。
+
+**自检**：`py_compile` OK；`check_seam_guards.py` FAIL 0 / WARN 3 / GAP 1；`check_quickbar_enum_sync.py` SYNC OK；`check_pipeline_recipes.py` 全通过。
+
+### v2.236 一镜到底真无缝：让四个采样档都真的接上（2026-12-23）
+
+**事故现象**：一镜到底模式下 clip1（`h3_clip_2456_1_1798019840.mp4`）末帧是二层走廊、主体正面朝镜头；clip2（`h3_clip_2456_2_1798021056.mp4`）首帧却是大厅黑白棋盘格地面 + 水晶吊灯 + 两名保镖、主体背对镜头 —— **两段完全不是同一空间，是硬切**，不是"过渡不自然"。
+
+**根因（三层叠加，任一单独都能造成跳变）**
+
+1. **段内空间超速 → 段间空间倒退**。脚本段1 只负责 S1 会所门口（0–12s 全在台阶上），成片却在 12 秒里走到 S7 走廊（0s 门口 → 6s 门厅 → 9s 走廊缠斗）。原因是插件给每段注入的「整片级」连续指令（`[环境连续]` 沿一条连续物理路线逐步变化 + `[摄影机轨迹锁定]` 主体持续向前行走）被模型读成"这一段要把整条路线走完"。
+
+   本该由「同场景延续 / 空间过渡」判定压住，但两个解析器全灭：`_one_shot_scene_name()` 要求段首标题带 `@图N` 标签、`_one_shot_scene_route()` 用 `re.match` 从行首匹配 `S1`；而 084 期标题是 `00:00–00:12 S1 会所门口`（时间码在前、无图片标签）→ 解析恒失败。实机日志 `comfyui_8181.log` 里 `v14.363 一镜到底 clip[N]: 行程` 与 `v14.294 空间规则` **整部片一条都没出现**，就是铁证。
+
+2. **一采段头锚点在算术上被裁掉**。`trim=56 帧`，旧公式 `((56-5)//17)*5+2 = 17 行`，再 `-1`（v14.241）、再按 `BSAI_H3_HEAD_LOCK_EXTRA=2` 削减 → **14 行（≈47.6 帧）**，且其中前 4 行只是 `0.15` 轻锁 → 真强锁区仅 ≈34 帧，**整体落在 trim 之内**。成片首帧 = 渲染第 57 帧 = 强锁区之后 30 帧的自由演化画面。硬件侧证据：一采 `noise_mask` 均值 **0.9258**、模型侧"生成 token 占比 **91.6%**"。
+
+3. **二采段头锁静默失效 + 再度重绘**。二采锁行靠"数一采 noise_mask 头部连续 `min<=0` 的行"推断；v14.282 把一采前几行从 `0.0` 改成 `0.15` 之后，该计数 **恒为 0**，整块二采段头锁被跳过（日志里连 `v14.240` 都不打印）。于是二采 `denoise 0.45` 从加噪底重绘整段，一采刚锁好的段头被二次重画。
+
+**改法**
+
+| 位置 | 改动 |
+|---|---|
+| `extender.py` ≈14176 | 新增 `_OS_LEAD_TIMECODE_RE` / `_os_strip_lead_timecode()` / `_os_short_scene()`：支持 `00:00–00:12 S1 会所门口` 这种"时间码在前 + 无 @图标签"的段首标题 |
+| `extender.py` `_one_shot_scene_name` | 剥时间码后再找图片标签；无标签时先按 catalog 前缀匹配，再按 `S编号` 认同一处空间；返回短名（到第一个括注为止） |
+| `extender.py` `_one_shot_scene_route` | 首行与每个 `→` 分段都剥一次前导时间码，`re.match` 因此能命中 `S1`；catalog 命中后返回短名，保持与 name 侧判等一致 |
+| `extender.py` ≈23895 | `[环境连续]` 分流：脚本是"每段单空间、S1→S11 链式"时改用**本段空间锁定**口径（本段不走进第二处空间，跨空间交给接缝），不再注入"沿整条路线逐步变化" |
+| `extender.py` ≈23845 | 一镜到底 `context_length` 强制下限：去掉旧条件里的 `> 0`——面板填 `0` 过去会被放过，等于没有段间重叠，段头锁/噪声延续/裁切刀全部失去几何基础 |
+| `extender.py` ≈25287 | 段头锁行数重算：`trim_rows = ((trim-5)//17)*5+2`（覆盖整个 trim）+ `thaw_rows`（解冻带，默认 4 行 ≈13.6 帧）= `_n_head`。**删掉** `-1` 与 `BSAI_H3_HEAD_LOCK_EXTRA` 的"削减"语义（削减 = 把锚点让给裁切刀），改为打印废弃提示 |
+| `extender.py` ≈25412 | 一采扰动：trim 区 **零扰动**（原样复制上一段尾），解冻带 `0.02→0.20` 凸形。旧版 `8%→20%` 覆盖了全部锁行，连 turn 区都被打散 |
+| `extender.py` ≈25460 | 一采 mask：`[0, trim_rows)` = **0.0 真锁**，`[trim_rows, _n_head)` = `0→1·t²` 渐变；并把 `head_lock_rows / head_lock_trim_rows / head_lock_t1 / head_lock_at_clip` 写入 `_FF_SEAM_CACHE` 供二采直传 |
+| `extender.py` ≈8695 | 二采段头锚点改由 cache 直传，按 `T2/T1` 比例映射到二采空间，真锁行与解冻带分别换算；旧"数 min<=0 行"降级为兜底 |
+| `extender.py` ≈10737 / ≈12400 | 二采 mask（非分块 + 分块首块）由"段头全 0 糊死"改为**真锁 0.0 + 解冻带 0→1·t²**：锁源仍是上一段 2x 高清尾 latent（v2.160），成片段首因此严格落在延续态上 |
+
+**结构变化一句话**：旧结构是"锚点在 trim 之内（被裁）+ 段首自由重绘"；新结构是"真锁覆盖整个 trim + 解冻带落在成片开头"，于是成片首帧 = 上一段尾的严格延续，然后在约 13.6 帧内平滑解冻。
+
+**自检**：`python -m py_compile extender.py` OK；`tools/check_seam_guards.py` → **FAIL 0 / WARN 3 / GAP 1**（硬拦全过）；`tools/check_quickbar_enum_sync.py` → **SYNC OK**；`tools/check_pipeline_recipes.py` 全通过；`check_one_shot_route_rules.py`（5）/ `check_refine_no_redraw.py`（4）/ `check_refine_timing_guards.py`（6）的失败项为**改动前既有失败**（分别检查"段中换场"规则文本、内容闸门/音频锁、reserve/VRAM 闭环，本次均未触碰）。另用离线脚本跑过 084 期真脚本：11 段全部解析出 `S1…S11`，空间判定 10/10 段为「空间过渡 / head」（换场压段首、段内只拍本段空间），首段无 prev 不注入。
+
+---
+
+
+
+**起因**：一镜到底下选了「Dual-pass seamless (8+4)」，真渲却跑一采 6 步 + 二采 2 步。原因是 v2.214「管道优先」——只要 `render_pipeline` 被显式选择，v14.437 一镜到底内置配方块整块跳过（`if one_shot_enabled and not _rp_mode`），8+4 的 `steps/refine_steps = 8/4` 那条唯一赋值（`≈21233`）一次都没执行，步数改吃 widget（6/2），8+4 只剩「不跳二采 + 段头锚点修复」两个副作用。
+
+**改法（四档语义重定，`one_shot_sampling` 对采样参数拥有最终决定权；`render_pipeline` 只保留模型栈 + 画布 + 分块/显存层）**
+
+| 档 | 名称 | 行为 |
+|---|---|---|
+| 01 | `Single (seamless)` | 单采，二采关；**步数改由面板决定**（选中该档时前端回填 `steps=20`，之后手改成 N 就按 N 跑，硬锁不再拉回 20）；euler/beta 完整曲线到 σ=0 |
+| 02 | `Dual-pass HD (seam risk)` | **纯手动**：步数/denoise/采样器/调度器/二采倍率全部按面板原样执行；内容锁 denoise 夹取与结构相似度闸门对本档豁免（`_FF_REFINE_LOCK_EXEMPT`），填多少就是多少 |
+| 03 | `Dual-pass seamless (6+2)` | 原 8+4 档改名并改为 **一采 6 步 euler/beta 跑满 σ=0 → 3D latent 放大 x2.0 → 二采 2 步 denoise 0.45**（Self-Lift 结构，`SPLIT=False`，起点 σ≈0.4381，不是 8 步切分腿）；二采 2 步硬锁 |
+| 04 | `Dual-pass seamless 2K (8+4)` | 严格一采 8 步 + 二采 4 步 denoise 0.45，euler，shift 12/3；倍率折减/global/不分块仍由 2K 后备块处理 |
+
+**位置**
+
+| 位置 | 改动 |
+|---|---|
+| `extender.py` ≈16671 | `_ONE_SHOT_SAMPLING_EN2ZH` 第三档 8+4 → 6+2；新增旧值兼容 `"Dual-pass seamless (8+4)"` / `"双采无缝 (8+4)"` → `"双采无缝 (6+2)"`（旧工作流/旧探针不会落到未识别分支） |
+| `extender.py` ≈17142 | 枚举第三项 → `Dual-pass seamless (6+2)`；tooltip 重写四档语义 |
+| `extender.py` ≈18106 | 新增 `one_shot_manual_dual`（02）/ `one_shot_6p2_selflift`（03）两个互斥标记 |
+| `extender.py` ≈21175 | v2.214 管道让位横幅改为「模型栈/画布按管道，采样参数由档位决定」；`if one_shot_enabled and not _rp_mode` → `if one_shot_enabled`，四档在任何管道下都接管采样配方 |
+| `extender.py` ≈21271 | 预设① 6+2 硬锁在 `one_shot_enabled` 下整体让位（原来只让单采，03/04 会被误拉回 6+2） |
+| `extender.py` ≈21375 / ≈21608 | 两道单采钳制保留结构锁定（euler/beta/denoise 1.0/二采关），但步数取面板权威值，不再写死 20 |
+| `extender.py` ≈23929 | 采样纪律校验去掉 `not _rp_mode`（四档都校验），02/03/04 各按实况回报 |
+| `extender.py` ≈25531 | 二采照跑横幅按档位实况打印（`双采无缝(6+2)` / `(8+4)` / `02 纯手动`） |
+| `web/extender.js` ≈7288 | 按钮 `cycle` 第三项 → `Dual-pass seamless (6+2)`；`cycleLabels` → `01. Single (seamless)` / `02. Dual-pass HD (seam risk)` / `03. Dual-pass seamless (6+2)` / `04. Dual-pass seamless 2K (8+4)`；`cycleAliases` 增旧值 → 03 |
+| `web/extender.js` ≈9774 / ≈9879 | 检测表与旧值兼容表同步 |
+| `web/extender.js` ≈8231 | 选中档位时回填手动参数区：01 → `steps=20`；03 → `steps=6, refine_steps=2`；04 → `steps=8, refine_steps=4`；02 不回填（纯手动） |
+
+**自检**：`python -m py_compile extender.py` OK；`node --check web/extender.js` OK；`tools/check_quickbar_enum_sync.py` → **SYNC OK**（前端两份硬编码表 + 兼容层与后端枚举完全一致）；`check_pipeline_recipes.py` 全通过。`check_refine_no_redraw.py`（4 条）/ `check_refine_timing_guards.py`（6 条）/ `check_one_shot_route_rules.py`（5 条）的失败项经 `git stash` 基线对照确认为**改动前既有失败**，与本次改动无关。
+
+---
+
 ### v2.234 一镜到底 × 切分腿管道：二采不许被「单采无缝 / 2采Off」跳过（2026-12-23）
 
 **事故现象**：第084期《词曲MV一条龙 + Singularity_ref2va_v3（一镜到底）》整条链 6 段成片**全屏马赛克**（1920×1088 / 294 帧 / 12.25s、码率 54–57Mbps，噪点里能看出人形轮廓）。直接读链缓存 latent：`std=2.788`、三个方向差分全等于 √2σ → 纯各向同性白噪声，即**采样几乎没去噪就被解码**。

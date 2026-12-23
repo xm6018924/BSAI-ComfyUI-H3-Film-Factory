@@ -295,10 +295,16 @@ Tela exposes no keyframe/mask interface, so the motion-context chain is not used
 
 | 采样档 | 接缝漂移 | 什么时候选 |
 |---|---|---|
-| **Single-pass seamless（推荐）** | 零漂移 | 快速出片、6~8步 turbo LoRA 链 |
-| **Dual-pass seamless (8+4)** | 已修复 | 需要二采 refine 但不要接缝漂移 |
-| **Dual-pass seamless 2K (8+4)** | 已修复 | 一镜到底直出 2K 成片 |
-| Dual-pass HD (seam risk) | 有漂移 | 不推荐，仅老工作流兼容 |
+| **01 Single (seamless)** | 零漂移 | 快速出片；选中回填 20 步，手改步数即按新步数单采 |
+| **02 Dual-pass HD (seam risk)** | 有漂移 | 纯手动档：1采/2采步数、denoise、采样器全按面板，不覆盖不夹取 |
+| **03 Dual-pass seamless (6+2)** | 已修复 | 一采 6 步跑满 σ=0 → 3D 放大 x2.0 → 二采 2 步 denoise 0.45（默认推荐） |
+| **04 Dual-pass seamless 2K (8+4)** | 已修复 | 一采 8 步 + 二采 4 步 denoise 0.45，一镜到底直出 2K 成片 |
+
+> **v2.236 起四档共用同一套真无缝接缝层**：段头锚点的真锁区**覆盖整个 trim**（不再被裁切刀整块切掉），解冻带落在成片开头；二采段头锁由一采直传（旧版因 mask 语义变更而静默失效，二采 0.45 会重画段头）；`context_length` 填 0 也会被强制提升到 22 帧。另外两个解析器现在认得 `00:00–00:12 S1 会所门口` 这种"时间码在前、无 @图 标签"的标题，段间「同场景延续 / 空间过渡」判定不会再整部片失效。
+>
+> **v2.236b 解冻带加宽**：解冻带 4 行 → **12 行（≈40.6 帧 / 1.67s）**，曲线由 `t²` 改为 **smoothstep `3t²−2t³`**（两端导数为 0）。原因：4 行 0.57s 的解冻带配二采 2 步，会在成片第 13–40 帧塌成色块与拖影（实测第 13 帧 lapvar 34.9，正常 400–600）。加宽后单行 mask 增量 ≈0.12，是 2 步能吸收的量级。环境变量 `BSAI_H3_ONESHOT_THAW_ROWS` 可调（1–16，默认 12）。
+> From v2.236 all four tiers share one true-seam layer: the head anchor's hard-lock now covers the whole trim (it used to be cropped away entirely), the thaw band sits inside the final cut, pass-2 head lock is passed down from pass 1, and `context_length=0` is forced up to 22 frames.
+> From v2.236b the thaw band is widened from 4 rows to **12 rows (≈40.6 frames / 1.67s)** and its ramp changed from `t²` to **smoothstep**. A 0.57s band under a 2-step second pass collapsed into blocking/ghosting around frames 13–40 (frame 13 measured lapvar 34.9 vs a normal 400–600). Tunable via `BSAI_H3_ONESHOT_THAW_ROWS` (1–16, default 12).
 
 ### 二、最佳画质配置 / Best-Quality Settings
 
