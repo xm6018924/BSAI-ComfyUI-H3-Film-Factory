@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -7236,6 +7236,7 @@ _FF_AMP_CTX_DEFAULT = 5
 
 def _ff_3d_upscale_windowed(model, x, scale, target_size, win, ctx, tag=""):
     """按时间窗跑 3D 放大器（调用方已完成 norm），返回与整段前向同几何的 out。"""
+    import time as _tm
     T = int(x.shape[2])
     win = max(1, int(win))
     ctx = max(0, int(ctx))
@@ -7244,18 +7245,25 @@ def _ff_3d_upscale_windowed(model, x, scale, target_size, win, ctx, tag=""):
     _t, nh, nw = target_size
     out = torch.empty((x.shape[0], x.shape[1], T, int(nh), int(nw)),
                       device=x.device, dtype=x.dtype)
-    n_win = 0
+    n_win = max(1, (T + win - 1) // win)
+    print(f"[H3 Extender] v2.240 3D 放大器时间窗分块: T={T} win={win} ctx={ctx} -> {n_win} 窗 "
+          f"(峰值帧 {min(T, win + 2 * ctx)}, 整块旧口径 42 帧){tag}", flush=True)
+    _t_all = _tm.time()
+    _i = 0
     for a in range(0, T, win):
         b = min(T, a + win)
         lo = max(0, a - ctx)
         hi = min(T, b + ctx)
+        _t0 = _tm.time()
         seg = x[:, :, lo:hi].contiguous()
         seg_out = model(seg, scale=scale, target_size=(hi - lo, int(nh), int(nw)))
         out[:, :, a:b].copy_(seg_out[:, :, (a - lo):(b - lo)])
-        n_win += 1
+        _i += 1
         del seg, seg_out
-    print(f"[H3 Extender] v2.240 3D 放大器时间窗分块: T={T} win={win} ctx={ctx} -> {n_win} 窗 "
-          f"(峰值帧 {min(T, win + 2 * ctx)}, 整块旧口径 42 帧){tag}", flush=True)
+        print(f"[H3 Extender] v2.241 窗 {_i}/{n_win} [{a}:{b}] 输入帧 {hi - lo} "
+              f"耗时 {_tm.time() - _t0:.1f}s (累计 {_tm.time() - _t_all:.1f}s)", flush=True)
+    print(f"[H3 Extender] v2.241 时间窗放大完成: {n_win} 窗共 {_tm.time() - _t_all:.1f}s "
+          f"({(_tm.time() - _t_all) / max(1, T):.2f}s/帧)", flush=True)
     return out
 
 
@@ -7336,19 +7344,29 @@ def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model="
             except Exception as _amp_pe:
                 print(f"[AMP-PROBE] fail: {type(_amp_pe).__name__}: {_amp_pe}", flush=True)
             norm_mean, norm_std = _FF_UPSCALER_MOD._make_norm_tensors(dev, model_dtype)
-            with torch.inference_mode():
-                s.sub_(norm_mean).div_(norm_std)
-                # v2.240: T>12 帧时按时间窗分块跑放大器, 避免整块 42 帧把 24GB 显存顶满后
-                # 退化成访存受限(99% 利用率 / 85W / 16 分钟)。几何与整段前向一致。
-                if int(T) > _FF_AMP_WIN_DEFAULT:
-                    out = _ff_3d_upscale_windowed(
-                        model, s, float(scale), (int(T), new_h, new_w),
-                        _FF_AMP_WIN_DEFAULT, _FF_AMP_CTX_DEFAULT,
-                        tag=f" model={upscaler_model}")
-                else:
-                    out = model(s, scale=float(scale), target_size=(T, new_h, new_w))
-                del s
-                out.mul_(norm_std).add_(norm_mean)
+            # v2.241 (2026-12-23): 关掉 cuDNN autotune(benchmark) 扫参。
+            # 8181 用 --fast 启动 -> comfy/model_management 把 cudnn.benchmark 置 True,
+            # 3D 放大器 48 个 Conv3d × 每种新 latent 形状都要把候选引擎全跑一遍测速,
+            # 于是每个新形状第一次前向要 8~20 分钟(实测 py-spy 栈停在 Conv3d._conv_forward),
+            # 05:xx 那次 7m47s、22:34 那次 >19min 都是这个扫参。关掉后走启发式选引擎,
+            # 一次定型、不再扫参; 只影响引擎选择, 不改数学(仍 fp32 同一算子)。
+            _cd_bench_old = torch.backends.cudnn.benchmark
+            torch.backends.cudnn.benchmark = False
+            try:
+                with torch.inference_mode():
+                    s.sub_(norm_mean).div_(norm_std)
+                    # v2.240: T>12 帧时按时间窗分块跑放大器, 避免整块 42 帧把 24GB 显存顶满
+                    if int(T) > _FF_AMP_WIN_DEFAULT:
+                        out = _ff_3d_upscale_windowed(
+                            model, s, float(scale), (int(T), new_h, new_w),
+                            _FF_AMP_WIN_DEFAULT, _FF_AMP_CTX_DEFAULT,
+                            tag=f" model={upscaler_model}")
+                    else:
+                        out = model(s, scale=float(scale), target_size=(T, new_h, new_w))
+                    del s
+                    out.mul_(norm_std).add_(norm_mean)
+            finally:
+                torch.backends.cudnn.benchmark = _cd_bench_old
             out = out.to(device="cpu", dtype=orig_dtype)
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
