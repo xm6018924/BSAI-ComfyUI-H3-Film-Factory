@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -24871,6 +24871,24 @@ class BSAIH3FilmFactory:
                         "往下延续，摄影机从上一段末尾所处的位置与运动状态继续它正在做的"
                         "运动；主体一路向前行走，脚下的路面与两侧景物在前进中连续地流过，"
                         "空间随着他的前进自然展开。"
+                    )
+                    # v2.243 (2026-12-23)「段首重开画」根治 —— 实测 clip2 首帧是
+                    # 正脸大特写(嘴角带血/门厅彩灯扫脸), 而 clip1 末帧是二层栏杆后的
+                    # 背影, 接缝必然跳。查提到 clip2 正文第一拍自己写着"彩色灯带从
+                    # 柳香如@图1脸上一道道扫过" —— 模型据此在段首重开了一个正脸镜头。
+                    # 现有[段首承接]只说"位置与大小接着上一段", 没管**朝向与机位**,
+                    # 正文一提脸, 模型就把镜头翻到正面近景。这里补一条正向声明:
+                    # 段首这还是上段那一帧, 正文里的脸/光/水滴都发生在同一机位下。
+                    _os_rule += (
+                        "\n[段首不重开画]（优先级高于本段正文第一拍的任何取景措辞）"
+                        "本段的第一帧就是上一段末帧那一帧的下一秒：主体在画幅中的位置、"
+                        "大小**与朝向**和上一段末帧完全一致，摄影机保持上一段末帧的机位"
+                        "高度、方位与运动方向，画幅四周的结构与光源也是同一组。正文第一拍"
+                        "写到的灯光从脸上扫过、发梢滴水、布料与雨水晃动，都发生在同一次"
+                        "机位下、同一张画面里，只是这些细节在原有画面中继续变化。正文对"
+                        "主体脸部、耳饰、发根、嘴角的描写指同一机位下逐渐看清的细节，画面"
+                        "不因此改成正面近景，不把镜头翻到主体前方，也不重新摆一次构图；"
+                        "主体的脸随其自身的转身与行走在原有画面里自然露出。"
                     )
                 # v14.294: 空间延续 / 空间过渡 —— 压住"段内硬切 / 段内叠化"的共同
                 # 根因(条件文本与段首 motion context 关键帧冲突)。
