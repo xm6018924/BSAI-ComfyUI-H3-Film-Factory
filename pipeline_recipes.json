@@ -427,7 +427,7 @@
   "shift_video": 12.0,
   "speed_preset": "custom",
   "steps": 6,
-  "tunable": false,
+  "tunable": true,
   "widgets": {
    "denoise": 1.0,
    "refine_denoise": 0.45,

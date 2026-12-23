@@ -3179,7 +3179,7 @@ def _rescale_segment_blob(owner_id, clip_index, target_w, target_h, fps, ffmpeg=
 
         curr["latent_end"] = latent_end
         curr["decoded_mp4_blob"] = render_spec
-        curr["decoded_mp4_version"] = 6  # v14.236: v6 = 时间分块解码加块间上下文(修复 ~16 帧亮度闪烁); v5 blob 不再复用
+        curr["decoded_mp4_version"] = 7  # v2.232: v7 = blob 按 out_frames 截尾(尾补帧不进 blob); v6 及以下不再复用
         curr["decoded_mp4_sig"] = str(curr.get("render_sig") or "")  # v2.190: 记下这份 blob 是按哪套参数解的
         curr["decoded_mp4_width"] = target_w
         curr["decoded_mp4_height"] = target_h
@@ -3303,7 +3303,9 @@ def _decode_single_clip_to_blob(
     except Exception:
         _sig_ok = True
     if (curr.get("decoded_mp4_blob") is not None
-            and curr.get("decoded_mp4_version", 0) >= 6
+            # v2.232: v7 = blob 已按 out_frames 截掉尾部网格补齐帧; v6 blob 会多 12 帧
+            # (12.75s), 这里不再复用, 只重解码(不重采样)。
+            and curr.get("decoded_mp4_version", 0) >= 7
             and _sig_ok
             and not _native_ok
             and not _lip_tail_ok):
@@ -3326,6 +3328,14 @@ def _decode_single_clip_to_blob(
     trim = int(curr.get("trim_frames", 0)) if i > 0 else 0
     total_frames = int(curr["frames"])
     out_frames = total_frames - trim
+    # v2.232: manifest 里的 out_frames 是成片正片帧数, 尾部网格补齐帧必须丢在编码之前。
+    # 旧逻辑 out_frames = frames - trim(=362-56=306), 于是 blob 与 per-clip 成片都多出
+    # 12 帧(12.75s), 链内解码还得再截一次才能对 294。
+    _of_n = int(curr.get("out_frames") or 0)
+    if 0 < _of_n < out_frames:
+        print(f"[H3 Extender] v2.232 clip={i + 1} blob 编码口径: 正片 {_of_n} 帧 "
+              f"(frames {total_frames} - trim {trim} - 尾补 {out_frames - _of_n} 帧)")
+        out_frames = _of_n
 
     # Decode video latent
     print(f"[H3 Extender]   step 1: loading segment video...")
@@ -3688,6 +3698,12 @@ def _decode_single_clip_to_blob(
         video = video[trim:]
         print(f"[H3 Extender]   trimmed {trim} leading overlap frames -> {video.shape[0]} frames")
 
+    # v2.232: 尾部网格补齐帧在编码成 blob 之前裁掉, 让 blob/成片都等于正片帧数
+    if _of_n > 0 and 0 < out_frames < int(video.shape[0]):
+        print(f"[H3 Extender] v2.232 clip={i + 1} 成片截尾: {int(video.shape[0])} -> {out_frames} 帧 "
+              f"(丢弃 {int(video.shape[0]) - out_frames} 帧网格补齐帧)")
+        video = video[:out_frames]
+
     # Decode audio
     print(f"[H3 Extender]   step 3: decoding audio (audio_vae={type(audio_vae).__name__ if audio_vae else 'None'})...")
     try:
@@ -3705,6 +3721,20 @@ def _decode_single_clip_to_blob(
             audio = dict(audio)
             audio["waveform"] = wave[..., trim_samples:]
             print(f"[H3 Extender]   trimmed {trim_samples} audio samples ({trim} frames @ {sr}Hz)")
+
+    # v2.232: 音轨按正片帧数锁尾, 避免比画面多出 12 帧(0.5s) 的尾巴
+    if _of_n > 0 and audio.get("waveform") is not None:
+        try:
+            _sr_a = int(audio["sample_rate"])
+            _cap_a = int(round(float(out_frames) / float(fps) * _sr_a))
+            _aw = audio["waveform"]
+            if 0 < _cap_a < int(_aw.shape[-1]):
+                audio = dict(audio)
+                audio["waveform"] = _aw[..., :_cap_a]
+                print(f"[H3 Extender] v2.232 clip={i + 1} 音轨锁尾 {_aw.shape[-1]} -> {_cap_a} 采样 "
+                      f"(对齐 {out_frames} 帧)")
+        except Exception as _cap_e:
+            print(f"[H3 Extender] v2.232 音轨锁尾跳过: {_cap_e}")
 
     # v2.117f: lip_audio 模式时长对齐 — H3 时间网格把 12s 对齐到 294 帧(多 ~6 帧),
     # 而对口型歌曲段只有 11.98s(288 帧)。多出来的对齐帧被模型生成为延续画面,
@@ -3980,7 +4010,7 @@ def _decode_single_clip_to_blob(
         # Update manifest
         curr["latent_end"] = latent_end
         curr["decoded_mp4_blob"] = render_spec
-        curr["decoded_mp4_version"] = 6  # v14.236: v6 = 时间分块解码加块间上下文(修复 ~16 帧亮度闪烁)；v5 blob 不再复用，自动重编码
+        curr["decoded_mp4_version"] = 7  # v2.232: v7 = blob 按 out_frames 截尾; v6 及以下自动重解码
         curr["decoded_mp4_sig"] = str(curr.get("render_sig") or "")  # v2.190: blob 与渲染签名绑定
         curr["decoded_mp4_native"] = bool(curr.get("decode_native_hw"))  # v14.250: 已按一采几何解码
         curr["decoded_mp4_lip_tail_fix"] = bool(lip_audio_segment is not None and trim > 0)  # v14.252: 已按修好的 lip 切段重混音

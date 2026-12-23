@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -1675,6 +1675,47 @@ def _clip_output_path(owner_text, clip_index, suffix=None):
     return full
 
 
+def _ff_cap_mp4_frames(ffmpeg, path, n_frames, fps):
+    """v2.232: 把成片 mp4 精确裁到 n_frames 帧(含音轨同长)。
+
+    背景: manifest 里 out_frames=正片帧数, 而 blob 可能是旧口径(frames-trim,
+    多出尾部网格补齐帧)。这里在导出侧兜底, 保证 h3_clip_*.mp4 与链内 294 帧
+    口径一致 —— 一次性重编码(12s/1080p 十几秒), 只在本段存在 out_frames 时跑。
+    """
+    try:
+        import subprocess
+        n_frames = int(n_frames)
+        fps = float(fps or 24.0)
+        if n_frames <= 0 or fps <= 0 or not ffmpeg or not os.path.isfile(str(path)):
+            return False
+        src = str(path)
+        tmp = src + ".cap.mp4"
+        dur = float(n_frames) / fps
+        cmd = [
+            str(ffmpeg), "-y", "-v", "error", "-i", src,
+            "-frames:v", str(n_frames), "-t", f"{dur:.6f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", tmp,
+        ]
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 1024:
+            os.replace(tmp, src)
+            print(f"[H3 Extender] v2.232 导出裁帧: {os.path.basename(src)} -> {n_frames} 帧 "
+                  f"({dur:.2f}s)", flush=True)
+            return True
+        print(f"[H3 Extender] v2.232 导出裁帧失败: {os.path.basename(src)} "
+              f"rc={r.returncode} {r.stderr[-200:] if r.stderr else ''}", flush=True)
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+    except Exception as _e:
+        print(f"[H3 Extender] v2.232 导出裁帧异常: {_e}", flush=True)
+    return False
+
+
 _IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 _VID_EXTS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv")
 _AUD_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".aac", ".m4a")
@@ -2779,6 +2820,16 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
                 pass
             if _imgs is not None and int(_imgs.shape[0]) > 0:
                 images = _imgs
+                # v2.232: blob 分支同样要按 out_frames 截尾(上一版漏了这里,
+                # clip2 出片 306 帧而不是 294)
+                try:
+                    _ofc = int(curr.get("out_frames") or 0)
+                    if _ofc > 0 and int(images.shape[0]) > _ofc:
+                        print(f"[H3 Extender] v2.232 clip={i + 1} blob 尾部截断 "
+                              f"{int(images.shape[0]) - _ofc} 帧 (成片 {_ofc} 帧)", flush=True)
+                        images = images[:_ofc]
+                except Exception:
+                    pass
                 audio = None
                 try:
                     if audio_vae is not None:
@@ -2790,6 +2841,14 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
                             if trim_samples > 0 and trim_samples < int(wave.shape[-1]):
                                 audio = dict(audio)
                                 audio["waveform"] = wave[..., trim_samples:]
+                        if audio is not None and int(curr.get("out_frames") or 0) > 0:
+                            _ofc_a = int(curr.get("out_frames"))
+                            sr = int(audio["sample_rate"])
+                            _cap_s = int(round(float(_ofc_a) / float(fps) * sr))
+                            wave = audio["waveform"]
+                            if 0 < _cap_s < int(wave.shape[-1]):
+                                audio = dict(audio)
+                                audio["waveform"] = wave[..., :_cap_s]
                 except Exception as _e:
                     print(f"[H3 Extender] _decode_clip_to_av audio decode failed clip={i}: {_e}")
                     audio = None
@@ -2811,6 +2870,9 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
             _trim_px = int(curr.get("trim_frames", 0)) if i > 0 else 0
             if _trim_px > 0:
                 fr = fr[_trim_px:]
+            _ofp = int(curr.get("out_frames") or 0)
+            if _ofp > 0 and int(fr.shape[0]) > _ofp:
+                fr = fr[:_ofp]
             if fr.shape[0] > 0:
                 images = fr.contiguous()
                 audio = None
@@ -23160,6 +23222,14 @@ class BSAIH3FilmFactory:
                         clip_path = out_dir / f"{prefix}_clip{si + 1:02d}.mp4"
                         try:
                             _copy_blob_to_file(data_path, blob, clip_path)
+                            # v2.232: 旧口径 blob 多带尾部网格补齐帧, 按 out_frames 裁帧
+                            try:
+                                if si > 0 and int(seg.get("out_frames") or 0) > 0:
+                                    _ff_cap_mp4_frames(_find_ffmpeg(), clip_path,
+                                                       int(seg.get("out_frames")),
+                                                       float(final_manifest.get("fps", FPS)))
+                            except Exception as _cap_e2:
+                                print(f"[H3 Extender] v2.232 per-clip 裁帧失败 clip={si+1}: {_cap_e2}")
                             # v14.83 per-clip 逐段超分（总开关 + CLIP 级三态优先，clips[si] 含 upscale 字段）
                             if _ff_clip_upscale_enabled(clips[si] if si < len(clips) else None, upscale_per_clip):
                                 _ff_upscale_video_file(clip_path, _up_factor, _up_engine,
@@ -23632,6 +23702,19 @@ class BSAIH3FilmFactory:
                                         owner_fs, _gidx, int(time.time()))
                                     _out_name = _out_path.name
                                     _copy_blob_to_file(data_path, _blob, _out_path)
+                                    # v2.232: 旧口径 blob 多带尾部网格补齐帧, 按 out_frames 裁帧
+                                    try:
+                                        _seg_g = None
+                                        for _sg in (final_manifest or {}).get("segments", []):
+                                            if int(_sg.get("index", -1)) == int(_gidx):
+                                                _seg_g = _sg
+                                                break
+                                        if _gidx > 0 and _seg_g and int(_seg_g.get("out_frames") or 0) > 0:
+                                            _ff_cap_mp4_frames(_find_ffmpeg(), _out_path,
+                                                               int(_seg_g.get("out_frames")),
+                                                               float((final_manifest or {}).get("fps", FPS)))
+                                    except Exception as _cap_e4:
+                                        print(f"[H3 Extender] v2.232 裁帧失败 clip={_gidx+1}: {_cap_e4}")
                                     _clip_video_path = str(_out_path)
                                     # v2.140: 该段有字幕就烧进 per-clip 成片
                                     try:
@@ -24216,14 +24299,22 @@ class BSAIH3FilmFactory:
                         # 最后把渲染帧数抬到 17k+5。旧式 align(tgt+ctx) 会把 17k+5 网格
                         # 用在"总帧数"上, 净输出恒为 289(289%3=1) → 每段切 1/3 音频步。
                         _content = _align_content_grid(_tgt_raw)
-                        frame_count = _align_frame_count(_content + _ctx_frames)
-                        # v2.221 (fix): 补齐帧必须裁在尾部。头部 trim 只等于 context 帧数,
-                        # 成片长度由 manifest 的 out_frames=_content 截尾得到。
+                        # v2.232: 段头「解冻带」实测 —— ctx22 + 段头锁 4 行(≈13.6 帧)时,
+                        # 成片首 0~19 帧 lapvar 173~540 vs 体内 1539(0.29 倍), 第 20 帧才
+                        # 跳回 1549。也就是模型从「上一段尾」转成「本段自由生成」要 ~20 帧。
+                        # 头部 trim 只裁 context 会把这段解冻带留在成片开头, 所以把 trim
+                        # 抬到 ctx+20 再对齐到 17k+5 网格(=56), 让解冻带整段落在裁切线内。
+                        _ff_trim = _align_frame_count(_ctx_frames + 20)
+                        frame_count = _align_frame_count(_content + _ff_trim)
+                        _ff_trim_override = int(_ff_trim)
+                        # v2.221: 补齐帧必须裁在尾部。成片长度由 manifest 的
+                        # out_frames=_content 截尾得到。
                         _ff_out_frames = int(_content)
                         print(
-                            f"[H3 Extender] v2.221 段间衔接: clip[{i+1}] 正片 {_content} 帧"
-                            f"(双网格 %17==5 且 %3==0) + context {_ctx_frames} -> 渲染 {frame_count} "
-                            f"(头部裁 {_ctx_frames}, 尾部截 {frame_count - _ctx_frames - _content} "
+                            f"[H3 Extender] v2.232 段间衔接: clip[{i+1}] 正片 {_content} 帧"
+                            f"(双网格 %17==5 且 %3==0) + context {_ctx_frames} + 解冻带 "
+                            f"{_ff_trim - _ctx_frames} -> 渲染 {frame_count} "
+                            f"(头部裁 {_ff_trim}, 尾部截 {frame_count - _ff_trim - _content} "
                             f"帧网格补齐帧, 成片 {_content} 帧)"
                         )
             # Prepend global prompt if connected from an external node.
@@ -24915,11 +25006,11 @@ class BSAIH3FilmFactory:
                 # 对口型档(lip_audio_segments)不覆盖: 其音频按 context 重叠样本切分,
                 # trim 变了会让音轨错位 12 帧。
                 if _ff_out_frames:
-                    print(f"[H3 Extender] v2.221 成片截尾: clip[{i+1}] 头部 trim={trim_frames} "
-                          f"(仅 context), 成片 {int(_ff_out_frames)} 帧, "
+                    trim_frames = int(_ff_trim_override) if _ff_trim_override else trim_frames
+                    print(f"[H3 Extender] v2.232 成片截尾: clip[{i+1}] 头部 trim={trim_frames} "
+                          f"(context {_ctx_frames} + 解冻带), 成片 {int(_ff_out_frames)} 帧, "
                           f"尾部丢弃 {int(frame_count) - int(trim_frames or 0) - int(_ff_out_frames)} 帧"
                           f"(网格补齐帧)")
-                    trim_frames = int(_ff_trim_override) if _ff_trim_override else trim_frames
                 # v14.249 (S1): 一镜到底段中锚帧 —— 官方 AddGuide 任意帧语义
                 # (ComfyUI PR #15439, FL2VA 官方模板即用 1.5s/3.0s/5.0s 多点钉帧)。
                 # 调研报告 P0-2: 12s 段 T=87-92 逼近 H3 训练时序窗口上限
@@ -25915,6 +26006,14 @@ class BSAIH3FilmFactory:
                     clip_path = out_dir / f"{prefix}_clip{si + 1:02d}.mp4"
                     try:
                         _copy_blob_to_file(data_path, blob, clip_path)
+                        # v2.232: 旧口径 blob 多带尾部网格补齐帧, 按 out_frames 裁帧
+                        try:
+                            if si > 0 and int(seg.get("out_frames") or 0) > 0:
+                                _ff_cap_mp4_frames(_find_ffmpeg(), clip_path,
+                                                   int(seg.get("out_frames")),
+                                                   float(final_manifest.get("fps", FPS)))
+                        except Exception as _cap_e3:
+                            print(f"[H3 Extender] v2.232 per-clip 裁帧失败(clip{si+1}): {_cap_e3}")
                         # v14.83 per-clip 逐段超分（总开关 + CLIP 级三态优先）
                         if _ff_clip_upscale_enabled(seg, upscale_per_clip):
                             _ff_upscale_video_file(clip_path, _up_factor, _up_engine,
@@ -26133,6 +26232,14 @@ class BSAIH3FilmFactory:
                         out_path = _clip_output_path(owner_fs, si, int(time.time()))
                         out_name = out_path.name
                         _copy_blob_to_file(data_path, blob, out_path)
+                        # v2.232: 旧口径 blob 会多带尾部网格补齐帧, 导出前按 out_frames 裁帧
+                        try:
+                            if si > 0 and int(seg.get("out_frames") or 0) > 0:
+                                _ff_cap_mp4_frames(_find_ffmpeg(), out_path,
+                                                   int(seg.get("out_frames")),
+                                                   float(final_manifest.get("fps", FPS)))
+                        except Exception as _cap_e:
+                            print(f"[H3 Extender] v2.232 clip_videos 裁帧失败 clip={si+1}: {_cap_e}")
                         # v2.140: 该段有字幕就烧进 clip_videos 成片（供给 Premiere/合并）
                         try:
                             if subtitle_burn.burn_for_index(_find_ffmpeg(), out_path, si):
@@ -26141,7 +26248,9 @@ class BSAIH3FilmFactory:
                             print(f"[H3 Extender] clip_videos 字幕烧录失败 clip={si+1}: {_sub_e}")
                         trim = int(seg.get("trim_frames", 0)) if si > 0 else 0
                         total_frames = int(seg.get("frames", 0))
-                        out_frames = total_frames - trim
+                        # v2.232: 成片帧数以 manifest 的 out_frames 为准(正片帧数),
+                        # 不能再用 frames - trim(=多出网格补齐帧)。
+                        out_frames = int(seg.get("out_frames") or 0) or (total_frames - trim)
                         clip_fps = float(final_manifest.get("fps", FPS))
                         duration = float(out_frames) / clip_fps if clip_fps > 0 else 0.0
                         has_audio = bool(seg.get("decoded_mp4_has_audio", False))
