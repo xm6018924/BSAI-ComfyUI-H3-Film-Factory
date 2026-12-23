@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -4907,7 +4907,22 @@ def _prepare_shared_refs(
         # 模型就会把背面那具当成朝镜头走来的她，于是背对镜头逐秒变大。
         _parts_v378 = _bsai_sheet_crop_v378(img)
         if _parts_v378:
-            for part in _parts_v378:
+            # v2.242 (2026-12-23)「两个@图1同框」根治:
+            # v14.378 把拼版切成『胸像(锁脸) + 正面立绘』**两块**都编码成独立
+            # picture slot(实测 active_picture_slots=[1,1], ref_blocks=2)。
+            # Ref2VA 按「每个图片槽 = 一个可复制主体」工作, 于是 12 秒片子
+            # 里同一位柳香如被贴出两个(一个背影一个正脸, 用户看到"2 个@图1
+            # 同时出现在画面中")。文字纪律(【参考图纪律】)压不住图像里的现成
+            # 人形, 只能在参考源头保证**同一角色只占 1 个图片槽**:
+            # 只留『正面立绘』(v14.336 已确认它自带脸部身份+服装/鞋帽全要素),
+            # 胸像不再单独成槽。需要回旧行为(胸像也进槽)设 BSAI_H3_REF_KEEP_BUST=1。
+            _keep_bust = str(os.environ.get("BSAI_H3_REF_KEEP_BUST", "0")).strip() == "1"
+            _use_parts = _parts_v378 if _keep_bust else _parts_v378[-1:]
+            if len(_parts_v378) > 1 and not _keep_bust:
+                print(f"[H3 Extender] v2.242 参考图 {slot}: 拼版切出 {len(_parts_v378)} 张, "
+                      f"只编 1 张『正面立绘』(其余裁片会让 Ref2VA 当成第二个可复制主体 "
+                      f"-> 同框两个同一角色); 回旧行为设 BSAI_H3_REF_KEEP_BUST=1", flush=True)
+            for part in _use_parts:
                 _encode_one(part, slot)
             continue
         # v14.269: 多视图设定拼版只保留单人立绘(否则模型会把第二具立绘当第二个人)。
@@ -25005,6 +25020,27 @@ class BSAIH3FilmFactory:
                     "主体演唱时脸与口型的朝向（口型由 lip_audio 驱动），**不约束机位方位**；"
                     "非演唱段落主体朝向行进方向。整段不得为了露出人脸而环绕、横移或旋转到"
                     "主体正前方，不得在段内改变机位与主体的方位关系，不得在段内换边。"
+                )
+                # v2.242 (2026-12-23)「段内越界换场」锁定。
+                # 实测 clip1(脚本正文只写「雨夜台阶 → 打退两名打手 → 跨进门内 1 米」)
+                # 成片在 12 秒里把 台阶 → 门厅 → 大堂吧台/卡座 → 玻璃门另一侧 →
+                # 红毯走廊 → 走廊深处 一路走完 5 处空间, 帧间差在 t=1.25s/6.83s/9.0s
+                # 三处出现 2.5~3.1x 中位的跳变(30→31 帧机位直接从门外台阶跳到门内
+                # 贴脑后近景)。观感就是"每段都切镜"。根因不是机位规则, 是模型把
+                # 12 秒当成"场馆巡览"去填: 正文动线只给了首尾两点, 中间的空间它自己补。
+                # 这里另立一块, 只做一件事: 把**本段可出现的空间**钉在正文动线
+                # (起幅那处 → 段尾那处)这条连续路径上, 路径两侧只作掠过背景。
+                # 顺带把"同一位角色只出现一个人形"再声明一次(参考图已只喂 1 槽)。
+                _os_rule += (
+                    "\n[段内空间在场]（优先级高于本段其余任何空间措辞）本段画面自始至终"
+                    "只在脚本本段正文动线经过的那一处到那一处之间的这段连续路径上："
+                    "正文写台阶到门内，画面就只走完台阶与门洞这一小段，段尾停在门内"
+                    "一步之遥；正文写门厅就只在门厅里。路径两侧的墙面、灯带、吧台、"
+                    "卡座、楼梯、包厢只作为掠过背景存在，画面里始终是同一条地面、同一组"
+                    "光源、同一处结构。整段不在途中拐进第二个房间、第二条走廊、第二层"
+                    "楼梯或包厢，不在段内把同一处空间走成两处不同的场地，段尾也不继续"
+                    "深入到正文终点之外的地方。画面里同时只出现正文点到名的那几个人，"
+                    "同一位角色在画幅里只有一个人形。"
                 )
                 effective_prompt = str(effective_prompt) + _os_rule
                 print(f"[H3 Extender] v14.271 一镜到底 clip[{i}]: 命中景别/推拉词 "
