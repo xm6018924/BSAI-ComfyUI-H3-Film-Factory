@@ -249,7 +249,7 @@
 
 ## 相关路径
 - 插件根：`ComfyUI\custom_nodes\BSAI-ComfyUI-H3-Film-Factory`
-- gate5 脚本：`_run_8181_gate5.cmd`；日志：`ComfyUI\user\comfyui_8181_gate5.out.log`
+- gate5 脚本：`_run_8181_gate5.cmd`（**已于 2026-12-23 删除**，排查收口、口径已内置 `plugin_env_defaults.json`，仅留档此名）；日志：`ComfyUI\user\comfyui_8181_gate5.out.log`（同批删除）
 - 工作流副本：`ComfyUI\user\default\workflows\BSAI第084期\...v1.0-5090手动参数.json`（节点 2242；仅 clip_1 enabled）
 - 代码符号：delegate 驻留门控 `extender.py:10525`；二采成品自检 `:11970`；空间分块兜底 `:9378`；blob 编码 `motion_context_disk.py:3766`；despeckle `:1799`。
 
