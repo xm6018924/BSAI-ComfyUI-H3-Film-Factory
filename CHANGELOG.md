@@ -7,6 +7,29 @@ All notable changes, bilingual. 所有重要版本双语说明。
 
 > 版本号说明：本批改动的原始编号为 v14.394；因另一批 v14.396~v14.399 已先行推送，rebase 后顺延为 v14.400。代码内日志前缀仍为 v14.394（标记该改动批次），BUILD 为 v14.400。
 
+### v2.240 3D 放大器时间窗分块（根治首段放大"卡死"）（2026-12-23）
+
+**症状**：首段（T=87）进入 `Refine 3D upscaler` 后日志零增长 16~20 分钟，看上去像挂死；GPU 利用率 99%
+但功耗只有 85~100W，进程 2 核满载，显存 dedicated 23,003MB/24,463MB。
+
+**定性**：不是死锁、也不是系统换页（`Pages Input/sec` 17、GPU shared 仅 668MB、RAM 余 13.5GB）。
+是放大器把显存顶满后退化成访存受限，速度掉到 1/5 以下。
+
+**根因**：`Comfyui_Minimax_h3_latent_Upscaler` 的 `LatentResizer3D.forward` 把 `chunk` 硬写 32、
+`overlap=5` → 每块输入 42 帧，在 2x 网格（68×120）上跑 512 通道 fp32 的 3×3×3 Conv3d；
+单块特征 ≈0.7GB，conv3d 工作区按 27 倍核体积膨胀 ≈19GB。插件侧 `v14.199` 本来判定要转 6 块空间分块，
+紧接着 `v14.59x-dyn` 以「dynamic 模型豁免」取消，于是放大阶段没有任何分块保护。
+
+**改法（只在本插件内，不碰外部包/启动器/环境变量）**：新增 `_ff_3d_upscale_windowed()` 与常量
+`_FF_AMP_WIN_DEFAULT=12` / `_FF_AMP_CTX_DEFAULT=5`；`T>12` 时按 12 帧窗口 + 每侧 5 帧上下文分窗前向，
+只取窗口本体拼回，峰值帧 42→22、显存峰值砍半以上。缩放倍率/权重/精度/采样口径全部不动，
+几何与整段一次前向完全一致（上下文覆盖 TemporalConv 感受野，窗口边界不跳变）。日志新增
+`v2.240 3D 放大器时间窗分块: T=.. win=12 ctx=5 -> N 窗`。
+
+**自检**：`py_compile` OK；`check_plugin_env_defaults` 全通过；`check_quickbar_enum_sync` SYNC OK；
+`check_seam_guards` FAIL 0。**需重启 8181 生效。** / **Chunk the 3D upscaler in time windows (12f + 5f context)
+inside the plugin only; peak frames 42→22, VRAM peak halved, no change to scale/weights/precision/sampling.**
+
 ### v2.239 一镜到底段间交接全部搬回 trim 区（2026-12-23）
 
 **用户口径**：全球全网搜集最佳一镜到底实现机制，把这个插件的机制完善掉。

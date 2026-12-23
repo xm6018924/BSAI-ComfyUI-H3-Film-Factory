@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -7221,6 +7221,44 @@ def _ff_declared_output_px(width, height, latent_factor, hv2x=1.0, align_px=40):
     return max(2, ow), max(2, oh)
 
 
+# ===== v2.240 (2026-12-23): 3D 放大器时间窗分块（显存削峰，不改画质口径） =====
+# 根因：Comfyui_Minimax_h3_latent_Upscaler 的 LatentResizer3D.forward 里 chunk 硬写 32、
+# overlap=5，于是每块输入 42 帧，在 2x 网格(68x120)上跑 512 通道 fp32 的 3x3x3 Conv3d：
+# 单块特征 ~0.7GB，conv3d 工作区按 27 倍核体积膨胀 -> 显存吃到 23GB/24GB 贴顶，
+# GPU 利用率 99% 但功耗只有 85~100W（内核退化成访存受限），首段 T=87 的放大从 7m47s
+# 恶化到 16 分钟以上、日志零增长，表现成"卡死"。
+# 处理：在插件侧把时间轴按窗口切开，每窗带 ctx 帧上下文单独前向，只取窗口本体，
+# 峰值帧数 42 -> win+2*ctx，显存峰值砍半以上；不改倍率/权重/精度/采样口径，几何与整段
+# 一次前向完全一致（上下文足够覆盖 TemporalConv 感受野，窗口边界不产生跳变）。
+_FF_AMP_WIN_DEFAULT = 12
+_FF_AMP_CTX_DEFAULT = 5
+
+
+def _ff_3d_upscale_windowed(model, x, scale, target_size, win, ctx, tag=""):
+    """按时间窗跑 3D 放大器（调用方已完成 norm），返回与整段前向同几何的 out。"""
+    T = int(x.shape[2])
+    win = max(1, int(win))
+    ctx = max(0, int(ctx))
+    if T <= win:
+        return model(x, scale=scale, target_size=target_size)
+    _t, nh, nw = target_size
+    out = torch.empty((x.shape[0], x.shape[1], T, int(nh), int(nw)),
+                      device=x.device, dtype=x.dtype)
+    n_win = 0
+    for a in range(0, T, win):
+        b = min(T, a + win)
+        lo = max(0, a - ctx)
+        hi = min(T, b + ctx)
+        seg = x[:, :, lo:hi].contiguous()
+        seg_out = model(seg, scale=scale, target_size=(hi - lo, int(nh), int(nw)))
+        out[:, :, a:b].copy_(seg_out[:, :, (a - lo):(b - lo)])
+        n_win += 1
+        del seg, seg_out
+    print(f"[H3 Extender] v2.240 3D 放大器时间窗分块: T={T} win={win} ctx={ctx} -> {n_win} 窗 "
+          f"(峰值帧 {min(T, win + 2 * ctx)}, 整块旧口径 42 帧){tag}", flush=True)
+    return out
+
+
 def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model=""):
     """v1.31: 视频 latent [B,C,T,H,W] 空间放大 + 像素对齐(不经过 VAE, 无编解码损失)。
 
@@ -7300,7 +7338,15 @@ def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model="
             norm_mean, norm_std = _FF_UPSCALER_MOD._make_norm_tensors(dev, model_dtype)
             with torch.inference_mode():
                 s.sub_(norm_mean).div_(norm_std)
-                out = model(s, scale=float(scale), target_size=(T, new_h, new_w))
+                # v2.240: T>12 帧时按时间窗分块跑放大器, 避免整块 42 帧把 24GB 显存顶满后
+                # 退化成访存受限(99% 利用率 / 85W / 16 分钟)。几何与整段前向一致。
+                if int(T) > _FF_AMP_WIN_DEFAULT:
+                    out = _ff_3d_upscale_windowed(
+                        model, s, float(scale), (int(T), new_h, new_w),
+                        _FF_AMP_WIN_DEFAULT, _FF_AMP_CTX_DEFAULT,
+                        tag=f" model={upscaler_model}")
+                else:
+                    out = model(s, scale=float(scale), target_size=(T, new_h, new_w))
                 del s
                 out.mul_(norm_std).add_(norm_mean)
             out = out.to(device="cpu", dtype=orig_dtype)
