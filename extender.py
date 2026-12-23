@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -9394,26 +9394,26 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     #
     # 重采样保持同一份 latent_image / noise_mask —— 段间 motion context 锚点
     # (上一段尾 latent)不动, 所以段间接缝不受影响; 只换噪声种子重掷这一段。
-    # v14.549 (2026-12-01, 用户口径): 硬切拦截只在「一镜到底」模式下才有意义。
-    # 分镜模式本来就是一段一镜、段内换场属正常叙事, 判废重采纯浪费时间(实测
-    # 20:26 预设④ clip0 row=61 在分镜模式下被打回重采样)。旧版只看环境变量且
-    # 默认开, 与 one_shot_mode 完全无关, 属于误开。现改为: 默认 auto 跟随
-    # one_shot_mode(由 extend() 在采样前写入 _BSAI_ONE_SHOT_ACTIVE), 环境变量
-    # 仍可 1/0 强制覆盖。
-    _cut_env = str(os.environ.get("BSAI_H3_CUT_GUARD", "auto")).strip().lower()
+    # v2.238 (2026-12-23, 用户口径): **一镜到底模式下永久取消硬切拦截**。
+    # 一镜到底必须靠自身机制解决不切镜(段头真锁 + trim 对齐 + 空间/机位规则),
+    # 不能靠事后换 seed 重掷: 重掷只换噪声、不改条件文本, 该切的地方照样切,
+    # 却每次白烧一整轮采样(6 步 ≈5 分钟/段), 还会把已经对上的接缝重掷掉、
+    # 把段头锁刚锁好的延续画面换掉。本模式下无视 BSAI_H3_CUT_GUARD 强制值。
+    # 非一镜到底(分镜等)默认也关闭, env 显式设 1 仍可回开(仅该模式生效)。
+    _cut_env = str(os.environ.get("BSAI_H3_CUT_GUARD", "0")).strip().lower()
     _cut_oneshot = bool(globals().get("_BSAI_ONE_SHOT_ACTIVE", False))
-    if _cut_env in ("0", "false", "off"):
+    if _cut_oneshot:
         _cut_guard_on = False
-    elif _cut_env in ("1", "true", "on"):
-        _cut_guard_on = True
     else:
-        _cut_guard_on = _cut_oneshot
+        _cut_guard_on = _cut_env in ("1", "true", "on")
     if not globals().get("_BSAI_CUTGATE_LOGGED", False):
         globals()["_BSAI_CUTGATE_LOGGED"] = True
-        print("[H3 Extender] v14.549 硬切拦截门控: one_shot="
+        print("[H3 Extender] v2.238 硬切拦截门控: one_shot="
               f"{'on' if _cut_oneshot else 'off'} env={_cut_env} -> "
-              + ("启用" if _cut_guard_on
-                 else "不启用(分镜模式段内换镜属正常; 需强制请设 BSAI_H3_CUT_GUARD=1)"),
+              + ("不启用(一镜到底已取消硬切拦截, 不切镜由段头锁+空间/机位规则保证)"
+                 if _cut_oneshot
+                 else ("启用(非一镜到底模式, env 显式开启)" if _cut_guard_on
+                       else "不启用(默认关闭; 需强制请设 BSAI_H3_CUT_GUARD=1)")),
               flush=True)
     try:
         _cut_retries = max(0, int(os.environ.get("BSAI_H3_CUT_RETRIES", "2")))
@@ -25763,8 +25763,9 @@ class BSAIH3FilmFactory:
                     print(f"[H3 Extender] v14.419 clip{i + 1} 计划内切点: "
                           f"{[round(s, 3) for s in _planned_secs]}s -> "
                           f"成片帧 {[round(f) for f in _planned_out_frames]}", flush=True)
-                # v14.549: 把最终定稿的一镜到底开关同步到模块全局, 供 _sample_h3
-                # 的硬切拦截门控判定(分镜模式不拦)。每段重置一次日志闸门。
+                # v2.238: 把最终定稿的一镜到底开关同步到模块全局 —— _sample_h3 的
+                # 硬切拦截门控据此**直接跳过**(一镜到底已取消硬切拦截, 见该处注释)。
+                # 每段重置一次日志闸门。
                 globals()["_BSAI_ONE_SHOT_ACTIVE"] = bool(one_shot_enabled)
                 globals()["_BSAI_CUTGATE_LOGGED"] = False
                 # v2.204: Anti-Burn 只挂续接段(i+1 >= antiburn_from_clip)。每段都从
