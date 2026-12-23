@@ -303,8 +303,11 @@ Tela exposes no keyframe/mask interface, so the motion-context chain is not used
 > **v2.236 起四档共用同一套真无缝接缝层**：段头锚点的真锁区**覆盖整个 trim**（不再被裁切刀整块切掉），解冻带落在成片开头；二采段头锁由一采直传（旧版因 mask 语义变更而静默失效，二采 0.45 会重画段头）；`context_length` 填 0 也会被强制提升到 22 帧。另外两个解析器现在认得 `00:00–00:12 S1 会所门口` 这种"时间码在前、无 @图 标签"的标题，段间「同场景延续 / 空间过渡」判定不会再整部片失效。
 >
 > **v2.236b 解冻带加宽**：解冻带 4 行 → **12 行（≈40.6 帧 / 1.67s）**，曲线由 `t²` 改为 **smoothstep `3t²−2t³`**（两端导数为 0）。原因：4 行 0.57s 的解冻带配二采 2 步，会在成片第 13–40 帧塌成色块与拖影（实测第 13 帧 lapvar 34.9，正常 400–600）。加宽后单行 mask 增量 ≈0.12，是 2 步能吸收的量级。环境变量 `BSAI_H3_ONESHOT_THAW_ROWS` 可调（1–16，默认 12）。
+>
+> **v2.237 两处结构性根治**：① 段头锁内容**对齐 trim** —— 上段尾只提供 `锁行数−trim行` 行，其余解冻带行重复上段**末行**，成片首帧因此落在上段真末帧上（旧映射让 clip2 首帧接上 clip1 第 254 帧、倒退 39 帧 = 跳变）；② 原先的 `[正面朝向锁定]`（强制"镜头始终在主体正前方"）改成 **`[机位方位锁定]`** —— 机位方位交回脚本（右后方跟随就右后方跟随），只保留"演唱时口型朝镜头"，避免模型在段内绕圈造成"一段里好几个机位"的切镜观感；③ 「空间过渡」只在本文正文开篇真写了入场动作时才注入，否则改判"同场景延续"。
 > From v2.236 all four tiers share one true-seam layer: the head anchor's hard-lock now covers the whole trim (it used to be cropped away entirely), the thaw band sits inside the final cut, pass-2 head lock is passed down from pass 1, and `context_length=0` is forced up to 22 frames.
 > From v2.236b the thaw band is widened from 4 rows to **12 rows (≈40.6 frames / 1.67s)** and its ramp changed from `t²` to **smoothstep**. A 0.57s band under a 2-step second pass collapsed into blocking/ghosting around frames 13–40 (frame 13 measured lapvar 34.9 vs a normal 400–600). Tunable via `BSAI_H3_ONESHOT_THAW_ROWS` (1–16, default 12).
+> From v2.237 the head-lock content is **trim-aligned** (the previous clip only supplies `lock_rows − trim_rows` rows and the rest repeat its true last row, so the cut's first frame lands on the previous clip's actual last frame), and the old forced `[front-facing lock]` becomes **`[camera-side lock]`** — the camera side follows the script (right-rear follow stays right-rear), only the mouth direction is kept for lip-sync.
 
 ### 二、最佳画质配置 / Best-Quality Settings
 

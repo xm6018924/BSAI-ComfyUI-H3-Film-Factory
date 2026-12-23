@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -6550,7 +6550,7 @@ _FF_UPSCALER_ARCH_CACHE = {}
 _FF_SEAM_CACHE = {}
 
 
-def _ff_head_lock_rows_2x(dst, hrows, clip_index, mode=None):
+def _ff_head_lock_rows_2x(dst, hrows, clip_index, mode=None, pad_rows=0):
     """v2.160 (2026-12-10): 段头锁行的「高清内容源」。
 
     背景: 一采段头锁行是 1x 内容(如 34x60), 二采 latent 已是 2x(68x120); 旧逻辑
@@ -6586,7 +6586,11 @@ def _ff_head_lock_rows_2x(dst, hrows, clip_index, mode=None):
         # 时间轴 = 倒数第 3 维(5D=2 / 4D=1), 与下方形状校验同一口径, 不硬编码 dim2
         _tdim = int(dst.dim()) - 3
         avail = int(pv.shape[_tdim])
-        take = min(hrows, avail)
+        # v2.237: pad_rows>0 时只取"上段尾 hrows-pad_rows 行", 剩余 pad_rows 行用末行
+        # 重复补齐 —— 见下方 v2.237 注释(段头锁内容对齐 trim)。
+        _padr = max(0, min(int(pad_rows or 0), int(hrows) - 1))
+        _want = int(hrows) - _padr
+        take = min(_want, avail)
         rows = pv.narrow(_tdim, avail - take, take).to(device=dst.device, dtype=dst.dtype)
         if tuple(rows.shape[-2:]) != tuple(dst.shape[-2:]):
             r5 = rows if int(rows.dim()) == 5 else rows.unsqueeze(0)
@@ -6601,10 +6605,24 @@ def _ff_head_lock_rows_2x(dst, hrows, clip_index, mode=None):
             rows = rows.unsqueeze(0)
         while int(rows.dim()) > int(dst.dim()) and int(rows.shape[0]) == 1:
             rows = rows.squeeze(0)
-        if take != hrows:
+        if take != _want:
             # 上一段尾 latent 行数不够(极短段) —— 少锁几行也不要用 1x 块
-            print(f"[H3 Extender] v2.160 2x源跳过: 尾帧行数不足 avail={avail} < hrows={hrows}", flush=True)
+            print(f"[H3 Extender] v2.160 2x源跳过: 尾帧行数不足 avail={avail} < want={_want}", flush=True)
             return None
+        if _padr > 0:
+            # v2.237 (2026-12-23 段2首帧跳变根治): 段头锁的内容必须**对齐 trim**。
+            # 旧做法把上段尾 hrows 行原样摊到本段头 hrows 行, 于是成片首帧
+            # (= 本段渲染第 trim+1 帧 ≈ 锁区第 trim 行) 接的是"上段倒数第
+            # hrows-trim 行"而不是末帧 —— 实测 clip2 首帧与 clip1 第 **254** 帧
+            # 完全重合(MSE 126), 而 clip1 末帧是第 293 帧: 等于接缝处**倒退 39 帧
+            # (1.6 秒)**, 观感就是段首画面倒回去再往前, 即用户说的"跳变明显"。
+            # 这里改为: 上段尾只提供 hrows-pad_rows(=trim_rows) 行, 剩下的解冻带
+            # 行全部重复上段**末行** → 成片首帧正好落在上段末帧上, 接缝零倒退,
+            # 解冻带再从末帧原地渐入运动。
+            _lastr = rows.narrow(_tdim, int(rows.shape[_tdim]) - 1, 1)
+            _rep = [1] * int(rows.dim())
+            _rep[_tdim] = _padr
+            rows = torch.cat([rows, _lastr.repeat(*_rep)], dim=_tdim)
         _exp = list(dst.shape)
         _exp[_tdim] = hrows
         if tuple(rows.shape) != tuple(_exp):
@@ -10720,7 +10738,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                             #   (形状/几何与二采 latent 一致), 段首从此是高清延续而不是放大块。
                             # 关掉回到旧行为: BSAI_H3_HEAD_LOCK_SRC=off
                             _hl_src = "samples"
-                            _rows_hl = _ff_head_lock_rows_2x(_s_v_os, _hrows_os, clip_index)
+                            _rows_hl = _ff_head_lock_rows_2x(
+                                _s_v_os, _hrows_os, clip_index,
+                                pad_rows=(int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else 0))
                             if _rows_hl is not None:
                                 _s_v_os = torch.cat([_rows_hl, _s_v_os[:, :, _hrows_os:]], dim=2)
                                 _hl_src = "prev2x"
@@ -12388,7 +12408,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     if _hrows_os >= 1:
                                         _s_v_os = _mem_full[0]
                                         # v2.160: 段头锁行改用上一段 2x 尾 latent 内容(同非分块路径)
-                                        _rows_hl0 = _ff_head_lock_rows_2x(_s_v_os, _hrows_os, clip_index)
+                                        _rows_hl0 = _ff_head_lock_rows_2x(
+                                            _s_v_os, _hrows_os, clip_index,
+                                            pad_rows=(int(_os_trim_rows2) if int(_os_trim_rows2) >= 1 else 0))
                                         if _rows_hl0 is not None:
                                             _s_v_os = torch.cat([_rows_hl0, _s_v_os[:, :, _hrows_os:]], dim=2)
                                         else:
@@ -13956,7 +13978,9 @@ _OS_SPACE_TRANSIT_RULE = (
     "门墙分开。主体一步接一步跨过门洞：门框的两条竖边从画幅左右两侧掠过，门外的景物"
     "在画幅边缘逐拍退出，门里的景物在同一拍里逐拍进入，门槛石在画幅下方从他脚下掠过；"
     "跨过门洞前后是同一台摄影机、同一个步频、同一个画幅位置，主体一直完整地在画幅"
-    "中央正对镜头向前行走，朝向与大小连续。跨过之后，本段画面里只有门里这一处空间的地面、墙面、灯具与建筑，"
+    # v2.237: 原文写"中央正对镜头向前行走" —— 与脚本的右后方跟随对撞, 模型只能在段内
+    # 绕到正前方(段内切镜观感)。机位方位交回脚本, 只锁"画幅中央 + 步子连续"。
+    "中央、按脚本给定的机位方位向前行走，朝向与大小连续。跨过之后，本段画面里只有门里这一处空间的地面、墙面、灯具与建筑，"
     "它们在同一次行走里逐帧展开，越往前走越展开，展开之后就一直展开着；左右方位"
     "自始至终保持一致；本段的光线与色调从上一段末帧那一刻的明暗与色温状态起算，"
     # v14.374: 恢复 v14.373 之前的口径 —— 这里不许写死"夜色/壁灯/夜的深处"。换场段的
@@ -14378,7 +14402,7 @@ def _one_shot_transit_mid_rule(start, end, transit=None):
     _transit = transit or "脚本所写的那道门洞"
     return (
         f"\n[空间过渡] 本段是一条连续行走。起幅时主体站在{_transit}的{_start}这一侧、"
-        f"正面朝镜头；起幅到跨过门槛之前，画幅里的地面、墙面、门洞、灯具与建筑全是{_start}自己"
+        f"机位按脚本给定的方位（脚本写右后方跟随就右后方跟随）；起幅到跨过门槛之前，画幅里的地面、墙面、门洞、灯具与建筑全是{_start}自己"
         f"的东西 —— 它们的颜色、材质与标志物按脚本写给{_start}的原词出现，与{_end}明显"
         f"不同，一眼就看得出画幅里此刻是{_start}。"
         # v14.376: 真根因 —— v14.343 起这条规则一直写着「画幅以他为锚、位置自始至终固定在
@@ -14427,10 +14451,10 @@ def _one_shot_transit_mid_rule(start, end, transit=None):
         "两条竖直门框向画幅左右两侧分开、中间空出门洞的纵深；"
         f"他一步一步走近门洞，画幅下方的地面把{_start}的石缝一直铺到门槛石为止；"
         f"跨过门槛的那一拍，画幅下方出现的是{_end}的第一道石缝、画幅两侧出现的是{_end}的墙与灯。"
-        "跨过门槛之后他到本段末帧一直在这条通道里正对镜头向前行走，脚步连续、一步一步踩过地面；"
+        "跨过门槛之后他到本段末帧一直在这条通道里向前行走，机位按脚本给定的方位跟随，脚步连续、一步一步踩过地面；"
         f"画幅两侧与身后的{_start}的墙面、柱列与灯具在跨过门槛的那一拍换掉，"
         f"{_end}的墙面、柱列与灯具自此填满画幅两侧与身后。"
-        "整个换场过程中主体完整地出现在画幅中央、正面朝镜头、一步一步向前，"
+        "整个换场过程中主体完整地出现在画幅中央、按脚本给定的机位方位、一步一步向前，"
         "画幅的四角自始至终看得见地面与两侧建筑，"
         "门框的两条竖边与门槛石接住这一下前一后的两处空间。"
         f"本段画面始终是一层完整的实景：跨过门槛之前画幅是{_start}的实景，"
@@ -24558,6 +24582,26 @@ class BSAIH3FilmFactory:
                     seam_only=str(os.environ.get("BSAI_H3_ONESHOT_SEAM_TRANSIT", "1")).strip() != "0")
                 if str(os.environ.get("BSAI_H3_SPACE_RULE", "1")).strip() == "0":
                     _os_space_kind, _os_transit_site = None, None
+                # v2.237 (2026-12-23 段2首帧跳变根治): 「空间过渡/head」只在**本段正文
+                # 真的写了入场动作**时才成立。实测 084 期: 段1 末拍已经"推开门框直接
+                # 踩进厅里", 段2 正文又从"门厅黑白棋盘镜面地"直接开写(全段都在门厅内),
+                # 判定却只比较标题场景号 S1 != S2 → 给段2 注入 [段首承接]+[空间过渡]
+                # 的"跨过门洞"整段, 模型于是在段首再造一个门外镜头: clip2 首帧是玻璃门
+                # +红地毯, 与 clip1 末帧(门厅内大理石)完全不是一处空间 —— 用户说的
+                # "段2段首画质劣化、跳变明显"。本段正文开篇没有入场动作 = 起幅已在
+                # 这处空间里 = 同场景延续, 换场交给接缝(上一段末拍已完成)。
+                if _os_space_kind == "空间过渡" and _os_transit_site == "head":
+                    _os_head_probe = _strip_ref_rules(_clip_prompt_for_cond)[:300]
+                    _os_entry_words = (
+                        "跨过", "跨进", "跨入", "走进", "走入", "步入", "踩进", "踏入",
+                        "推门", "推开", "穿过", "越过", "进入", "进门", "登阶", "上楼",
+                    )
+                    if not any(_w in _os_head_probe for _w in _os_entry_words):
+                        print(f"[H3 Extender] v2.237 空间判定 clip[{i}]: 上段({_os_prev_scene})"
+                              f" 与本段({_os_scene_name}) 场景号相邻, 但本段正文开篇无入场动作 "
+                              f"→ 起幅已在该空间内, 改判「同场景延续」(不注入跨门洞, 换场留在接缝)",
+                              flush=True)
+                        _os_space_kind, _os_transit_site = "同场景延续", None
                 # 空间绑定句: 同场景段**逐字沿用**原文(段1-3 等已渲好的段因此依然有效);
                 # 换场段改说"同一次连续行走", 不把主体钉在同一片空间里。
                 _os_space_clause = (
@@ -24742,15 +24786,24 @@ class BSAIH3FilmFactory:
                     "身体姿态随每一步自然演进，手臂、肩背与头部的动作都从上一步的状态"
                     "平滑变化过来。"
                 )
-                # v14.441: 全局正面朝向锁定 —— 放在 _os_rule 末尾(拼接在有效提示词最后,
-                # 位置权重最高), 压过正文脚本的机位/朝向描述与各空间规则的从句。
-                # 旧版只在段中换场规则里写"正面朝镜头", 正文路径沿廊向前时模型仍把
-                # 主体摆成全程背影; 此句全段统一: 身体正面对准镜头、面朝镜头边唱边走。
+                # v14.441 曾在这里写死「全段正面始终朝向镜头、镜头始终在主体正前方、
+                # 与主体保持等距、双腿朝镜头方向交替迈出」，并放在 _os_rule 末尾吃最高权重。
+                # v2.237 (2026-12-23 「每段都切镜」根治): 这条与用户脚本的空间规则直接对撞
+                # ——脚本写「摄影机在柳香如@图1右后方零点八到一点二米随行走廊」，规则却
+                # 要求「镜头始终在主体正前方」。12 秒里既要一直正对、又要沿廊向前，模型
+                # 只能让机位在段内绕圈/换边，观感就是"一段里切了好几个机位"。
+                # 实测 clip1: 第 150 帧背对门廊 → 第 180 帧同一走廊却正面朝镜头，机位在
+                # 段内绕到了正前方。改法: 机位方位交回脚本，本句只保住"演唱口型朝镜头"，
+                # 并显式声明优先级高于前文所有"正面朝镜头/正对镜头"措辞。
                 _os_rule += (
-                    "\n[正面朝向锁定] 全段主体正面始终朝向镜头、面朝镜头边唱边走："
-                    "无论本段行进路径朝哪个方向，主体身体正面都对准镜头、目光朝向镜头，"
-                    "双腿朝镜头方向交替迈出；镜头始终在主体正前方、面向主体，与主体保持"
-                    "等距，主体口型始终朝向镜头。"
+                    "\n[机位方位锁定]（优先级高于本段前文任何朝向措辞）整段的机位方位"
+                    "完全由本段脚本的空间规则决定，并在整段里保持不变：脚本写摄影机在主体"
+                    "右后方跟随，整段就保持在右后方跟随，画幅里看到的是主体的后背与侧脸；"
+                    "脚本写贴身格斗切到右前面跟，那一段就保持在右前面跟。前文出现的"
+                    "「主体正面朝镜头」「镜头在主体正前方」「主体正对镜头向前行走」只约束"
+                    "主体演唱时脸与口型的朝向（口型由 lip_audio 驱动），**不约束机位方位**；"
+                    "非演唱段落主体朝向行进方向。整段不得为了露出人脸而环绕、横移或旋转到"
+                    "主体正前方，不得在段内改变机位与主体的方位关系，不得在段内换边。"
                 )
                 effective_prompt = str(effective_prompt) + _os_rule
                 print(f"[H3 Extender] v14.271 一镜到底 clip[{i}]: 命中景别/推拉词 "
@@ -25447,6 +25500,22 @@ class BSAIH3FilmFactory:
                                         # 凸形扰动覆盖了全部锁行, 连 trim 区都被打散 ——
                                         # 等于给接缝锚点预先注了噪声。
                                         _tr_os = min(int(_trim_rows), int(_n_head))
+                                        # v2.237: 段头锁内容对齐 trim(与
+                                        # _ff_head_lock_rows_2x(pad_rows=...) 同口径)。
+                                        # 旧做法把上段尾 _n_head 行原样摊到本段头 _n_head 行,
+                                        # 成片首帧接的是"上段倒数第 _n_head-_tr_os 行"而不是
+                                        # 末帧 → 实测 clip2 首帧 = clip1 第 254 帧, 而 clip1
+                                        # 末帧是第 293 帧, 接缝倒退 39 帧(1.6s) = 跳变明显。
+                                        _need_pv = int(_n_head) - int(_tr_os)
+                                        if _need_pv >= 1 and int(_src.shape[2]) > _need_pv:
+                                            _src = torch.cat([
+                                                _src[:, :, -_need_pv:],
+                                                _src[:, :, -1:].expand(
+                                                    -1, -1, int(_tr_os), -1, -1),
+                                            ], dim=2)
+                                            print(f"[H3 Extender] v2.237 一采段头锁对齐 trim: "
+                                                  f"上段尾 {_need_pv} 行 + 末行重复 {int(_tr_os)} 行 "
+                                                  f"→ 成片首帧 = 上一段末帧", flush=True)
                                         _nw = torch.zeros(
                                             (1, 1, int(_n_head), 1, 1),
                                             device=_src.device, dtype=_src.dtype,
