@@ -22,6 +22,8 @@ All notable changes, bilingual. 所有重要版本双语说明。
 | `extender.py` `_decode_clip_to_av` | MP4 blob 分支 + DWD 像素分支补 `out_frames` 截尾（画面与音轨同步） |
 | `motion_context_disk.py` `_decode_single_clip_to_blob` | `out_frames` 取 manifest 正片帧数（不再用 frames−trim），解码后先截尾再编码；音轨按同帧数锁尾；blob 版本 6→**7**（v6 blob 自动只重解码、不重采样） |
 | `extender.py` 导出侧 | 新增 `_ff_cap_mp4_frames()`：per-clip / clip_videos 导出后按 `out_frames` 精确裁帧（兜住旧口径 blob）；`clip_videos` 的 frames 改取 manifest `out_frames` |
+| `extender.py` 对口型档 | 不再一律用旧口径：歌曲段（`_tgt_raw`）本身满足 17k+5 且 %3==0 时走 `out_frames` 截尾（12.25s 歌 294 帧）；11.98s 歌（288 帧，不在网格）保持 289 旧口径，理由写进日志（段头 trim 必须恒等 context，否则音轨按 context 切分整段错位 34 帧） |
+| `tools/check_seam_guards.py` | G1 改读 manifest `out_frames`（原来 `frames−trim` 会把尾部网格补齐帧算进成片，362/56 显示 306）；日志标签带 `/ out 294` |
 
 **v2.232 真渲复验（同工作流同参，2 段）**
 

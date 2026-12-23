@@ -274,14 +274,18 @@ def main():
                 i = int(s.get("index", 0))
                 fr = int(s.get("frames", 0))
                 tr = int(s.get("trim_frames", 0)) if i > 0 else 0
-                out = fr - tr
+                # v2.232: 成片帧数以 manifest 的 out_frames 为准(正片帧数);
+                # frames-trim 会把尾部网格补齐帧算进去(362-56=306 ≠ 成片 294)。
+                _of = int(s.get("out_frames") or 0)
+                out = _of if 0 < _of < (fr - tr) else (fr - tr)
+                _tag = f"render {fr} / trim {tr}" + (f" / out {_of}" if 0 < _of < (fr - tr) else "")
                 if hist:
                     (ok if grid_ok(out) else warn)(
-                        f"G1 seg{i} 历史(render {fr} / trim {tr}): 落盘 {out} 帧"
+                        f"G1 seg{i} 历史({_tag}): 落盘 {out} 帧"
                         + (" = 双网格 ✓" if grid_ok(out) else " 不在音频网格(旧版遗留)"))
                     (ok if fr <= 128 else warn)(f"G2 seg{i} 历史: 二采单次 {fr} 帧")
                 else:
-                    check_grid(f"seg{i} (render {fr} / trim {tr})", out)
+                    check_grid(f"seg{i} ({_tag})", out)
                     check_refine_len(f"seg{i}", fr)
 
     print()

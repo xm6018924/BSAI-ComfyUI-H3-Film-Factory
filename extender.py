@@ -24286,14 +24286,30 @@ class BSAIH3FilmFactory:
                 if _ctx_frames > 0:
                     _tgt_raw = int(round(float(cfg["duration"]) * FPS))
                     if lip_audio_segments is not None:
-                        # 对口型档保持旧式: 其音轨按 context 重叠样本(289 帧口径)切分,
-                        # 净输出一变就会整段错位, 不能跟着改。
-                        frame_count = _align_frame_count(_tgt_raw + _ctx_frames)
-                        print(
-                            f"[H3 Extender] v2.220 段间衔接(对口型·保持旧口径): clip[{i+1}] "
-                            f"渲染 {frame_count} 帧 = 目标 {_tgt_raw} + context {_ctx_frames}, "
-                            f"净输出 {frame_count - _ctx_frames} 帧"
-                        )
+                        # 对口型档: 成片长度由歌曲段时长决定(288 帧 ≈ 11.98s), 段头 trim 必须
+                        # 恒等于 context(音轨按 context 重叠样本切分, trim 一变整段错位 34 帧),
+                        # 所以这里不抬解冻带。v2.232 起只在"歌曲时长天然双网格合法"时收口:
+                        #   288(11.98s) 歌曲段本身不在 17k+5 → 保持 289 旧口径(多 1 帧, 由
+                        #     v2.117f 的 lip 时长对齐再裁回 288, 音轨不动);
+                        #   294(12.25s) 歌曲段天然合法 → 走 out_frames 截尾。
+                        _ff_song = int(_tgt_raw)
+                        if _align_frame_count(_ff_song) == _ff_song and _ff_song % 3 == 0:
+                            frame_count = _align_frame_count(_ff_song + _ctx_frames)
+                            _ff_out_frames = int(_ff_song)
+                            print(
+                                f"[H3 Extender] v2.232 段间衔接(对口型): clip[{i+1}] 歌曲段 "
+                                f"{_ff_song} 帧双网格合法 -> 渲染 {frame_count} = 正片 "
+                                f"{_ff_song} + context {_ctx_frames}, 成片 {_ff_song} 帧"
+                            )
+                        else:
+                            frame_count = _align_frame_count(_tgt_raw + _ctx_frames)
+                            print(
+                                f"[H3 Extender] v2.220 段间衔接(对口型·保持旧口径): clip[{i+1}] "
+                                f"渲染 {frame_count} 帧 = 目标 {_tgt_raw} + context {_ctx_frames}, "
+                                f"净输出 {frame_count - _ctx_frames} 帧 "
+                                f"(歌曲段 {_tgt_raw} 帧本身不在双网格 17k+5: 最近合法 "
+                                f"{_align_frame_count(_tgt_raw)}; 音轨按 context 切分, 不动)"
+                            )
                     else:
                         # v2.220: 先按"双网格"对齐**正片**(17k+5 且 %3==0), 再补上下文帧,
                         # 最后把渲染帧数抬到 17k+5。旧式 align(tgt+ctx) 会把 17k+5 网格
