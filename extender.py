@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
@@ -9510,7 +9510,10 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     _prog_transition = globals().get("_prog_transition", 0)
     print(f"[DIAG] refine入口: SPLIT={globals().get('_FF_SPLIT_SIGMA_MODE', False)} "
           f"prog={_prog_enabled} denoise={refine_denoise} sigmas_none={refine_sigmas is None} "
-          f"rp_mode={globals().get('_rp_mode_diag', '?')}", flush=True)
+          f"rp_mode={globals().get('_rp_mode_diag', '?')} "
+          f"enable={bool(refine_enable)} sp_sel={globals().get('_sp_sel_diag', '?')!r} "
+          f"steps={int(steps)} {sampler_name}/{scheduler} "
+          f"refine={int(refine_steps)}x{float(refine_upscale_factor):.2f}", flush=True)
     if refine_enable:
         try:
             _r_factor = float(refine_upscale_factor)
@@ -20415,6 +20418,7 @@ class BSAIH3FilmFactory:
                       f"(旧工作流遗留/前端默认值), 按「跟随主档」处理, 主档二采配方保持不变",
                       flush=True)
                 _sp_sel = _SP_FOLLOW
+            globals()["_sp_sel_diag"] = _sp_sel
             _sp_explicit_override = False
             if _fp_sel and _fp_sel != _FP_FOLLOW:
                 if _fp_sel == _FP_FAST6:
@@ -20441,7 +20445,18 @@ class BSAIH3FilmFactory:
                 refine_upscale_factor = max(float(refine_upscale_factor or 0.0), 2.0)
                 refine_align_to = 32
                 _rp_no_temp_chunk = True
-                if _sp_sel == _SP_OFF:
+                if _sp_sel == _SP_OFF and one_shot_enabled and _FF_SPLIT_SIGMA_MODE:
+                    # v2.234 (2026-12-23): 一镜到底 + 切分腿管道下「2采管线=Off」不成立 ——
+                    # 切分腿的一采只跑到切点 σ(≈0.72), 后半程只能由二采收尾; 强行单采就是
+                    # 半噪直解码(第084期 owner 2456 全马赛克事故)。该下拉在 084 期工作流里
+                    # 是遗留默认值(同 v14.545 记的 first/second 下拉遗留值), 按「管道优先」
+                    # 否决, 并明说原因, 避免日志出现"先关后开"的自相矛盾。
+                    print("[H3 Extender] 🛠 v2.234 「2采管线=Off」在 一镜到底 × 切分腿管道 下不生效: "
+                          "切分腿后半程必须由二采收尾, 强行单采=半噪马赛克 —— 本次按管道配方跑二采",
+                          flush=True)
+                    # 既然没真覆盖, 下面就不要再播报「下拉已显式覆盖」(否则横幅与实际相反)。
+                    _sp_explicit_override = False
+                elif _sp_sel == _SP_OFF:
                     refine_enable = False
                     # v14.436 (2026-11-19): 单采直出(2采Off)禁止停在 beta 切分高噪腿 ——
                     # 6+2/SelfLift 高噪腿只跑到切点 σ(≈0.72)的半噪骨架, samples 被逆缩放
@@ -23705,14 +23720,16 @@ class BSAIH3FilmFactory:
                                     # v2.232: 旧口径 blob 多带尾部网格补齐帧, 按 out_frames 裁帧
                                     try:
                                         _seg_g = None
-                                        for _sg in (final_manifest or {}).get("segments", []):
+                                        # v2.233: 这里原先误引用外层 final_manifest(本作用域未绑定,
+                                        # 必抛 "cannot access free variable"), 改用本处刚加载的 _m。
+                                        for _sg in (_m or {}).get("segments", []):
                                             if int(_sg.get("index", -1)) == int(_gidx):
                                                 _seg_g = _sg
                                                 break
                                         if _gidx > 0 and _seg_g and int(_seg_g.get("out_frames") or 0) > 0:
                                             _ff_cap_mp4_frames(_find_ffmpeg(), _out_path,
                                                                int(_seg_g.get("out_frames")),
-                                                               float((final_manifest or {}).get("fps", FPS)))
+                                                               float((_m or {}).get("fps", FPS)))
                                     except Exception as _cap_e4:
                                         print(f"[H3 Extender] v2.232 裁帧失败 clip={_gidx+1}: {_cap_e4}")
                                     _clip_video_path = str(_out_path)
@@ -25471,7 +25488,23 @@ class BSAIH3FilmFactory:
                 # Motion Context V2 (BV1T9ho6HEKP) 实测: 双采 latent 续链在接缝
                 # 产生像素漂移(段间模糊/抖动), 单采接缝干净(45s+ 零拼接痕迹)。
                 if one_shot_enabled and _eff_refine:
-                    if one_shot_single_pass:
+                    # v2.234 (2026-12-23): 切分腿管道(6+2 等)禁止在这里被「单采无缝」跳过二采。
+                    # 机理(第084期 owner 2456 一镜到底 6 段全马赛克, 真渲日志实证):
+                    # 切分腿的一采只跑 β 8 步曲线的前半程(step=6 切开, 终点 σ≈0.7207),
+                    # 后半程**必须**由二采收尾到 σ=0; 一旦在这里跳过二采, 一采就停在半噪
+                    # 直接被 VAE 解码(日志: vae.decode shape=(1,24,107,34,60)), 再按声明的
+                    # x2.0 放大到 1920x1088 -> 满屏 16~32px 彩块 + 隐约轮廓。
+                    # 处置: 用户显式选了 render_pipeline(v2.214 管道优先), 且其自带的二采
+                    # 是这条曲线不可分割的后半段 -> 二采照跑, 不跳过; 仅提示。
+                    # (非切分腿的独立曲线档保持原「单采无缝」行为, 不受影响。)
+                    if one_shot_single_pass and bool(_FF_SPLIT_SIGMA_MODE):
+                        if not _os_pass_notice_done:
+                            _os_pass_notice_done = True
+                            print("[H3 Extender] 🛠 v2.234 一镜到底·单采无缝 × 切分腿管道: "
+                                  f"一采只到 σ≈{float(refine_denoise):.4f}, 后半程必须由二采收尾 —— "
+                                  "本次二采照跑(不再跳过), 否则必然出半噪马赛克; "
+                                  "接缝沿用 v14.215 双采锚点修复 + v2.232 段头 trim", flush=True)
+                    elif one_shot_single_pass:
                         _eff_refine = False
                         if not _os_pass_notice_done:
                             _os_pass_notice_done = True
