@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -6674,6 +6674,8 @@ def _ff_head_lock_rows_2x(dst, hrows, clip_index, mode=None, pad_rows=0):
 #   被 2 步二采(denoise 0.45)硬撑出来的块状贴图。
 # 开关(只用于对照实验, 默认口径写死在代码里): BSAI_H3_ONESHOT_SEAM_MODE=legacy
 _OS_SEAM_MODE_DEFAULT = "trim"
+# v2.245: 锚点位置。tail=强锁贴裁切边界(默认, 成片首帧之前仍是真帧); head=v2.239 旧曲线。
+_OS_SEAM_ANCHOR_DEFAULT = "tail"
 
 
 def _ff_oneshot_seam_geometry(trim_rows, thaw_rows=None):
@@ -6777,8 +6779,10 @@ def _ff_oneshot_tc_clamp(v, strength=0.55, k=2.5, max_frac=0.25):
         wf = torch.where(wf >= _thr, wf, torch.zeros_like(wf))
         n_hit = int((wf > 0).to(torch.int32).sum())
     prev_low = torch.cat([p[:, :, :1], p[:, :, :-1]], dim=2)
-    next_low = torch.cat([p[:, :, 1:], p[:, :, -1:]], dim=2)
-    mid_low = 0.5 * (prev_low + next_low)
+    prev2_low = torch.cat([p[:, :, :1], p[:, :, :1], p[:, :, :-2]], dim=2) if T >= 3 else prev_low
+    # v2.245: 拉回目标由「邻帧平均」改成「运动外推」——平均会把正在进行的推轨按停,
+    # 外推则保住运动方向(只把构图按上一步的速度继续往前放), 更贴近真实一镜到底。
+    mid_low = prev_low + 0.9 * (prev_low - prev2_low)
     mid_up = _F244.interpolate(mid_low, size=(T, h, w), mode="trilinear", align_corners=False)
     low_up = _F244.interpolate(p, size=(T, h, w), mode="trilinear", align_corners=False)
     w5 = wf.view(1, 1, T, 1, 1)
@@ -6787,28 +6791,52 @@ def _ff_oneshot_tc_clamp(v, strength=0.55, k=2.5, max_frac=0.25):
 
 
 def _ff_oneshot_seam_weights(n_head, strict_rows, ramp_rows, burn_rows,
-                             device=None, dtype=None):
-    """v2.239: 段头交接的 (重绘权重 w, 初始噪声权重 nw) 两个 1D 张量。
+                             device=None, dtype=None, anchor=None):
+    """v2.245: 段头交接的 (重绘权重 w, 初始噪声权重 nw) 两个 1D 张量。
 
     w 与 noise_mask 同义: 0=原样保留上一段尾, 1=完全由本段重绘。
-    nw 只用于一采初始 latent 的轻扰动(strict 段恒 0, 绝不污染锚点)。
+    nw 只用于一采初始 latent 的轻扰动(强锁段恒 0, 绝不污染锚点)。
+
+    v2.245 关键改动 —— **锚点贴到裁切边界**(anchor="tail", 默认)：
+    index 0 是最早的一行、index n-1 是紧贴成片第一帧的那一行。旧版把 strong
+    放在 index 0、把 free 放在边界侧, 于是成片第一帧之前的最后 ~7 帧是自由
+    生成的, 模型就在这 7 帧里把构图换掉了(实测 clip1 尾=二层栏杆背影 →
+    clip2 首=门厅全景)。现在反过来: 边界侧(尾部)强锁上一段真帧, 自由/交权
+    放在最早的开头。对应 H3 官方 I2VA 口径「Picture 1 is the actual first
+    frame at 0.00s」—— 第一帧之前必须是真帧, 模型只能从它往后连续生成。
+    anchor="head" 回到 v2.239 旧曲线(A/B 对照)。
     """
     n = max(0, int(n_head or 0))
     if n < 1:
         return None, None
     kw = {"device": device, "dtype": (dtype or torch.float32)}
+    _mode = str(anchor or _OS_SEAM_ANCHOR_DEFAULT).strip().lower()
     w = torch.zeros(n, **kw)
     s = max(0, min(int(strict_rows or 0), n))
-    r = max(0, min(int(ramp_rows or 0), n - s))
+    if _mode == "head":
+        r = max(0, min(int(ramp_rows or 0), n - s))
+        if r > 0:
+            # smoothstep(3t²-2t³): 两端导数为 0 → 起步仍贴锚点, 收尾不再突然放开
+            t = torch.linspace(0.0, 1.0, r + 1, device=device, dtype=kw["dtype"])[1:]
+            w[s:s + r] = t * t * (3.0 - 2.0 * t)
+        if s + r < n:
+            w[s + r:] = 1.0
+        nw = w * 0.20
+        if s > 0:
+            nw[:s] = 0.0
+        return w, nw
+    # tail 锚: [free/扰动 burn][交权 ramp 1→0][强锁 strict 贴边界]
+    b = max(0, min(int(burn_rows or 0), n))
+    r = max(0, min(int(ramp_rows or 0), n - b))
+    if b > 0:
+        w[:b] = 1.0
     if r > 0:
-        # smoothstep(3t²-2t³): 两端导数为 0 → 起步仍贴锚点, 收尾不再突然放开
-        t = torch.linspace(0.0, 1.0, r + 1, device=device, dtype=kw["dtype"])[1:]
-        w[s:s + r] = t * t * (3.0 - 2.0 * t)
-    if s + r < n:
-        w[s + r:] = 1.0
+        u = torch.linspace(0.0, 1.0, r + 2, device=device, dtype=kw["dtype"])[1:-1]
+        w[b:b + r] = 1.0 - (u * u * (3.0 - 2.0 * u))
+    # 尾部 strict 段保持 0(完全保留上一段真帧)
     nw = w * 0.20
-    if s > 0:
-        nw[:s] = 0.0
+    if n - b - r > 0:
+        nw[n - b - r:] = 0.0
     return w, nw
 
 
@@ -25797,7 +25825,7 @@ class BSAIH3FilmFactory:
                                   f"交权带 {_os_ramp_rows} 行(≈{_os_ramp_rows * _fpr:.1f} 帧, smoothstep) + "
                                   f"全自由 {_os_burn_rows} 行(≈{_os_burn_rows * _fpr:.1f} 帧) = "
                                   f"共 {_n_head} 行(≈{_n_head * _fpr:.1f} 帧); "
-                                  f"整段落在被裁掉的 trim 区内, 成片段首从全生成画面开始(无死帧/无解冻跳变)",
+                                  f"锚点尾端贴裁切边界(v2.245 tail 锚: 成片第一帧之前仍是上段真帧, 模型只能往后连续生成)",
                                   flush=True)
                             if str(os.environ.get("BSAI_H3_HEAD_LOCK_EXTRA", "")).strip() not in ("", "0"):
                                 print("[H3 Extender] v2.239 注: 旧 env BSAI_H3_HEAD_LOCK_EXTRA 的"
