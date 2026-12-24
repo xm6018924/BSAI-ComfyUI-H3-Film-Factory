@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -216,10 +217,24 @@ def tela_busy() -> bool:
 # --------------------------------------------------------------------------- #
 # 远端探测（官方 + 社区）                                                       #
 # --------------------------------------------------------------------------- #
-def _get(url: str, timeout: int = 25) -> bytes:
-    request = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+def _get(url: str, timeout: int = 25, retries: int = 3) -> bytes:
+    """带短退避重试的 GET。
+
+    经镜像/代理时经常遇到 http.client.IncompleteRead（响应体被截断），它不属于
+    URLError/HTTPError，原先会让当天检查直接判失败。这里统一重试，仍失败才抛。
+    """
+    attempts = max(1, int(retries))
+    last_error: Exception | None = None
+    for index in range(attempts):
+        try:
+            request = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.read()
+        except Exception as error:  # 瞬时网络错误一律重试
+            last_error = error
+            if index + 1 < attempts:
+                time.sleep(1.5 * (index + 1))
+    raise last_error if last_error is not None else RuntimeError(f"GET 失败: {url}")
 
 
 def _get_json(url: str, timeout: int = 25):
@@ -252,7 +267,8 @@ def fetch_latest(channel: str = "stable") -> dict:
     releases = []
     try:
         releases = _get_json(API.format(repo=REPO) + "?per_page=15")
-    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, TimeoutError) as error:
+    except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException,
+            ValueError, TimeoutError, OSError) as error:
         errors.append(f"API: {error}")
 
     if isinstance(releases, list) and releases:
@@ -598,10 +614,13 @@ def check_once(*, force: bool = False, install_if_newer: bool = True) -> dict:
     config = load_config()
     start = time.time()
     state = load_state()
-    result = {"checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    # 注意：last_attempt_at 记录本次尝试；checked_at 只在"检查真正完成"时推进。
+    # 渲染占用或探测/安装失败时不推进 checked_at，否则一次失败会把下一次检查推到 24h 之后。
+    attempt_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    result = {"last_attempt_at": attempt_at}
 
     if tela_busy():
-        log("检测到 tela 进程正在渲染，本轮推迟")
+        log("检测到 tela 进程正在渲染，本轮推迟（稍后短退避重试）")
         return save_state(last_result="deferred_busy", **result)
 
     cuda = detect_cuda_tag()
@@ -610,7 +629,7 @@ def check_once(*, force: bool = False, install_if_newer: bool = True) -> dict:
     except Exception as error:
         log(f"探测失败: {error}")
         failures = list(state.get("failures") or [])[-9:]
-        failures.append({"at": result["checked_at"], "stage": "fetch", "error": str(error)[:200]})
+        failures.append({"at": attempt_at, "stage": "fetch", "error": str(error)[:200]})
         return save_state(last_result="error", failures=failures, cuda=cuda, **result)
 
     remote_v = latest["version"]
@@ -626,11 +645,11 @@ def check_once(*, force: bool = False, install_if_newer: bool = True) -> dict:
     if remote_v <= local_v:
         # force 只表示"现在就跑，不等排期"；已是最新时绝不重装同一版本（会白下 462MB）
         log(f"已是最新 (本地 {'.'.join(map(str, local_v))} / 远端 {latest['tag']})")
-        return save_state(last_result="up_to_date", **result)
+        return save_state(last_result="up_to_date", checked_at=attempt_at, **result)
 
     if not config.get("auto_install", True):
         log(f"发现新版本 {latest['tag']}，但 auto_install=false，只记录")
-        return save_state(last_result="available", **result)
+        return save_state(last_result="available", checked_at=attempt_at, **result)
 
     assets = latest.get("assets") or {}
     asset = assets.get(asset_name) or {}
@@ -646,7 +665,7 @@ def check_once(*, force: bool = False, install_if_newer: bool = True) -> dict:
     except Exception as error:
         log(f"安装失败: {error}")
         failures = list(state.get("failures") or [])[-9:]
-        failures.append({"at": result["checked_at"], "stage": "install", "error": str(error)[:200]})
+        failures.append({"at": attempt_at, "stage": "install", "error": str(error)[:200]})
         return save_state(last_result="error", failures=failures, **result)
 
     result.update({"installed_after": installed["version"], "folder": installed["folder"],
@@ -655,7 +674,7 @@ def check_once(*, force: bool = False, install_if_newer: bool = True) -> dict:
         result["pruned"] = prune(int(config.get("keep_versions", 2) or 2))
     except Exception as error:
         log(f"清理旧版本出错（不影响新版本）: {error}")
-    return save_state(last_result="installed", **result)
+    return save_state(last_result="installed", checked_at=attempt_at, **result)
 
 
 def status() -> dict:
@@ -687,16 +706,41 @@ class _Daemon(threading.Thread):
         self.delay = max(0.0, float(delay))
         self.interval = max(1.0, float(interval_hours)) * 3600.0
 
+    @staticmethod
+    def _parse_ts(value):
+        if not value:
+            return None
+        try:
+            when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return when
+
     def _due(self) -> bool:
         state = load_state()
-        last = state.get("checked_at") or ""
-        if not last:
+        now = datetime.now(timezone.utc)
+        last_result = str(state.get("last_result") or "").lower()
+
+        # 渲染占用 / 探测或安装失败：短退避重试，不让一次失败把下一轮推到 24h 后。
+        # defer_when_busy_seconds 就是为这个场景准备的（此前是死配置，从未被读取）。
+        if last_result in ("deferred_busy", "error"):
+            attempt = self._parse_ts(state.get("last_attempt_at"))
+            if attempt is None:
+                return True
+            try:
+                base = float(load_config().get("defer_when_busy_seconds", 600) or 600)
+            except (TypeError, ValueError):
+                base = 600.0
+            retry = max(300.0, base) if last_result == "deferred_busy" else max(600.0, base, 1800.0)
+            return (now - attempt).total_seconds() >= retry
+
+        # 正常路径：按上次"真正完成的检查"排 24h
+        last = self._parse_ts(state.get("checked_at")) or self._parse_ts(state.get("last_attempt_at"))
+        if last is None:
             return True
-        try:
-            when = datetime.fromisoformat(last.replace("Z", "+00:00"))
-        except ValueError:
-            return True
-        return (datetime.now(timezone.utc) - when).total_seconds() >= self.interval
+        return (now - last).total_seconds() >= self.interval
 
     def run(self):
         if self.delay:
@@ -712,8 +756,8 @@ class _Daemon(threading.Thread):
                     pass
             except Exception as error:
                 log(f"检查异常: {error}")
-            # 每 30 分钟醒一次，比 interval 短，便于配置变更及时生效
-            time.sleep(min(1800.0, max(60.0, interval / 8.0)))
+            # 每 10 分钟醒一次：既能及时做 busy/失败后的短退避重试，也能让配置变更尽快生效
+            time.sleep(min(600.0, max(60.0, interval / 8.0)))
 
 
 _DAEMON: _Daemon | None = None

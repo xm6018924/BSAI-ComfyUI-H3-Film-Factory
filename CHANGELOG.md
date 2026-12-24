@@ -1,3 +1,24 @@
+## v2.250 (2026-12-24) Tela 每日自动更新加固：失败与渲染占用不再把下一轮推到 24 小时后
+
+**三个实测暴露的问题**
+
+1. `check_once()` 在「渲染中推迟」和「探测/安装失败」两个分支里同样写回 `checked_at`，而 `_Daemon._due()` 只读 `checked_at` —— 一次失败就等于放弃当天，下一轮要等满 24 小时。
+2. `auto_update.json` 的 `defer_when_busy_seconds`（默认 600）从未被任何代码读取，是死配置。
+3. 本轮真实联网检查直接撞到 `http.client.IncompleteRead(327826 bytes read, 41414 more expected)`：它不属于 `URLError/HTTPError`，`fetch_latest()` 捕获不到，整轮判失败。经镜像/代理时这种响应截断很常见。
+
+**改法（只动 `tela_native/updater.py`，不碰启动器/计划任务/环境变量）**
+
+- 状态拆两个时间：`last_attempt_at` 每次尝试都写；`checked_at` 只在检查真正完成时推进（`up_to_date` / `available` / `installed`）。`deferred_busy` 与 `error` 只写 `last_attempt_at`。
+- `_Daemon._due()` 分支化：`deferred_busy` 距上次尝试满 `defer_when_busy_seconds`（下限 300s）即重试；`error` 满 `max(600, defer_when_busy_seconds, 1800)` 即重试；其余按 `checked_at + interval_hours` 排 24h。
+- daemon 心跳从 30 分钟收紧到 10 分钟（`min(600, max(60, interval/8))`），保证短退避能真正落在 10 分钟内。
+- `_get()` 增加 3 次短退避重试（1.5s / 3s）吸收 `IncompleteRead` 等瞬时错误；`fetch_latest()` 的异常白名单补 `http.client.HTTPException` 与 `OSError`，API 不可用时回落到 `releases/latest` 302 兜底，而不是整轮失败。
+
+**验证**
+
+- `py_compile` 通过；`tools/check_tela_autoupdate.py` 全绿（含「插件内不创建计划任务 / 不写 .bat/.cmd/.ps1」）。
+- 排期单测 8 项全过：`up_to_date` 1h 不查 / 25h 查；`deferred_busy` 5min 不查 / 20min 重试；`error` 10min 不查 / 40min 重试；空 state 查；`installed` 2h 不查。
+- 真实联网对照：加固前同一时刻判 `error`（IncompleteRead）；加固后一次通过 `已是最新 (本地 0.5.26 / 远端 v0.5.26)`，`checked_at` 正常推进。
+- 运行态：`tela_runtime` 只剩 `0.5.26`（在用）+ `0.5.24`（回滚位），0.5.23 已清理（742.7 MB）。
 ## v2.249 (2026-12-24) 一镜到底：段间交接改「全锁」（整块 trim 都是上段真帧）+ 全片级小节从每段提示词里剥离
 
 ### 实机取证
