@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -13991,9 +13991,13 @@ def _one_shot_strip_vocal_tags(text):
     return out
 
 
-_OS_SEG_CONNECTIVE = ("沿着同一条轨迹连贯地推进，", "在同一次连续运动里，",
-                      "顺着这条轨迹连贯地继续，", "在这次连续运动的收尾处，",
-                      "到这次连续运动的末帧，")
+_OS_SEG_CONNECTIVE = ("同一次连续运动继续，", "动作没有停，", "顺着这股惯性，",
+                      "这一气没有断，", "脚步不停，")
+# v2.247: 旧的末三拍连接词是「到这次连续运动的收尾处，」「到这次连续运动的末帧，」——
+# 两句都在**宣布"这一段结束"**，而且分拍数超过列表长度时被 min() 钉在最后一项，于是
+# 一段 12 秒里会重复出现 4 次"到这次连续运动的末帧"。H3 只认字面：它在 4 个位置读到
+# "末帧/收尾" = 4 个切点标尺(实测 clip1 硬切落在 2.46/6.12/8.96s，正压 3/6/9 拍点)。
+# 新表全部改成"继续/没停"的非终止语义，并且按模数循环、不再钉在最后一项。
 
 
 # ── v14.300 (2026-11-03): 残留「切换」正向化 + 正文全片绝对时间码剥离 ──────
@@ -14089,6 +14093,21 @@ _OS_SIZE_WORDS = (
 )
 
 
+def _one_shot_strip_duration_meta(text):
+    """v2.247: 删掉剧本里的"本段时长/区间…帧"元信息行。
+
+    这类行里带 "区间 0–12 秒"，flatten 的时间标签正则会把 "0–12 秒" 换成连接词，
+    实测产出 "本段时长：12 秒｜区间到这次连续运动的末帧，｜288 帧" —— 既是乱码，又
+    多给模型一个"末帧"锚点。时长由采样器决定(294 帧)，剧本里的数字纯属噪声。
+    """
+    out = []
+    for _ln in str(text or "").splitlines():
+        if ("本段时长" in _ln) or re.search(r"区间[^\n]{0,24}帧", _ln):
+            continue
+        out.append(_ln)
+    return "\n".join(out)
+
+
 def _one_shot_flatten_prompt(text):
     """v14.271: 一镜到底模式下把分拍式提示词改写为单镜头连续散文。
 
@@ -14102,6 +14121,8 @@ def _one_shot_flatten_prompt(text):
     s = str(text or "")
     if not s.strip():
         return s
+    # v2.247: 先删时长元信息行(内含 "区间 0–12 秒", 否则会被下面的时间标签正则改写成乱码)
+    s = _one_shot_strip_duration_meta(s)
     s = _OS_AT_TIME_RE.sub("", s)
     s = _OS_ATTR_TAG_RE.sub("", s)
     s = _strip_negated_cuts(s)
@@ -14112,6 +14133,25 @@ def _one_shot_flatten_prompt(text):
           .replace("硬切至", "连续移向").replace("硬切到", "连续移向"))
     s = re.sub(r"the\s+camera\s+cuts?\s+to\s+", "the camera continues to ", s, flags=re.IGNORECASE)
     s = re.sub(r"\bcut\s+to\s+", "move to ", s, flags=re.IGNORECASE)
+    # v2.247: 英文分节里直接宣布"镜头结束"的措辞必须中和 ——
+    #   "HANDOFF: … the shot ends on 柳香如@图1's moving silhouette" 等于告诉模型
+    #   在这里收镜；BEATS 标题则重新给 4 拍编号。两者都会把 12 秒重新切成多段。
+    for _pat, _rep in (
+        (r"\bthe\s+shot\s+ends\s+on\b", "the frame keeps moving past"),
+        (r"\bshot\s+ends\s+on\b", "keeps moving past"),
+        (r"\bshot\s+ends\b", "the frame keeps moving"),
+        (r"\bHANDOFF\s*:", "CONTINUATION:"),
+        (r"\bBEATS\s*:", ""),
+        (r"\bmarked\s+beats\b", "continuous motion"),
+        (r"\bat\s+the\s+beats?\b", "along the motion"),
+    ):
+        s = re.sub(_pat, _rep, s, flags=re.IGNORECASE)
+    # v2.247: 被删掉的时间标签会在英文拍首留下 ".— " 破折号残渣 —— 它仍是一根
+    # 拍边界标尺(4 处), 一并收敛成句号。(必须放在下面时间标签替换**之后**, 否则
+    # 残渣还没生成)
+    s = re.sub(r"\.\s*—\s*", ". ", s)
+    s = re.sub(r"([。！？])\s*—\s*", r"\1", s)
+    s = s.replace("镜头在这里结束", "画面继续往前").replace("本镜结束", "画面继续往前")
 
     _parts = []
     _last = 0
@@ -14122,14 +14162,36 @@ def _one_shot_flatten_prompt(text):
         if re.search(_H3_STORYBOARD_MARKER_NUM_RE, _between):
             _n = 0  # 新分镜重新计数, 否则全局提示词从第二个分镜起全是"最后"
         _parts.append(_between)
-        if _n:
-            _parts.append(_OS_SEG_CONNECTIVE[min(_n - 1, len(_OS_SEG_CONNECTIVE) - 1)])
+        # v2.247: 模数循环(不再 min 钉在末项) + 下一句是英文时不插中文连接词
+        _nxt = s[_m.end():_m.end() + 40]
+        _ascii = sum(1 for _ch in _nxt if ord(_ch) < 128)
+        if _n and _nxt and _ascii < len(_nxt) * 0.6:
+            _parts.append(_OS_SEG_CONNECTIVE[(_n - 1) % len(_OS_SEG_CONNECTIVE)])
         _n += 1
         _last = _m.end()
     _parts.append(s[_last:])
     s = re.sub(r"[ \t]{2,}", " ", "".join(_parts)).strip()
+    # v2.247: 时间标签被删后留下的 ".— " 破折号残渣(英文四处拍首各一根)仍是拍边界
+    # 标尺, 放在这里收敛成句号。
+    s = re.sub(r"\.\s*—\s*", ". ", s)
+    s = re.sub(r"([。！？])\s*—\s*", r"\1", s)
     # v14.300: 最后一层清洗(残留"切换"正向化 + 正文全片绝对时间码)
     s = _one_shot_sanitize_cut_words(s)
+    # v2.247: 改写后自检 —— 拍点/收尾类字面必须归零, 否则等于给模型留切点标尺。
+    try:
+        _res = {}
+        for _k, _rx in (("拍点", r"\d{1,3}\s*(?:秒|s|S)?\s*(?:至|到|~|～|—|–|-)\s*\d{1,3}\s*(?:秒|s|S)"),
+                        ("末帧", r"末帧|收尾处"),
+                        ("收镜", r"shot\s+ends?|本镜结束|镜头在这里结束"),
+                        ("分拍标题", r"BEATS\s*:")):
+            _c = len(re.findall(_rx, s, flags=re.IGNORECASE))
+            if _c:
+                _res[_k] = _c
+        if _res:
+            print(f"[H3 Extender] v2.247 单镜头化残留自检: {_res} "
+                  f"(非零=还有切点标尺, 需继续清理)", flush=True)
+    except Exception:
+        pass
     return s
 
 
