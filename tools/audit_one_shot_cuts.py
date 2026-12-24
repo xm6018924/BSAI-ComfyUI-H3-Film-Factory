@@ -27,7 +27,9 @@ import sys
 
 import numpy as np
 
-DEFAULT_DIR = r"C:\BSAI\ComfyUI-BSAI_pro_v36_lig\ComfyUI\output\bsai_clips"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_COMFY = os.path.dirname(os.path.dirname(_HERE))  # tools -> plugin -> custom_nodes -> ComfyUI
+DEFAULT_DIR = os.path.join(_COMFY, "output", "bsai_clips")
 GLOB_PAT = "h3_clip_*_*.mp4"
 
 

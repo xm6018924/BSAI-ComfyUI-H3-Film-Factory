@@ -28,14 +28,17 @@ from insightface.app import FaceAnalysis
 from insightface.model_zoo.inswapper import INSwapper
 from insightface.utils import face_align
 
-FF = r"C:\Users\xm204\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1.1-full_build\bin\ffmpeg.exe"
-FPROBE = FF.replace("ffmpeg.exe", "ffprobe.exe")
-REF_DEFAULT = r"C:\BSAI\ComfyUI-BSAI_pro_v43\ComfyUI\input\bsai_assets\images\Qwen_Image_2509_00001.png"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_COMFY = os.path.dirname(os.path.dirname(_HERE))  # tools -> plugin -> custom_nodes -> ComfyUI
+_INSIGHT = os.path.join(_COMFY, "models", "insightface")
+FF = shutil.which("ffmpeg") or os.environ.get("FFMPEG_BIN", "")
+FPROBE = shutil.which("ffprobe") or os.environ.get("FFPROBE_BIN", "")
+REF_DEFAULT = ""  # 内置参考图为用户资产，需通过 --ref 或 BSAI 参考板提供
 MODELS = {
-    "128": r"G:\BSAI-ComfyUI-intel-XPU-GPU-NPU-aki\ComfyUI\models\insightface\inswapper_128.onnx",
-    "256": r"G:\BSAI-ComfyUI-intel-XPU-GPU-NPU-aki\ComfyUI\models\insightface\reswapper_256.onnx",
+    "128": os.path.join(_INSIGHT, "inswapper_128.onnx"),
+    "256": os.path.join(_INSIGHT, "reswapper_256.onnx"),
 }
-CF_MODEL = r"G:\BSAI-ComfyUI-intel-XPU-GPU-NPU-aki\ComfyUI\models\insightface\codeformer.onnx"
+CF_MODEL = os.path.join(_INSIGHT, "codeformer.onnx")
 
 # 开关：命令行优先，其次环境变量，最后内置默认
 ENV_DEF = {

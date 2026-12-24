@@ -11,8 +11,8 @@ import sys
 import importlib.util
 import types
 
-COMFY_ROOT = r"C:\BSAI\ComfyUI-BSAI_pro_v36_lig\ComfyUI"
-FF_DIR = os.path.join(COMFY_ROOT, "custom_nodes", "BSAI-ComfyUI-H3-Film-Factory")
+FF_DIR = os.path.dirname(os.path.abspath(__file__))
+COMFY_ROOT = os.path.dirname(os.path.dirname(FF_DIR))  # custom_nodes -> ComfyUI
 sys.path.insert(0, COMFY_ROOT)
 sys.path.append(FF_DIR)
 

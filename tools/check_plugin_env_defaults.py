@@ -165,8 +165,7 @@ def main(argv):
 
     # ── C. 启动脚本不再注入工厂 env ─────────────────────────────
     # 默认扫两处: 主程序根的三个端口启动器 + 调试启动脚本目录。
-    dirs = argv[1:] or [os.path.dirname(os.path.dirname(os.path.dirname(ROOT))),
-                        r"C:\BSAI\_probe_lv5"]
+    dirs = argv[1:] or [os.path.dirname(os.path.dirname(os.path.dirname(ROOT)))]
     scanned = 0
     for d in dirs:
         if not os.path.isdir(d):

@@ -7,7 +7,9 @@ TMP_ROOT = os.path.join(os.environ.get("TEMP", "/tmp"), "bsai_h3_transparent_tes
 CAND = []
 for base in glob.glob(TMP_ROOT):
     CAND += glob.glob(os.path.join(base, "output", "H3_transparent_video"))
-BASE = CAND[0] if CAND else r"G:\BSAI-ComfyUI-intel-XPU-GPU-NPU-aki\ComfyUI\output\H3_transparent_video"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_COMFY = os.path.dirname(os.path.dirname(_HERE))
+BASE = CAND[0] if CAND else os.path.join(_COMFY, "output", "H3_transparent_video")
 results = []
 
 def check(name, cond, detail=""):

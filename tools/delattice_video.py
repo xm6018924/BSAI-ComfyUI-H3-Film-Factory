@@ -24,7 +24,6 @@ import numpy as np
 
 FFMPEG_CANDIDATES = [
     os.environ.get("FFMPEG_BIN", ""),
-    r"C:\BSAI\ComfyUI-BSAI_pro_v44\python\Lib\site-packages\imageio_ffmpeg\binaries\ffmpeg-win-x86_64-v7.1.exe",
 ]
 
 

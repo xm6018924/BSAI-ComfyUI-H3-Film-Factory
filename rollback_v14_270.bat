@@ -5,7 +5,8 @@ rem   no arg      -> check only (safe, changes nothing)
 rem   rollback    -> restore the pre-v14.270 extender.py
 rem   restore     -> re-apply the v14.270 extender.py
 
-set "PY=C:\BSAI\ComfyUI-BSAI_pro_v41\python\python.exe"
+rem 相对插件根定位整合包内置 python（不写死盘符/版本目录）
+set "PY=%~dp0..\..\..\python\python.exe"
 set "SCRIPT=%~dp0tools\rollback_v14_270.py"
 
 if not exist "%PY%" (

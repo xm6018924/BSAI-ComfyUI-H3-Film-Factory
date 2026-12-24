@@ -5,7 +5,7 @@ import sys
 import tempfile
 import traceback
 
-PLUGIN = r"G:\BSAI-ComfyUI-intel-XPU-GPU-NPU-aki\ComfyUI\custom_nodes\BSAI-ComfyUI-H3-Film-Factory"
+PLUGIN = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PLUGIN)
 
 import numpy as np

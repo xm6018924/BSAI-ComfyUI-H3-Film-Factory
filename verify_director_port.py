@@ -10,8 +10,8 @@ import os
 import sys
 import math
 
-COMFY_ROOT = r"C:\BSAI\ComfyUI-BSAI_pro_v36_lig\ComfyUI"
-FF_DIR = os.path.join(COMFY_ROOT, "custom_nodes", "BSAI-ComfyUI-H3-Film-Factory")
+FF_DIR = os.path.dirname(os.path.abspath(__file__))
+COMFY_ROOT = os.path.dirname(os.path.dirname(FF_DIR))  # custom_nodes -> ComfyUI
 # ComfyUI 根目录必须在最前(其 server.py 导出 PromptServer);
 # 插件目录只能垫底(插件自带 server.py 会遮蔽 ComfyUI 的)。
 sys.path.insert(0, COMFY_ROOT)

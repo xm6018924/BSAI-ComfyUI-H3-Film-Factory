@@ -15,7 +15,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE)
 from bsai_ref_sheet import locate_sheet_panels  # noqa: E402
 
-ASSET = r"C:\BSAI\ComfyUI-BSAI_pro_v36_lig\ComfyUI\input\bsai_assets\images"
+ASSET = os.path.join(os.path.dirname(os.path.dirname(BASE)), "input", "bsai_assets", "images")
 PASS, FAIL = [], []
 
 

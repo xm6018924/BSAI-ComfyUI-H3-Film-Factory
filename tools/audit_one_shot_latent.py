@@ -31,7 +31,9 @@ import sys
 
 import numpy as np
 
-DEFAULT_CACHE_DIR = r"C:\BSAI\ComfyUI-BSAI_pro_v36_lig\ComfyUI\bsai_h3_chain_cache"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_COMFY = os.path.dirname(os.path.dirname(_HERE))  # tools -> plugin -> custom_nodes -> ComfyUI
+DEFAULT_CACHE_DIR = os.path.join(_COMFY, "bsai_h3_chain_cache")
 FRAMES_PER_ROW = 17.0 / 5.0
 
 
