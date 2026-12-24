@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -6720,11 +6720,20 @@ _OS_SEAM_ANCHOR_DEFAULT = "tail"
 
 
 def _ff_oneshot_seam_geometry(trim_rows, thaw_rows=None):
-    """v2.239: 一镜到底段头交接的几何分配 → (n_head, strict_rows, ramp_rows, burn_rows)。
+    """v2.249: 一镜到底段头交接的几何分配 → (n_head, strict_rows, ramp_rows, burn_rows)。
 
     n_head = 需要锁/扰动的总行数, 恒等于 trim 行数(全部落在被裁掉的区域)。
     strict = 强锁行(与上一段尾真帧一一对应); ramp = 平滑交权行(smoothstep);
-    burn   = 成片首帧之前的全自由行(让二采有"已经走起来"的画面可承接)。
+    burn   = 成片首帧之前的全自由行。
+
+    v2.249(2026-12-24, 实机取证) —— 默认改为 **全锁** (strict=n, ramp=0, burn=0)。
+    根因: v2.245 的 tail 锚把 burn+ramp 放在裁切边界**之前**那 14 行(≈48 帧)上,
+    等于先让模型在 trim 里自由重画 1.4 秒、再把它硬按回上一段真帧; 两段条件互相
+    打架, 模型的让步方式是"在裁切线前后自己换一次构图"。实测 clip1 尾=回廊特写
+    -> clip2 首=门厅全景, 接缝像素差 40.4 = 段内中位(16.8)的 16.8 倍, 构图相关
+    -0.008。全锁之后 trim 内每一行都是上一段真 latent、零扰动, 成片第一帧紧跟
+    在真帧之后, 模型只能往后连续生成(官方 MotionContextTrim 的重叠区口径)。
+    回退对照: BSAI_H3_ONESHOT_SEAM_GEOM=ramp 回到 v2.245 曲线。
     """
     try:
         n = int(trim_rows)
@@ -6732,6 +6741,12 @@ def _ff_oneshot_seam_geometry(trim_rows, thaw_rows=None):
         n = 0
     if n < 1:
         return 0, 0, 0, 0
+    try:
+        _geom = str(os.environ.get("BSAI_H3_ONESHOT_SEAM_GEOM", "") or "").strip().lower()
+    except Exception:
+        _geom = ""
+    if _geom != "ramp":
+        return n, n, 0, 0
     if n < 3:
         # 极短重叠(trim<10 帧): 没有空间做交权, 整行强锁(它本来就会被裁掉)
         return n, n, 0, 0
@@ -9084,14 +9099,24 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     # 交给模型的成片首帧又按旧曲线冻回去。
                     _ch_strict = int(_FF_SEAM_CACHE.get("head_lock_strict_rows", 0) or 0)
                     _ch_burn = int(_FF_SEAM_CACHE.get("head_lock_burn_rows", 0) or 0)
+                    _ch_ramp = int(_FF_SEAM_CACHE.get("head_lock_ramp_rows", 0) or 0)
                     _os_seam_mode2 = str(
                         _FF_SEAM_CACHE.get("head_lock_seam_mode", "legacy") or "legacy")
                     if _os_seam_mode2 == "trim":
-                        _os_strict2 = max(0, min(int(round(_ch_strict * _sc_os)),
-                                                 _os_head_rows))
-                        _os_burn2 = max(0, min(int(round(_ch_burn * _sc_os)),
-                                               _os_head_rows - _os_strict2))
-                        _os_ramp2 = max(0, int(_os_head_rows) - _os_strict2 - _os_burn2)
+                        if _ch_ramp <= 0 and _ch_burn <= 0:
+                            # v2.249: 一采是**全锁**(整块 trim 都是上段真帧)时, 二采必须同口径
+                            # 全锁 —— 按 T 比例换算会把 strict 缩小、把差额补成"交权带",
+                            # 于是二采(真正决定像素的那一遍)又把已锁好的段头重画一遍,
+                            # 一采白锁。这里直接整块锁到 head_rows。
+                            _os_strict2 = int(_os_head_rows)
+                            _os_ramp2 = 0
+                            _os_burn2 = 0
+                        else:
+                            _os_strict2 = max(0, min(int(round(_ch_strict * _sc_os)),
+                                                     _os_head_rows))
+                            _os_burn2 = max(0, min(int(round(_ch_burn * _sc_os)),
+                                                   _os_head_rows - _os_strict2))
+                            _os_ramp2 = max(0, int(_os_head_rows) - _os_strict2 - _os_burn2)
                     else:
                         _os_strict2 = _os_trim_rows2
                         _os_ramp2 = max(0, int(_os_head_rows) - _os_strict2)
@@ -15174,6 +15199,21 @@ _OS_SHOTLIST_SECTION_KEYS = (
     "镜头表", "镜头分配", "景别表", "运镜表", "连拍表", "时间码表", "时间轴",
     "场景清单", "场景表", "场次表", "镜头脚本", "转场表",
 )
+# v2.249: 全片级小节关键字 —— 只有在**正文枚举了 ≥2 个段号**时才判定为
+# "全片级台账/路线/升级表"并整节删掉。单段的同名小节(只讲本段这一间房的光色、
+# 这一段的伤势)照旧保留, 不给单段脚本制造新坑。
+# 背景: 一镜到底下一段只有 12 秒、一个空间, 而 [动线总表]/[连续性台账]/
+# [升级曲线]/[接缝验收]/[场景档案] 这些小节把整部片的路线、弹药伤势、缝合手法
+# 逐段列成清单, 模型会当成"这 12 秒要走的镜头表" —— 实测 clip1 在 12 秒里走完
+# 门口→门厅→走廊→二层→回廊特写, 于是 clip2 从门厅重新开始(空间倒退 = 跳变)。
+_OS_SECTION_KEYS_V249 = (
+    "动线总表", "动线总", "连续性台账", "台账", "升级曲线", "接缝验收",
+    "场景档案", "路线总表", "行程表", "全片",
+)
+_OS_SEGCODE_RE = re.compile(r"(?<![A-Za-z0-9])[ST]\s?(\d{1,2})(?![\d])")
+_OS_SEGNAME_RE = re.compile(r"分镜\s*(\d{1,2})")
+_OS_SEAMNO_RE = re.compile(r"缝\s*(\d{1,2})")
+_OS_TABLENO_RE = re.compile(r"^\s*(\d{1,2})\s*[｜|]", re.M)
 # 保护名单: 命中黑名单但属于"全片统一运镜/景别纪律"的小节必须保留
 _OS_SHOTLIST_KEEP_KEYS = ("统一运镜", "统一景别", "运镜纪律", "景别纪律", "机位纪律")
 
@@ -15246,19 +15286,35 @@ def _one_shot_drop_inline_shotlist_sections(line):
 
 
 def _one_shot_drop_shotlist_sections(text):
-    """删掉整块"多镜头结构"小节: 标题行 + 其后的正文行, 直到下一个标题行。"""
-    _out = []
-    _skipping = False
+    """删掉整块"多镜头结构"小节: 标题行 + 其后的正文行, 直到下一个标题行。
+
+    v2.249: 同时处理"全片级台账/路线/升级表"(见 `_OS_SECTION_KEYS_V249`)——
+    但只在**该小节正文枚举了 ≥2 个段号**(S1/S2/T3…)时才删; 只讲本段的小节保留。
+    """
+    _blocks = []            # [(title or None, [lines...])]
     for _ln in str(text or "").splitlines():
         _m = re.match(r"^\s*[\[【]\s*([^\[\]【】\n]{0,30}?)\s*[\]】]", _ln)
         if _m:
-            _skipping = _one_shot_is_shotlist_title(_m.group(1))
-            if _skipping:
-                continue
-        elif _skipping:
-            # 表格行/正文行属于被删小节, 继续跳过
+            _blocks.append((_m.group(1), [_ln]))
+        elif _blocks:
+            _blocks[-1][1].append(_ln)
+        else:
+            _blocks.append((None, [_ln]))
+    _out = []
+    for _title, _lines in _blocks:
+        if _title and _one_shot_is_shotlist_title(_title):
             continue
-        _out.append(_one_shot_drop_inline_shotlist_sections(_ln))
+        if _title and any(_k in _title for _k in _OS_SECTION_KEYS_V249):
+            _keep = any(_k in _title for _k in _OS_SHOTLIST_KEEP_KEYS)
+            _body = "\n".join(_lines[1:])
+            _codes = set(_OS_SEGCODE_RE.findall(_body))
+            _codes |= set(_OS_SEGNAME_RE.findall(_body))
+            _codes |= set(_OS_SEAMNO_RE.findall(_body))
+            _codes |= set(_OS_TABLENO_RE.findall(_body))
+            if (not _keep) and len(_codes) >= 2:
+                continue
+        for _ln in _lines:
+            _out.append(_one_shot_drop_inline_shotlist_sections(_ln))
     return "\n".join(_out)
 
 
@@ -26000,13 +26056,20 @@ class BSAIH3FilmFactory:
                                 int(_trim_rows), int(_thaw_rows))
                         _fpr = 3.4  # 帧/行(17 帧 5 行 = 3.4)
                         if trim_frames:
-                            print(f"[H3 Extender] v2.239 一镜到底段间交接({_os_seam_mode}): trim {_trim_n} 帧 → "
-                                  f"强锁 {_os_strict_rows} 行(≈{_os_strict_rows * _fpr:.1f} 帧, 一一对应上段尾真帧) + "
-                                  f"交权带 {_os_ramp_rows} 行(≈{_os_ramp_rows * _fpr:.1f} 帧, smoothstep) + "
-                                  f"全自由 {_os_burn_rows} 行(≈{_os_burn_rows * _fpr:.1f} 帧) = "
-                                  f"共 {_n_head} 行(≈{_n_head * _fpr:.1f} 帧); "
-                                  f"锚点尾端贴裁切边界(v2.245 tail 锚: 成片第一帧之前仍是上段真帧, 模型只能往后连续生成)",
-                                  flush=True)
+                            if int(_os_ramp_rows) <= 0 and int(_os_burn_rows) <= 0:
+                                print(f"[H3 Extender] v2.249 一镜到底段间交接({_os_seam_mode}·全锁): "
+                                      f"trim {_trim_n} 帧 → 头 {_n_head} 行(≈{_n_head * _fpr:.1f} 帧)"
+                                      f"整块锁为上一段尾真 latent(mask=0, 噪声=0, 无交权带/无全自由行); "
+                                      f"裁切线紧跟锁区尾端 → 成片第一帧直接承接上段末帧, 模型只能往后连续生成",
+                                      flush=True)
+                            else:
+                                print(f"[H3 Extender] v2.239 一镜到底段间交接({_os_seam_mode}): trim {_trim_n} 帧 → "
+                                      f"强锁 {_os_strict_rows} 行(≈{_os_strict_rows * _fpr:.1f} 帧, 一一对应上段尾真帧) + "
+                                      f"交权带 {_os_ramp_rows} 行(≈{_os_ramp_rows * _fpr:.1f} 帧, smoothstep) + "
+                                      f"全自由 {_os_burn_rows} 行(≈{_os_burn_rows * _fpr:.1f} 帧) = "
+                                      f"共 {_n_head} 行(≈{_n_head * _fpr:.1f} 帧); "
+                                      f"锚点尾端贴裁切边界(v2.245 tail 锚: 成片第一帧之前仍是上段真帧, 模型只能往后连续生成)",
+                                      flush=True)
                             if str(os.environ.get("BSAI_H3_HEAD_LOCK_EXTRA", "")).strip() not in ("", "0"):
                                 print("[H3 Extender] v2.239 注: 旧 env BSAI_H3_HEAD_LOCK_EXTRA 的"
                                       "「削减锁行」语义已废弃(削减=把锚点让给裁切刀), 本版忽略该值",
