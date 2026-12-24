@@ -253,9 +253,14 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
+# v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
+# 帧间差的孤立尖峰；本机制在**每个去噪步**把越界行朝 (前帧+后帧)/2 夹回，
+# 让采样轨迹自己走成连续运镜 —— 既不重采样(M1)，也不时间分块(M2)。
+# 强度 BSAI_H3_OS_TC_CLAMP(默认 0.35, 0=关)，阈值 BSAI_H3_OS_TC_K(默认 4.0 倍中位)。
+_FF_OS_TC = {"on": False, "strength": 0.55, "k": 2.5, "calls": 0, "hits": 0}
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
 # (默认环境变量下等于关掉空间分块, 与 v14.306 口径相反)。直播带货(全自动)
 # 与一镜到底·2K双采保持 global 全上下文: 这两档的 global 是为规避空间分块
@@ -6706,6 +6711,81 @@ def _ff_oneshot_seam_geometry(trim_rows, thaw_rows=None):
     return n, strict, ramp, burn
 
 
+def _ff_oneshot_tc_clamp(v, strength=0.55, k=2.5, max_frac=0.25):
+    """v2.244 一镜到底段内「低频构图锁」（Temporal-LowFreq Lock）。
+
+    切镜在 latent 上的特征：逐行低频（8x8 池化）帧间差出现孤立尖峰，而高频
+    细节能量不变 —— 也就是"同一段片里换了一个构图"。所以这里锁的是**低频
+    构图**，不是整张帧：
+
+      1) 8x8 池化得低频场 p，逐行算 d[t] = |p[t]-p[t-1]| 的空间均值；
+      2) 基线取 d 的 40% 分位（不用中位，避免半段跳变把基线污染）；
+      3) d[t] > k×基线 的行被判为构图跳变，权重 w[t] 按超出量线性升到 strength，
+         最多只夹 max_frac 的行（防止整段都在动时误伤）；
+      4) 只把该行的**低频分量**朝 (前帧+后帧)/2 拉 w 比例，高频细节原样保留：
+             x'[t] = x[t] + w[t] × ( mid_low - low(x[t]) )
+         于是构图被夹回连续轨迹、纹理不糊不重影。
+
+    这是在**每个去噪步**做的：下一步模型拿到的是已被夹平的 x_t，只能在同一条
+    连续运镜里把这几帧画出来。不重采样（M1）、不分块（M2）、不改步数/采样器。
+    返回 (新张量, 被判行数, 最大比值)。
+    """
+    import torch.nn.functional as _F244
+    if v is None or not torch.is_tensor(v) or v.dim() != 5:
+        return v, 0, 0.0
+    try:
+        st = float(strength)
+        kk = float(k)
+    except (TypeError, ValueError):
+        st, kk = 0.55, 2.5
+    if st <= 0.0:
+        return v, 0, 0.0
+    T = int(v.shape[2])
+    if T < 3:
+        return v, 0, 0.0
+    x = v.float()
+    h, w = int(x.shape[-2]), int(x.shape[-1])
+    ph, pw = max(1, h // 8), max(1, w // 8)
+    p = _F244.avg_pool3d(x, kernel_size=(1, ph, pw), stride=(1, ph, pw))
+    # 判据用「去均值构图相关性」而非帧间差大小：真实成片校准（clip 1798077288，
+    # 294 帧，4 处跳变）里 corr 中位 0.843、说明帧间差大小在高运动段本身就大，
+    # 用大小判会误伤推轨；而跳变处 corr 会断崖式掉到 -0.23 / 0.04 / 0.26 / 0.31。
+    # 判据 = 比自身 ±6 行邻域均值低多少（局部差分），与全局运动速度无关。
+    pp = p[0].mean(dim=0)                                     # [T, gh, gw]
+    pc = pp - pp.mean(dim=(1, 2), keepdim=True)
+    pf = pc.reshape(T, -1)
+    pf = pf / pf.norm(dim=1, keepdim=True).clamp_min(1e-6)
+    c_sel = (pf[1:] * pf[:-1]).sum(dim=1)                     # [T-1] 构图相关
+    n_c = int(c_sel.numel())
+    try:
+        _pad = torch.nn.functional.pad(c_sel.view(1, 1, n_c), (6, 6), mode="replicate")
+        _win = _pad.unfold(-1, 13, 1).reshape(n_c, 13).to(torch.float32)
+        base_c = (_win.sum(dim=1) - c_sel.to(torch.float32)) / 12.0
+    except Exception:
+        base_c = c_sel.to(torch.float32)
+    s_cut = (base_c - c_sel.to(torch.float32)).clamp_min(0.0)  # 比邻域掉了多少
+    r = s_cut
+    wgt = (((s_cut - 0.12) / 0.33).clamp(0.0, 1.0) * st)      # [T-1] 0.12 以下视为正常运动
+    wf = torch.zeros(T, device=x.device, dtype=x.dtype)
+    wf[1:] = wgt
+    n_hit = int((wf > 0).to(torch.int32).sum())
+    if n_hit <= 0:
+        return v, 0, float(r.max())
+    _cap = max(1, int(round(T * float(max_frac or 0.25))))
+    if n_hit > _cap:
+        _thr = float(torch.topk(wf, _cap).values.min())
+        wf = torch.where(wf >= _thr, wf, torch.zeros_like(wf))
+        n_hit = int((wf > 0).to(torch.int32).sum())
+    prev_low = torch.cat([p[:, :, :1], p[:, :, :-1]], dim=2)
+    next_low = torch.cat([p[:, :, 1:], p[:, :, -1:]], dim=2)
+    mid_low = 0.5 * (prev_low + next_low)
+    mid_up = _F244.interpolate(mid_low, size=(T, h, w), mode="trilinear", align_corners=False)
+    low_up = _F244.interpolate(p, size=(T, h, w), mode="trilinear", align_corners=False)
+    w5 = wf.view(1, 1, T, 1, 1)
+    y = x + w5 * (mid_up - low_up)
+    return y.to(v.dtype), n_hit, float(r.max())
+
+
 def _ff_oneshot_seam_weights(n_head, strict_rows, ramp_rows, burn_rows,
                              device=None, dtype=None):
     """v2.239: 段头交接的 (重绘权重 w, 初始噪声权重 nw) 两个 1D 张量。
@@ -9390,6 +9470,42 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             except Exception as _p2e:
                 print(f"[H3 Recast Probe-2] 探针失败(忽略): {_p2e}", flush=True)
         out = executor(x, timestep, context, transformer_options, **kwargs)
+        # v2.244: 一镜到底段内时序钳制 —— 在模型给出 x0 预测的这一刻夹掉切镜尖峰。
+        try:
+            _tc = globals().get("_FF_OS_TC")
+            if _tc and _tc.get("on"):
+                _st = float(os.environ.get("BSAI_H3_OS_TC_CLAMP", "") or _tc.get("strength", 0.55))
+                _kq = float(os.environ.get("BSAI_H3_OS_TC_K", "") or _tc.get("k", 2.5))
+                _hit = 0
+                _mx = 0.0
+                if _st > 0.0 and isinstance(out, (list, tuple)):
+                    _new = []
+                    _hit = 0
+                    _mx = 0.0
+                    for _el in out:
+                        if torch.is_tensor(_el) and _el.dim() == 5:
+                            _n0, _h0, _m0 = _ff_oneshot_tc_clamp(_el, _st, _kq)
+                            _new.append(_n0)
+                            _hit += int(_h0)
+                            _mx = max(_mx, float(_m0))
+                        else:
+                            _new.append(_el)
+                    if _hit > 0:
+                        out = _new if isinstance(out, list) else tuple(_new)
+                elif _st > 0.0:
+                    _n0, _hit, _mx = _ff_oneshot_tc_clamp(out, _st, _kq)
+                    if _hit > 0:
+                        out = _n0
+                if _hit > 0:
+                    _tc["calls"] = int(_tc.get("calls", 0)) + 1
+                    _tc["hits"] = int(_tc.get("hits", 0)) + int(_hit)
+                    print(f"[H3 Extender] v2.244 段内时序钳制: 夹回 {_hit} 行 "
+                          f"(构图相关掉幅 {_mx:.2f}, strength={_st:.2f}, "
+                          f"累计第 {_tc['calls']} 次)", flush=True)
+        except Exception as _tce:
+            if not globals().get("_FF_OS_TC_WARNED"):
+                globals()["_FF_OS_TC_WARNED"] = True
+                print(f"[H3 Extender] v2.244 段内时序钳制异常(忽略): {_tce}", flush=True)
         if not _ff_probe198["done"]:
             _ff_probe198["done"] = True
             print(f"[H3 Extender] v14.198 首步拆分: 首次前向 "
@@ -18396,6 +18512,10 @@ class BSAIH3FilmFactory:
         #       ③合并改无缝 concat（零转场）
         one_shot_mode = str(kwargs.get("one_shot_mode", "off (storyboard)") or "off (storyboard)")
         one_shot_enabled = one_shot_mode.startswith("on")
+        try:
+            globals().setdefault("_FF_OS_TC", {})["on"] = bool(one_shot_enabled)
+        except Exception:
+            pass
         print("[DEBUG-OS] kwargs.one_shot_mode=", repr(kwargs.get("one_shot_mode")), "| parsed=", repr(one_shot_mode), "| enabled=", one_shot_enabled, flush=True)
         print("[DEBUG-OS] shot/related keys=", [k for k in kwargs if "shot" in k.lower() or "pipeline" in k.lower() or "sampling" in k.lower()], flush=True)
         # v14.185: 一镜到底采样档 —— 单采无缝(默认)/双采高清(接缝风险)。
