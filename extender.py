@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -15318,6 +15318,80 @@ def _one_shot_drop_shotlist_sections(text):
     return "\n".join(_out)
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# v2.251: 段尾「收在…上」这类**落幅句**必须中和。
+# 实机取证 h3_clip_2456_1_1798093200.mp4(294 帧/24fps): 段内 10.75s(第 258 帧,
+# 全片 88%)一处硬切, 切前切后构图相关只有 0.045; 切后到段尾 1.46s 是一幅
+# **居中剪影 + 两侧收黑 + 门缝彩光泼侧脸** 的定幅画面 —— 与 分镜1 正文末句
+# 「收在门槛上：…铜框把左右两侧收黑，柳香如踏在门槛上的剪影落在画面中间，
+# 门缝里的彩光泼在柳香如侧脸上」逐项字面吻合。
+# 结论: "收在 X：[重新构图描述]" 在 H3 眼里 = "另起一个收镜画面", 模型用硬切去实现它。
+# 处理: 保住"收束点在哪"(下一段要靠它接位), 但把"重新构图/落幅/定帧"整套口径
+# 换成正向的"继续往前带过的一拍", 最后一帧仍在动。
+_OS_TABLEAU_CN_COLON = re.compile(
+    r"收在(?P<a>[^。：:\n]{1,40}?(?:上|里|处|中|那一帧))[：:](?P<b>[^。\n]{0,240})。")
+_OS_TABLEAU_CN_PLAIN = re.compile(
+    r"收在(?P<a>[^。\n]{1,90}?(?:上|里|处|中|那一帧|那一瞬))。")
+_OS_TABLEAU_CN_STOP = re.compile(r"(?P<pre>[^。，、\n]{0,26})就?停在那里")
+_OS_TABLEAU_EN = [
+    (re.compile(r"the frame holds\b", re.I), "the frame keeps traveling with"),
+    (re.compile(r"\bthe shot ends on\b", re.I), "the frame keeps traveling past"),
+    (re.compile(r"\bshot ends\b", re.I), "the frame keeps traveling"),
+    (re.compile(r"\bthe final frame\b", re.I), "the last beat"),
+    (re.compile(r"\bsettles into a (?:tableau|still)\b", re.I), "keeps moving without settling"),
+    (re.compile(r"\bfreeze[- ]?frame\b", re.I), "moving frame"),
+    (re.compile(r"\btableau\b", re.I), "continuous motion"),
+]
+
+
+def _one_shot_strip_end_tableau(text, label=""):
+    """v2.251: 一镜到底段尾去落幅 —— 把 "收在…上" 的重新构图口径改成正向续动。
+
+    H3 把「收在 X：<重新构图描述>」读成"另起一个收镜画面"，段末 1~1.5 秒用硬切
+    跳进那个构图。这里保留收束点(X 的空间位置，下一段靠它接位)，只把
+    "重新构图/落幅/定帧" 换掉。
+    """
+    s = str(text or "")
+    if not s.strip():
+        return s
+    _orig = len(s)
+    _n = 0
+
+    def _mk_a_tail(_a):
+        return (f"这一段的收束点仍在{_a}，但它只是同一条轨迹上继续往前带过的一拍"
+                f"（不重新构图、不换机位、不落幅、不定帧、不切到新的取景，"
+                f"主体到最后一帧还在动）")
+
+    def _repl_colon(m):
+        nonlocal _n
+        _n += 1
+        _a, _b = m.group("a"), m.group("b")
+        return (f"这一段的收束点仍在{_a}：{_b}——这一切都只是同一条轨迹上继续往前带过的一拍，"
+                f"不重新构图、不换机位、不落幅、不定帧，主体到最后一帧还在动。")
+
+    def _repl_plain(m):
+        nonlocal _n
+        _n += 1
+        return (_mk_a_tail(m.group("a")) +
+                "，不切到新的取景，主体到最后一帧还在动。")
+
+    def _repl_stop(m):
+        nonlocal _n
+        _n += 1
+        return f"{m.group('pre')}没有停、重心还在往前"
+
+    s = _OS_TABLEAU_CN_COLON.sub(_repl_colon, s)
+    s = _OS_TABLEAU_CN_PLAIN.sub(_repl_plain, s)
+    s = _OS_TABLEAU_CN_STOP.sub(_repl_stop, s)
+    for _re, _rp in _OS_TABLEAU_EN:
+        s, _k = _re.subn(_rp, s)
+        _n += _k
+    if _n and len(s) != _orig:
+        print(f"[H3 Extender] v2.251 一镜到底段尾去落幅[{label or 'clip'}]: "
+              f"{_orig} -> {len(s)} 字符 ({_n} 处收镜/落幅口径改为续动)", flush=True)
+    return s
+
+
 def _one_shot_demulti_shot(text, label=""):
     """v14.284: 一镜到底 —— 清除提示词里的多镜头结构(分镜表/场景路线/否定口号)。
 
@@ -15346,6 +15420,8 @@ def _one_shot_demulti_shot(text, label=""):
     # 也整块剔除 —— "不唱" 是否定词(CFG=1.0 无负向分支 -> 会张嘴唱), 全片时间码
     # 会给模型错的时序锚点。口型/人声一律由 lip_audio 驱动。
     s = _one_shot_strip_vocal_tags(s)
+    # v2.251: 段尾落幅/收镜口径 → 续动（"收在…上：<重新构图>" 是段内硬切的直接诱因）
+    s = _one_shot_strip_end_tableau(s, label)
     s = re.sub(r"[ \t]{2,}", " ", s)
     s = re.sub(r"\n{3,}", "\n\n", s).strip()
     if len(s) != _orig:
@@ -25204,6 +25280,12 @@ class BSAIH3FilmFactory:
                     "变化都由摄影机连续环绕或横移逐帧完成，镜头里能看见空间在逐渐转过去。"
                     "段头呼吸渐稳、微小动作自然承接(脚步延续、视线微调、姿态汇入正在进行"
                     "的动作)；段尾姿态预先摆向下一动作，使下一段从动作中途接上。"
+                    # v2.251: 段尾不落幅。H3 遇到"收在…上"这类收镜口径会在段末 1~1.5 秒
+                    # 用硬切跳进一幅重新构图的定幅画面(实机: 294 帧片在第 258 帧硬切,
+                    # 切后是居中剪影+两侧收黑的静幅)。这里把"最后一帧仍在行进"写死。
+                    "最后一帧不是收镜，也不落幅：整段的最后一拍仍处在动作中途，机位沿同一条"
+                    "轨迹继续往前带，画面不重新构图、不换机位、不定帧、不切到新的取景，"
+                    "最后一帧与第一帧一样是一次连续行进中的一瞬。"
                 )
                 # v14.289 (2026-11-03): 段首**画面级**承接声明 —— 补 [One Continuous Take]
                 # 只讲"微小动作承接"的缺口。
