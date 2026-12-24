@@ -7,6 +7,8 @@
     "BSAI_H3_ONESHOT_SEAM_MODE": "trim",
     "BSAI_H3_OS_TC_CLAMP": "0.55",
     "BSAI_H3_OS_TC_K": "2.5",
+    "_note_tclock": "v2.246：行级投票锁。同一时间行若在 ≥2 个去噪步里都被判为构图跳变，说明模型反复想在那里换构图，软夹 0.55 打不过多步反复收敛；这些行从第 2 步起改成本值(默认 1.0)满权重按运动外推硬拉回同一条运镜。1.0=满锁，0.8=留一点自由度，0=回退成纯 v2.244 软夹。",
+    "BSAI_H3_OS_TC_LOCK_W": "1.0",
     "BSAI_H3_ONESHOT_THAW_ROWS": "12",
     "BSAI_H3_6P2_WHOLEFRAME": "1",
     "BSAI_H3_6P2_TST": "0",

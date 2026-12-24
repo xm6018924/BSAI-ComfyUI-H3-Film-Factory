@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -4626,6 +4626,40 @@ def _single_subject_ref_crop(img):
         return None
 
 
+def _pad_ref_aspect_v246(t, target=0.60):
+    """v2.246: 把收紧后的单人立绘补边到目标宽高比（默认 0.60 竖版）。
+
+    连通域收紧后正面立绘可能只剩 208x1088（宽高比 0.19）—— 窄条参考在 Ref2VA 里
+    会被压成细长条，脸部/服装细节全糊。这里**只补背景色**（取四角中位数，白棚设定
+    板就是纯白），不把旁边的胸像碎片带回画面，补到 0.60 竖版再编码。
+    """
+    try:
+        h, w = int(t.shape[1]), int(t.shape[2])
+        tw = int(round(h * float(target)))
+        if tw <= w:
+            return t
+        pad = tw - w
+        left = pad // 2
+        right = pad - left
+        try:
+            _c = torch.cat(
+                [t[:, :6, :6, :].reshape(-1, t.shape[-1]),
+                 t[:, :6, -6:, :].reshape(-1, t.shape[-1]),
+                 t[:, -6:, :6, :].reshape(-1, t.shape[-1]),
+                 t[:, -6:, -6:, :].reshape(-1, t.shape[-1])], dim=0)
+            _bg = _c.median(dim=0).values.view(1, 1, 1, -1).to(t.dtype)
+        except Exception:
+            _bg = torch.ones((1, 1, 1, int(t.shape[-1])), dtype=t.dtype)
+        _L = _bg.expand(t.shape[0], h, left, t.shape[-1]).contiguous()
+        _R = _bg.expand(t.shape[0], h, right, t.shape[-1]).contiguous()
+        out = torch.cat([_L, t, _R], dim=2)
+        print(f"[H3 Extender] v2.246 参考图补边: {w}x{h} -> {int(out.shape[2])}x{h} "
+              f"(目标宽高比 {float(target):.2f}, 背景色补边)", flush=True)
+        return out
+    except Exception:
+        return t
+
+
 def _bsai_sheet_crop_v378(img):
     """v14.378: 用确定性几何定位「角色设定拼版」的正面立绘（见 bsai_ref_sheet.py）。
 
@@ -4669,7 +4703,9 @@ def _bsai_sheet_crop_v378(img):
             _bx0, _by0, _bx1, _by1 = _pan["bust"]
             _parts.append(img[:, int(_by0):int(_by1), int(_bx0):int(_bx1), :])
         _fx0, _fy0, _fx1, _fy1 = _pan["front"]
-        _parts.append(img[:, int(_fy0):int(_fy1), int(_fx0):int(_fx1), :])
+        # v2.246: 收紧后的立绘补边到 0.60 竖版，避免 208x1088 窄条进 Ref2VA
+        _parts.append(_pad_ref_aspect_v246(
+            img[:, int(_fy0):int(_fy1), int(_fx0):int(_fx1), :]))
         print(f"[H3 Extender] v14.378 角色设定拼版: 认到 {_pan['views']} 具视图 -> "
               f"只取『正面立绘』x {_fx0}-{_fx1}({_fx1 - _fx0}x{_fy1 - _fy0})"
               f"{' + 胸像(锁脸)' if _pan.get('bust') else ''}; "
@@ -6713,7 +6749,7 @@ def _ff_oneshot_seam_geometry(trim_rows, thaw_rows=None):
     return n, strict, ramp, burn
 
 
-def _ff_oneshot_tc_clamp(v, strength=0.55, k=2.5, max_frac=0.25):
+def _ff_oneshot_tc_clamp(v, strength=0.55, k=2.5, max_frac=0.25, vote=None, lock_w=1.0):
     """v2.244 一镜到底段内「低频构图锁」（Temporal-LowFreq Lock）。
 
     切镜在 latent 上的特征：逐行低频（8x8 池化）帧间差出现孤立尖峰，而高频
@@ -6778,6 +6814,32 @@ def _ff_oneshot_tc_clamp(v, strength=0.55, k=2.5, max_frac=0.25):
         _thr = float(torch.topk(wf, _cap).values.min())
         wf = torch.where(wf >= _thr, wf, torch.zeros_like(wf))
         n_hit = int((wf > 0).to(torch.int32).sum())
+    # v2.246 行级投票锁: 同一个时间位置若在 ≥2 个去噪步里都被判为构图跳变, 说明
+    # 模型反复想在那几行换构图 —— 单步 0.55 的软夹打不过多步反复收敛(实测 clip1
+    # 2.46s / 6.12s / 8.96s 三处每步都在被夹, 成片仍然切)。投票达到门槛的行改成
+    # **满权重锁**(默认 1.0), 后面每一步都把它们按运动外推硬拉回同一条运镜上。
+    # vote 由调用方按"每个采样趟"新建, 趟与趟之间自动清零。
+    _locked_n = 0
+    if isinstance(vote, dict):
+        try:
+            vr = vote.get("rows")
+            if not isinstance(vr, list) or len(vr) != T:
+                vr = [0] * int(T)
+                vote["rows"] = vr
+            wf_l = wf.detach().to("cpu").tolist()
+            for _i in range(int(T)):
+                if wf_l[_i] > 0.0:
+                    vr[_i] += 1
+            _lk = [_i for _i in range(int(T)) if vr[_i] >= 2]
+            _cap2 = max(1, int(round(T * 0.45)))
+            if len(_lk) > _cap2:
+                _lk = _lk[:_cap2]
+            if _lk:
+                wf[torch.tensor(_lk, device=wf.device, dtype=torch.long)] = float(lock_w)
+                _locked_n = len(_lk)
+                vote["locked"] = _locked_n
+        except Exception:
+            _locked_n = 0
     prev_low = torch.cat([p[:, :, :1], p[:, :, :-1]], dim=2)
     prev2_low = torch.cat([p[:, :, :1], p[:, :, :1], p[:, :, :-2]], dim=2) if T >= 3 else prev_low
     # v2.245: 拉回目标由「邻帧平均」改成「运动外推」——平均会把正在进行的推轨按停,
@@ -9463,6 +9525,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
     # DIFFUSION_MODEL 前向入口打印"采样开始→前向"间隔(= process_conds/编码),
     # 前向返回后再打一次, 用来判定 1217s 花在 conds 还是首次前向(权重换页/op 编译).
     _ff_probe198 = {"t0": time.time(), "t1": None, "done": False}
+    _ff_vote246 = {}   # v2.246: 行级投票锁的跨步状态(每趟采样新建, 自动清零)
     def _ff_first_forward_probe198(executor, x, timestep, context, transformer_options, **kwargs):
         if _ff_probe198["t1"] is None:
             _ff_probe198["t1"] = time.time()
@@ -9510,20 +9573,34 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     _new = []
                     _hit = 0
                     _mx = 0.0
-                    for _el in out:
+                    _lk_n = 0
+                    for _ei, _el in enumerate(out):
                         if torch.is_tensor(_el) and _el.dim() == 5:
-                            _n0, _h0, _m0 = _ff_oneshot_tc_clamp(_el, _st, _kq)
+                            _vt = _ff_vote246.setdefault(_ei, {})
+                            _n0, _h0, _m0 = _ff_oneshot_tc_clamp(
+                                _el, _st, _kq, vote=_vt,
+                                lock_w=float(os.environ.get("BSAI_H3_OS_TC_LOCK_W", "1.0") or 1.0))
                             _new.append(_n0)
                             _hit += int(_h0)
                             _mx = max(_mx, float(_m0))
+                            _lk_n = max(_lk_n, int(_vt.get("locked", 0) or 0))
                         else:
                             _new.append(_el)
                     if _hit > 0:
                         out = _new if isinstance(out, list) else tuple(_new)
+                    if _lk_n > 0:
+                        print(f"[H3 Extender] v2.246 行级投票锁: {_lk_n} 行已在 ≥2 步被判跳变, "
+                              f"本步起满权重锁回同一条运镜", flush=True)
                 elif _st > 0.0:
-                    _n0, _hit, _mx = _ff_oneshot_tc_clamp(out, _st, _kq)
+                    _vt = _ff_vote246.setdefault(0, {})
+                    _n0, _hit, _mx = _ff_oneshot_tc_clamp(
+                        out, _st, _kq, vote=_vt,
+                        lock_w=float(os.environ.get("BSAI_H3_OS_TC_LOCK_W", "1.0") or 1.0))
                     if _hit > 0:
                         out = _n0
+                    if int(_vt.get("locked", 0) or 0) > 0:
+                        print(f"[H3 Extender] v2.246 行级投票锁: {_vt['locked']} 行已在 ≥2 步被判跳变, "
+                              f"本步起满权重锁回同一条运镜", flush=True)
                 if _hit > 0:
                     _tc["calls"] = int(_tc.get("calls", 0)) + 1
                     _tc["hits"] = int(_tc.get("hits", 0)) + int(_hit)
@@ -25219,6 +25296,20 @@ class BSAIH3FilmFactory:
                 print(f"[H3 Extender] v14.289 一镜到底 clip[{i}] 注入规则全文 "
                       f"(len={len(_os_rule)}): {_os_rule}")
             print(f"[H3 Extender] clip[{i}] effective_prompt: '{effective_prompt[:120]}'")
+            # v2.246: 把**真正送进文本编码器的整段文本**落盘一份, 用于核对段内是否还残留
+            # 分拍结构(实测 clip1 三处硬切落在 2.46s / 6.12s / 8.96s, 正好压在
+            # 0-3/3-6/6-9/9-12 的拍点上 —— 只要拍点还在文本里, 模型就会把它当切点)。
+            if one_shot_enabled:
+                try:
+                    _dbg_dir = os.path.join(folder_paths.base_path, "user")
+                    with open(os.path.join(_dbg_dir, f"bsai_oneshot_prompt_clip{i}.txt"),
+                              "w", encoding="utf-8") as _pf:
+                        _pf.write(str(effective_prompt))
+                    print(f"[H3 Extender] v2.246 一镜到底 clip[{i}]: 送入文本编码器全文已落盘 "
+                          f"user/bsai_oneshot_prompt_clip{i}.txt (len={len(str(effective_prompt))})",
+                          flush=True)
+                except Exception as _dbe:
+                    print(f"[H3 Extender] v2.246 提示词落盘失败(忽略): {_dbe}")
             # v1.21: 多 CLIP 连续渲染时，上一 CLIP 的 H3 主模型（~20GB）仍驻留显存，
             # 会挤占本 CLIP 的 TE 文本编码空间导致 OOM——先卸载全部模型释放显存。
             # v1.23: unload_all_models 走 detach 分支不释放 dynamic 显存（OOM 根因），

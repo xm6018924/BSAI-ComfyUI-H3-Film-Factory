@@ -15,9 +15,13 @@ v14.269 起的 `_split_sheet_subjects` 在这张板上失效（特写与正面�
   1. 背景色 = 边框像素中位数；前景 = 与背景差异 > 0.10 的像素。
   2. 按"近空列(gutter)"切段。
   3. 全身立绘 = 高度覆盖 ≥ 0.80H 且 宽度 ≤ 0.30W 的窄高段；要求 ≥ 2 段（设定板特征）。
-  4. 宽段(宽度 > 0.30W) 里靠右的一段固定为**正面立绘**：以窄高段宽度中位数为窗宽，
-     贴着宽段右缘开窗 —— 因为特写永远在最左边，正面立绘紧贴在特写右侧。
-  5. 宽段剩下的左边部分 = 胸像(锁脸参考)。
+  4. **正面立绘 = 最左侧那条窄高段**（v2.246）。旧版假设"特写与正面立绘挨在一
+     起、属于同一个宽段"，于是贴着宽段右缘开窗取正面 —— 实测 fails：胸像宽 682px
+     自成一宽段，窗宽取窄段中位 267px，开出来的窗 (415,682) 整块落在胸像右半边，
+     喂给 Ref2VA 的"正面立绘"其实是一张**半张脸的竖条裁片**(267x1088)，模型拿不到
+     完整身份与服装，只能自己编 —— 表现为段内乱换场景/换人。设定板的标准排布是
+     胸像在最左、全身正面立绘紧随其后，所以直接取最左窄高段即可。
+  5. 窄高段左侧若还有宽段，才登记为胸像(锁脸参考，v2.242 默认不编码)。
 
 场景图/产品图/双人实拍不会同时满足"≥2 条等高窄段 + 1 条宽段"，因此原样返回。
 """
@@ -94,23 +98,46 @@ def locate_sheet_panels(img):
     if med_w < 24:
         return None
 
-    front, bust = None, None
-    for wseg in wide:
-        x0, x1 = wseg["x0"], wseg["x1"]
-        if x1 - x0 < med_w * 1.4:
-            continue
-        c1 = x1
-        c0 = max(x0, c1 - med_w)
-        # 窗内必须有足够前景, 否则不是人形
-        if mask[:, c0:c1].mean() < 0.08:
-            continue
-        front = (c0, wseg["y0"], c1, wseg["y1"])
-        if c0 - x0 >= med_w * 0.8:              # 左边还剩一大块 = 胸像
-            bust = (x0, wseg["y0"], c0, wseg["y1"])
-        break
-    if front is None:                           # 兜底: 最左侧窄高段
-        s = min(tall, key=lambda q: q["x0"])
+    # v2.246: 正面立绘 = 最左侧窄高段（设定板排布：胸像 → 正面 → 侧面 → 背面）。
+    # 旧版"贴宽段右缘开窗"在这类板上取到的是胸像右半边(半张脸竖条)，必须废弃。
+    cand = sorted(tall, key=lambda q: q["x0"])
+    front = None
+    for s in cand:
+        _w, _h = s["x1"] - s["x0"], max(1, s["y1"] - s["y0"])
+        if 0.15 <= (_w / float(_h)) <= 0.85:      # 全身立绘的合理宽高比
+            front = (s["x0"], s["y0"], s["x1"], s["y1"])
+            break
+    if front is None:                             # 兜底: 最左侧窄高段
+        s = cand[0]
         front = (s["x0"], s["y0"], s["x1"], s["y1"])
-    n_views = len(tall) + (1 if bust is not None else 0)
+    # v2.246: 连列段会带上旁边胸像伸过来的手臂/衣角(实测裁片左下角多出一截带条纹的
+    # 肩膀) —— 那一块会被 Ref2VA 当成"第二具人形"。这里用连通域把正面立绘收紧到
+    # 单一个人形连通块。
+    try:
+        _n, _lab, _stats, _ = cv2.connectedComponentsWithStats(
+            mask.astype(np.uint8), connectivity=8)
+        _best, _best_area = None, -1
+        for _k in range(1, _n):
+            _x, _y, _w, _h, _area = (int(_stats[_k][0]), int(_stats[_k][1]),
+                                     int(_stats[_k][2]), int(_stats[_k][3]),
+                                     int(_stats[_k][4]))
+            if _h / float(H) < TALL_MIN:
+                continue
+            if _x + _w <= front[0] - 8 or _x >= front[2] + 8:
+                continue                              # 不落在正面立绘框里
+            if _area > _best_area:
+                _best, _best_area = (_x, _y, _x + _w, _y + _h), _area
+        if _best is not None and (_best[2] - _best[0]) >= 24:
+            front = (max(_best[0], front[0]), max(_best[1], front[1]),
+                     min(_best[2], front[2]), min(_best[3], front[3]))
+    except Exception:
+        pass
+    bust = None
+    left_wide = [s for s in wide if s["x1"] <= front[0] + 8]
+    if left_wide:
+        ws = max(left_wide, key=lambda q: q["x1"] - q["x0"])
+        if ws["x1"] - ws["x0"] >= med_w * 0.8:
+            bust = (ws["x0"], ws["y0"], min(ws["x1"], front[0]), ws["y1"])
+    n_views = len(segs)
     return {"front": front, "bust": bust, "views": n_views,
             "boxes": [(s["x0"], s["y0"], s["x1"], s["y1"]) for s in segs]}
