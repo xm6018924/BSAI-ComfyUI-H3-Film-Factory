@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -2942,6 +2942,13 @@ def _decode_clip_to_av(owner, clip_index, vae, audio_vae, fps):
         video = video[:_of_cap]
         print(f"[H3 Extender] v2.221 clip={i + 1} 尾部截断 {_cut_tail} 帧网格补齐帧 "
               f"(成片 {_of_cap} 帧, trim {trim})", flush=True)
+        # v2.252: 记下本段成片尾部丢弃的帧数 —— 下一段段头锚点必须**对齐本段成片末帧**,
+        # 不能取本段渲染 latent 的最后几行(那几行是这 12 帧被丢弃的网格补齐帧)。
+        try:
+            _FF_SEAM_CACHE["tail_drop"] = int(_cut_tail)
+            _FF_SEAM_CACHE["tail_drop_clip"] = int(i)
+        except Exception:
+            pass
     if video.shape[0] == 0:
         return None, None
     images = video.movedim(1, -1).float().cpu().contiguous()  # [T,H,W,C]
@@ -26174,6 +26181,30 @@ class BSAIH3FilmFactory:
                             # 二采 kf 替换侧再自行取尾帧, 这里不裁时间维。
                             try:
                                 _tv = _tail_v.detach()
+                                # v2.252 (2026-12-24 段间切镜根治): 锚点对齐「上一段成片末帧」。
+                                # 上一段渲染 362 帧里, 尾部 12 帧网格补齐帧在导出时被丢弃 ——
+                                # 而那 12 帧(0.5s)恰恰是模型已经"收镜/拉开"的一段。旧写法取
+                                # latent 最后 _n_head 行(=渲染末 57.8 帧), 锚点尾端落在上段**看
+                                # 不到的** 0.5s 上; 裁切线只裁 56 帧, 成片首帧就等于那 0.5s 之后
+                                # 的画面 → 用户看到"段2 一开场就是一个新构图"(实测 clip2 末帧
+                                # 近景 vs clip3 首帧全景走入门厅, 构图相关 0.058)。
+                                # 修法: 缓存前把上一段被丢弃的尾帧整段切掉, 让锚点尾行 == 上段
+                                # 成片末帧, 本段第一帧严格是"上段末帧的下一秒"。
+                                _td_frames, _td_rows = 0, 0
+                                try:
+                                    if int(_FF_SEAM_CACHE.get("tail_drop_clip", -999)) == int(i) - 1:
+                                        _td_frames = int(_FF_SEAM_CACHE.get("tail_drop", 0) or 0)
+                                except Exception:
+                                    _td_frames = 0
+                                if _td_frames > 0:
+                                    _td_rows = int(round(_td_frames / 3.4))
+                                    if _td_rows > 0 and int(_tv.shape[2]) > int(_td_rows) + 1:
+                                        _tv = _tv[:, :, :-int(_td_rows)].contiguous()
+                                        print(f"[H3 Extender] v2.252 段头锚点对齐成片末帧: 上一段尾 "
+                                              f"{_td_frames} 帧网格补齐帧(≈{_td_rows} 行)已从锚点切掉 "
+                                              f"(锚点尾行 = 上段成片末帧)", flush=True)
+                                    else:
+                                        _td_rows = 0
                                 _FF_SEAM_CACHE["prev_video"] = _tv.to("cpu").half().contiguous()
                                 _FF_SEAM_CACHE["at_clip"] = int(i)
                                 print(f"[H3 Extender] v2.160 prev_video 已缓存 shape={tuple(_tv.shape)} clip={i}", flush=True)
