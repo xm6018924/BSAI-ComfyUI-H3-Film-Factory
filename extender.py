@@ -253,14 +253,19 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
 # 帧间差的孤立尖峰；本机制在**每个去噪步**把越界行朝 (前帧+后帧)/2 夹回，
 # 让采样轨迹自己走成连续运镜 —— 既不重采样(M1)，也不时间分块(M2)。
-# 强度 BSAI_H3_OS_TC_CLAMP(默认 0.35, 0=关)，阈值 BSAI_H3_OS_TC_K(默认 4.0 倍中位)。
-_FF_OS_TC = {"on": False, "strength": 0.55, "k": 2.5, "calls": 0, "hits": 0}
+# 强度 BSAI_H3_OS_TC_CLAMP(默认 0=关)，阈值 BSAI_H3_OS_TC_K(默认 4.0 倍中位)。
+# v2.248 (2026-12-24): 段内行级改写**默认停用**。实测 clip 1798083201 的
+# 5.0–6.3s 成片出现双影 + 织物状织纹 + 色块模糊：夹回/满权重锁会把连续十几行
+# latent 的低频场换成「8x8 池化 + 三线性上采样 + 运动外推」的合成场，被满权重
+# 锁住的行每个去噪步都被改写、再没被模型自己重绘过。画质代价 > 换来的"不切镜"，
+# 默认 0；改成只跑探测日志，机制要开需显式给 CLAMP 与 LOCK_W 两个正数。
+_FF_OS_TC = {"on": False, "strength": 0.0, "k": 2.5, "lock_w": 0.0, "calls": 0, "hits": 0}
 # 逐档核对后修正 TaoMate HD 档的 `tiled_refine = _CHUNKED_DENOISE_ON`
 # (默认环境变量下等于关掉空间分块, 与 v14.306 口径相反)。直播带货(全自动)
 # 与一镜到底·2K双采保持 global 全上下文: 这两档的 global 是为规避空间分块
@@ -9565,11 +9570,12 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
         try:
             _tc = globals().get("_FF_OS_TC")
             if _tc and _tc.get("on"):
-                _st = float(os.environ.get("BSAI_H3_OS_TC_CLAMP", "") or _tc.get("strength", 0.55))
+                _st = float(os.environ.get("BSAI_H3_OS_TC_CLAMP", "") or _tc.get("strength", 0.0))
                 _kq = float(os.environ.get("BSAI_H3_OS_TC_K", "") or _tc.get("k", 2.5))
+                _lkw = float(os.environ.get("BSAI_H3_OS_TC_LOCK_W", "") or _tc.get("lock_w", 0.0))
                 _hit = 0
                 _mx = 0.0
-                if _st > 0.0 and isinstance(out, (list, tuple)):
+                if _st > 0.0 and _lkw > 0.0 and isinstance(out, (list, tuple)):
                     _new = []
                     _hit = 0
                     _mx = 0.0
@@ -9578,8 +9584,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                         if torch.is_tensor(_el) and _el.dim() == 5:
                             _vt = _ff_vote246.setdefault(_ei, {})
                             _n0, _h0, _m0 = _ff_oneshot_tc_clamp(
-                                _el, _st, _kq, vote=_vt,
-                                lock_w=float(os.environ.get("BSAI_H3_OS_TC_LOCK_W", "1.0") or 1.0))
+                                _el, _st, _kq, vote=_vt, lock_w=_lkw)
                             _new.append(_n0)
                             _hit += int(_h0)
                             _mx = max(_mx, float(_m0))
@@ -9591,16 +9596,38 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     if _lk_n > 0:
                         print(f"[H3 Extender] v2.246 行级投票锁: {_lk_n} 行已在 ≥2 步被判跳变, "
                               f"本步起满权重锁回同一条运镜", flush=True)
-                elif _st > 0.0:
+                elif _st > 0.0 and _lkw > 0.0:
                     _vt = _ff_vote246.setdefault(0, {})
                     _n0, _hit, _mx = _ff_oneshot_tc_clamp(
-                        out, _st, _kq, vote=_vt,
-                        lock_w=float(os.environ.get("BSAI_H3_OS_TC_LOCK_W", "1.0") or 1.0))
+                        out, _st, _kq, vote=_vt, lock_w=_lkw)
                     if _hit > 0:
                         out = _n0
                     if int(_vt.get("locked", 0) or 0) > 0:
                         print(f"[H3 Extender] v2.246 行级投票锁: {_vt['locked']} 行已在 ≥2 步被判跳变, "
                               f"本步起满权重锁回同一条运镜", flush=True)
+                elif _st <= 0.0 or _lkw <= 0.0:
+                    # v2.248: 段内行级改写默认停用，只做诊断不改 latent。
+                    # 实测 clip 1798083201 5.0–6.3s 成片出现双影+织物状织纹+色块模糊：
+                    # 段内夹回/满权重投票锁会把连续十几行 latent 的**低频场**换成
+                    # 「8x8 池化 + 三线性上采样 + 运动外推」的合成场，满权重锁的行
+                    # 每个去噪步都被改写、再也没被模型自己重绘过；VAE 解码后就是
+                    # 网格状织纹 + 两三个时刻叠一层。画质代价远大于它换来的"不切镜"，
+                    # 所以默认关闭（BSAI_H3_OS_TC_CLAMP=0 / _LOCK_W=0），只留探测日志。
+                    try:
+                        _els = out if isinstance(out, (list, tuple)) else [out]
+                        _ph = 0
+                        _pm = 0.0
+                        for _el in _els:
+                            if torch.is_tensor(_el) and _el.dim() == 5:
+                                _, _h1, _m1 = _ff_oneshot_tc_clamp(
+                                    _el, 1e-9, _kq, vote=None, lock_w=0.0)
+                                _ph += int(_h1)
+                                _pm = max(_pm, float(_m1))
+                        if _ph > 0:
+                            print(f"[H3 Extender] v2.248 段内跳变探测(仅诊断, 不改写 latent): "
+                                  f"{_ph} 行 构图掉幅 {_pm:.2f}", flush=True)
+                    except Exception:
+                        pass
                 if _hit > 0:
                     _tc["calls"] = int(_tc.get("calls", 0)) + 1
                     _tc["hits"] = int(_tc.get("hits", 0)) + int(_hit)
@@ -15112,13 +15139,13 @@ def _one_shot_size_rule(locked_size=None, prev_end=None, cur_start=None,
         )
     text = (
         "\n[景别连续] 景别自始至终只随摄影机连续的推移与升降而连续变化，"
-        "本段末帧的取景范围与下一段首帧的取景范围完全一致，"
+        "画幅边框与主体的相对关系一路连续、中间没有重新构图，"
         "主体在画幅中的大小全程连续演进，画面里的景别始终平缓渐进。"
     )
     mismatch = bool(prev_end and cur_start and cur_start != prev_end)
     if mismatch:
         text += (
-            "\n[景别衔接] 本段起幅时保持上一段末帧的{0}取景范围，"
+            "\n[景别衔接] 本段起幅保持上一段交出的{0}取景范围，"
             "摄影机以连续的后退或推近逐帧把取景范围过渡到本段的{1}，"
             "过渡过程平滑连续，画面里的景别始终平缓渐进。".format(prev_end, cur_start)
         )
