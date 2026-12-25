@@ -1014,26 +1014,34 @@ def apply(
             _sc_hd = 0.0
             _h_hd = _w_hd = 0
             _tok_est = 0
-            # v2.263：满幅放不下时**优先切窗**（教程 Crop/Merge Motion Window），
-            # 只有连最小窗（22 行）都超过安全线，才退而降低采样网格倍率。
+            # v2.263 修正（2026-12-26 01:50 真机日志实证）：
+            # 判据必须是「能否切出一个 ≥22 行的窗」，不能是「整段 87 行能否塞进安全线」。
+            # 旧写法拿 87×2040=177,480 去比 115,000，永远不成立 → 直接抛
+            # "HD 坍缩无可行采样网格"，后面的窗口化代码一次都没被执行过，等于白写。
+            # 满幅放不下时**优先切窗**（教程 Crop/Merge Motion Window），
+            # 只有连最小窗（22 行）都超安全线，才降采样网格倍率。
             _cell_full = max(1, (_hw_for(float(_sp))[0] // 2) * (_hw_for(float(_sp))[1] // 2))
             _cands = [float(_sp)]
-            if 22 * _cell_full > _safe_tok:
+            if (_safe_tok // max(1, _cell_full)) < 22:
                 _cands += [1.55, 1.5, 1.45, 1.4, 1.35]
             for _s in _cands:
                 if _s <= 1.0:
                     continue
                 _h2, _w2 = _hw_for(_s)
-                _tk = int(_rows_n * max(1, _h2 // 2) * max(1, _w2 // 2))
-                if _tk > _safe_tok:
+                _cell_c = max(1, (_h2 // 2) * (_w2 // 2))
+                _rows_win = min(_rows_n, _safe_tok // max(1, _cell_c))
+                # 窗行数还要能对齐 DiT 的 (T-2)%5==0（22 行已满足），少于 22 行没意义
+                if _rows_win < 22:
                     continue
-                _sc_hd, _h_hd, _w_hd, _tok_est = float(_s), _h2, _w2, _tk
+                _sc_hd, _h_hd, _w_hd = float(_s), _h2, _w2
+                _tok_est = _rows_win * _cell_c
                 break
             if _sc_hd <= 0.0:
                 raise RuntimeError(f"HD 坍缩无可行采样网格（rows={_rows_n}）")
             _asp_err = abs((_w_hd / _h_hd) - (_src_w / _src_h)) / (_src_w / _src_h)
             _log(f"HD 坍缩采样网格: {_sc_hd:g}x → latent {_h_hd}×{_w_hd}"
-                 f"（约 {_tok_est} tokens，安全线 {_safe_tok}；宽高比偏差 {_asp_err*100:.2f}%）")
+                 f"（每窗约 {_tok_est} tokens ≤ 安全线 {_safe_tok}；"
+                 f"宽高比偏差 {_asp_err*100:.2f}%）")
 
             _uh = _args(pack.MiniMaxH3TemporalUpscaler.execute(
                 samples=_col,
@@ -1058,7 +1066,10 @@ def apply(
             # 只要能把窗口夹进安全线，就沿用 Pass-2 已经实证的低显存线 8GB；
             # 只有连最小窗（22 行）都夹不住，才用 13.5GB 那条单遍线。
             _cell_hd = max(1, (int(_uv.shape[3]) // 2) * (int(_uv.shape[4]) // 2))
-            if _tok_hd <= _safe_tok or 22 * _cell_hd <= _safe_tok:
+            _rows_uv = int(_uv.shape[2])
+            _rows_win_hd = min(_rows_uv, _safe_tok // max(1, _cell_hd))
+            _tok_win = max(0, _rows_win_hd * _cell_hd)
+            if _tok_hd <= _safe_tok or _rows_win_hd >= 22:
                 _min_hd = float(cfg.get("hd_collapse_min_free_reduced_gb") or 8.0)
             else:
                 _min_hd = float(cfg.get("hd_collapse_min_free_gb") or 13.5)
@@ -1087,16 +1098,20 @@ def apply(
                 # 让位把**主模型**一起卸了（释放量远超两个放大器）→ 采样时还要
                 # 把 12GB 主模型重新装回来，峰值一点没降，只是换个地方 abort。
                 # 这种情况按「不可行」处理，走安全档，不拿进程赌。
-                if _free_before > 0 and (_free_hd - _free_before) > 6.0:
+                if _free_before > 0 and (_free_hd - _free_before) > 9.0:
                     _log(f"⚠️ HD 坍缩让位卸掉了主模型（+{_free_hd - _free_before:.2f}GB），"
                          f"峰值不可控 → 按不可行处理")
                     _free_hd = -1.0
             except Exception as _me1:
                 _log(f"⚠️ HD 坍缩让位失败(忽略): {type(_me1).__name__}: {_me1}")
-            _log(f"HD 坍缩预算: free={_free_hd:.2f}GB tokens≈{_tok_hd}"
+            # 峰值判据（v2.263 修正）：走窗口化时真正的峰值是「每窗 tokens」，
+            # 拿整段 177,480 去比 cap 会把本来跑得动的窗口化直接否掉。
+            _peak_tok = _tok_win if _rows_win_hd < _rows_uv else _tok_hd
+            _log(f"HD 坍缩预算: free={_free_hd:.2f}GB 峰值tokens≈{_peak_tok}"
+                 f"（整段 {_tok_hd}；窗 {_rows_win_hd} 行/段 {_rows_uv} 行）"
                  f"（安全线 free>={_min_hd:g}GB 且 tokens<={_cap_hd}）")
-            if _free_hd < _min_hd or _tok_hd > _cap_hd:
-                _log(f"⚠️ HD 坍缩不可行（free={_free_hd:.2f}GB, tokens≈{_tok_hd} > {_cap_hd}）"
+            if _free_hd < _min_hd or _peak_tok > _cap_hd:
+                _log(f"⚠️ HD 坍缩不可行（free={_free_hd:.2f}GB, 峰值tokens≈{_peak_tok} > {_cap_hd}）"
                      f"→ 不冒险采样，退回本档原安全档")
             else:
                 _prot_d = int(cfg.get("pass3_protect_tokens") or 0) or 15
