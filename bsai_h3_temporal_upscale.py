@@ -872,6 +872,9 @@ def apply(
     _mask_pre = None
     if isinstance(dil, dict):
         _mask_pre = dil.get("noise_mask")
+    # v2.258: 留一份 0.5MP 网格引用 —— 1088p 全幅放不下时，改在原始网格上重绘再放大
+    # （时间/空间坐标都不变，几何零风险；dil 后面是重新赋值不是就地修改，引用即可）
+    _dil_pre3 = dil if (_sp > 1.0 and isinstance(dil, dict)) else None
     if _sp > 1.0:
         try:
             _r3 = _args(
@@ -945,115 +948,122 @@ def apply(
             else:
                 _prot3 = 0
 
-            # ---- Pass-3b-1 (v2.256): **全幅**标量重绘（官方 02 口径）
-            # 为什么必须全幅：RefVSR 把 0.5MP latent 拉到 2.0x 时是"画"细节，静态区/
-            # 背景/近景皮肤都会留下蜡感纹理；只重绘运动窗口时，静态镜头（近景特写）
-            # 一点都修不到。全幅 + σ0.65 起 2 步，等于让 DiT 在这张 1088p latent 上按
-            # 自己的先验重画一遍，只把段头锁行（token 0..prot）原样保留，段间锚点不动。
-            if str(cfg.get("pass3_scope") or "full").strip().lower().startswith("full") and _vd3 is not None:
+            def _polish_full(_lat, _prot, _tag=""):
+                """全幅 σ 重绘：mask 全 1，仅段头 _prot 行置 0（硬锁锚点，不重绘接缝）。"""
+                import torch as _t
+                _nt = getattr(pack, "NestedTensor", None)
+                if _nt is None:
+                    from comfy.nested_tensor import NestedTensor as _nt  # type: ignore
+                _v, _a = _split_av(_lat)
+                if _v is None:
+                    return None
+                _mk_v = _t.ones(
+                    (int(_v.shape[0]), 1, int(_v.shape[2]), int(_v.shape[3]), int(_v.shape[4])),
+                    device=_v.device, dtype=_v.dtype,
+                )
+                if _prot > 0:
+                    _mk_v[:, :, :_prot] = 0
+                if _a is not None:
+                    _mk_a = _t.zeros_like(_a)
+                else:
+                    _mk_a = _t.zeros(
+                        (int(_v.shape[0]), 1, int(_v.shape[2]), 1, 1),
+                        device=_v.device, dtype=_v.dtype,
+                    )
+                _d = dict(_lat) if isinstance(_lat, dict) else {"samples": _lat}
+                _d["noise_mask"] = _nt((_mk_v, _mk_a))
+                _sr = pack.MiniMaxH3UpscaleSchedule.execute(
+                    model=model, samples=_d, scheduler=_p3,
+                    total_steps=12, inject=0.42, skip_if_unmasked=True,
+                )
+                _sg = _args(_sr)[0] if _args(_sr) else None
+                if _sg is None or int(getattr(_sg, "numel", lambda: 0)()) < 2:
+                    _log(f"⚠️ Pass-3 调度为空（{_p3}），跳过标量重绘{_tag}")
+                    return None
                 try:
-                    import torch  # 本模块是懒加载, 模块级没有 torch（v2.256 首跑 NameError 的根因）
-                    _nt3 = getattr(pack, "NestedTensor", None)
-                    if _nt3 is None:
-                        from comfy.nested_tensor import NestedTensor as _nt3  # type: ignore
-                    _base_mask = dil.get("noise_mask") if isinstance(dil, dict) else None
-                    _ma3 = None
-                    _headw3 = None
-                    if _base_mask is not None and getattr(_base_mask, "is_nested", False):
-                        _bmv3, _bma3 = _base_mask.unbind()
-                        _headw3 = _bmv3[:, :, :_prot3].clone()
-                        _ma3 = _bma3
-                    if _ma3 is None and _ad3 is not None:
-                        _ma3 = torch.zeros_like(_ad3)
-                    if _ma3 is None:
-                        _ma3 = torch.zeros(
-                            (int(_vd3.shape[0]), 1, int(_vd3.shape[2]), 1, 1),
-                            device=_vd3.device, dtype=_vd3.dtype,
+                    _out = sample_fn(_d, _cond_p2, _sg, int(seed) + 131)
+                except Exception as _ea:
+                    if (not _neg_guides) or _cond_p2 is cond_d:
+                        raise
+                    _log(f"⚠️ 带声音锚的 Pass-3 采样失败({type(_ea).__name__})，"
+                         f"改用去锚 conditioning 重试{_tag}")
+                    _out = sample_fn(_d, cond_d, _sg, int(seed) + 131)
+                _r = dict(_d)
+                _r["samples"] = _out.get("samples", _out) if isinstance(_out, dict) else _out
+                _r.pop("noise_mask", None)
+                return _r
+
+            # ---- Pass-3b-1 (v2.256 / v2.258): 1088p **全幅**标量重绘（官方 02 口径）
+            # 为什么必须全幅：RefVSR 把 0.5MP latent 拉到 2.0x 是"画"细节，静态区/背景/
+            # 近景皮肤都会留蜡感；只重绘运动窗口时，静态镜头一点都修不到。
+            # ⚠ v2.258 真机教训（23:07:03）：24GB 卡上 1088p 全幅 ~105K tokens 挤爆时是
+            # **进程 abort（Fatal Python error: Aborted）**，不是可捕获异常 —— "先试再回退"
+            # 会把整台 ComfyUI 带走。所以改成：先让位 + 量 free，够 9GB 才动手。
+            if str(cfg.get("pass3_scope") or "full").strip().lower().startswith("full"):
+                _free3gb = -1.0
+                try:
+                    import gc as _gc0
+                    import comfy.model_management as _mm0
+                    _dev3 = _vd3.device if _vd3 is not None else "cuda"
+                    _gc0.collect()
+                    _mm0.soft_empty_cache()
+                    _mm0.free_memory(12 * 1024 ** 3, _dev3)
+                    _mm0.soft_empty_cache()
+                    _free3gb = float(_mm0.get_free_memory(_dev3)) / (1024 ** 3)
+                except Exception as _me:
+                    _log(f"⚠️ Pass-3 让位失败(忽略): {type(_me).__name__}: {_me}")
+                _tok3 = 0
+                if _vd3 is not None:
+                    _tok3 = (int(_vd3.shape[0]) * int(_vd3.shape[2])
+                             * max(1, int(_vd3.shape[3]) // 2) * max(1, int(_vd3.shape[4]) // 2))
+                _log(f"Pass-3 全幅预算: free={_free3gb:.2f}GB tokens≈{_tok3}（安全线 9GB）")
+                if _free3gb < 9.0:
+                    _log(f"⚠️ 让位后 free={_free3gb:.2f}GB < 9GB → 不冒险在全幅 1088p 上采样（会 abort 进程）")
+                else:
+                    try:
+                        _r3f = _polish_full(dil, _prot3)
+                        if _r3f is not None:
+                            dil = _r3f
+                            _done3 = True
+                            _log(f"Pass-3 全幅标量重绘完成: {_p3}"
+                                 f"({int(cfg.get('pass3_steps') or 0)} 步) @ {_sp}x 全幅 "
+                                 f"latent={tuple(_vd3.shape)}（段头 {_prot3} 行保持原样）")
+                    except Exception as e:
+                        if type(e).__name__ == "OutOfMemoryError":
+                            _log(f"⚠️ Pass-3 全幅重绘显存不足（{_sp}x 全幅）")
+                        else:
+                            LOG.exception("[Temporal4x] Pass-3 全幅重绘失败")
+                            _log(f"⚠️ Pass-3 全幅重绘失败: {type(e).__name__}: {e}")
+
+            # ---- Pass-3b-1b (v2.258): **0.5MP 前置重绘 + 重新放大**（全幅放不下时的安全档）
+            # 几何零变化：仍在一采 0.5MP 网格上重绘（时间/空间坐标都不动），再交给同一个
+            # 空间放大器。代价是放大器自己的蜡感只能压住一部分，但不会 abort、不会留缝。
+            if (not _done3) and _dil_pre3 is not None and _sp > 1.0:
+                try:
+                    _r3p = _polish_full(_dil_pre3, _prot3, "（0.5MP 前置）")
+                    if _r3p is not None:
+                        _r3p2 = _args(
+                            pack.MiniMaxH3TemporalUpscaler.execute(
+                                samples=_r3p,
+                                conditioning=cond_d,
+                                checkpoint=cfg["checkpoint"],
+                                motion_mode="off (spatial only)",
+                                spatial_scale=_sp,
+                                spatial_checkpoint=cfg["spatial_checkpoint"],
+                                latent_sharpen=float(cfg["latent_sharpen"] or 0.0),
+                            )
                         )
-                    _mv3 = torch.ones(
-                        (int(_vd3.shape[0]), 1, int(_vd3.shape[2]), int(_vd3.shape[3]), int(_vd3.shape[4])),
-                        device=_vd3.device, dtype=_vd3.dtype,
-                    )
-                    # 段头锁行**硬锁**：一支都不重绘（保留 Pass-2 交出来的锚点状态）。
-                    # 注意不能照抄原 mask 的头权重 —— full_span 段原 mask 全 1, 照抄等于不保护。
-                    if _prot3 > 0:
-                        _mv3[:, :, :_prot3] = 0
-                    _full3 = dict(dil) if isinstance(dil, dict) else {"samples": dil}
-                    _full3["noise_mask"] = _nt3((_mv3, _ma3))
-                    _sig3_res = pack.MiniMaxH3UpscaleSchedule.execute(
-                        model=model,
-                        samples=_full3,
-                        scheduler=_p3,
-                        total_steps=12,
-                        inject=0.42,
-                        skip_if_unmasked=True,
-                    )
-                    _sig3 = _args(_sig3_res)[0] if _args(_sig3_res) else None
-                    if _sig3 is None or int(getattr(_sig3, "numel", lambda: 0)()) < 2:
-                        _log(f"⚠️ Pass-3 调度为空（{_p3}），跳过标量重绘")
-                    else:
-                        def _run3(_cd3):
-                            try:
-                                return sample_fn(_full3, _cond_p2, _sig3, int(seed) + 131)
-                            except Exception as _e_anchor3:
-                                if (not _neg_guides) or _cond_p2 is _cd3:
-                                    raise
-                                _log(f"⚠️ 带声音锚的 Pass-3 采样失败({type(_e_anchor3).__name__})，"
-                                     f"改用去锚 conditioning 重试")
-                                return sample_fn(_full3, _cd3, _sig3, int(seed) + 131)
-
-                        # v2.257: 全幅 1088p 采样前的显存整理 —— 空间放大器(RefVSR 1.3GB)
-                        # 刚用完仍驻留, 不清掉它 105K tokens 全幅必 OOM（23:07 实测 1.8s 就炸）。
-                        try:
-                            import gc as _gc
-                            import comfy.model_management as _mm
-                            _gc.collect()
-                            _mm.soft_empty_cache()
-                            _mm.free_memory(6 * 1024 ** 3, _vd3.device)
-                            _mm.soft_empty_cache()
-                            try:
-                                _free3 = float(_mm.get_free_memory(_vd3.device)) / (1024 ** 3)
-                            except Exception:
-                                _free3 = -1.0
-                            _log(f"Pass-3 全幅采样前显存整理: free={_free3:.2f}GB")
-                        except Exception as _mem_err:
-                            _log(f"⚠️ Pass-3 显存整理失败(忽略): {type(_mem_err).__name__}: {_mem_err}")
-
-                        _s3 = None
-                        for _att3 in (1, 2):
-                            try:
-                                _s3 = _run3(cond_d)
-                                break
-                            except Exception as _e3:
-                                if type(_e3).__name__ == "OutOfMemoryError" and _att3 == 1:
-                                    _log("⚠️ Pass-3 全幅采样 OOM，清缓存/强制让位后重试一次")
-                                    try:
-                                        import gc as _gc2
-                                        import comfy.model_management as _mm2
-                                        _gc2.collect()
-                                        _mm2.soft_empty_cache()
-                                        _mm2.free_memory(10 * 1024 ** 3, _vd3.device)
-                                        _mm2.soft_empty_cache()
-                                    except Exception:
-                                        pass
-                                    continue
-                                raise
-                        _nr3 = dict(_full3)
-                        _nr3["samples"] = _s3.get("samples", _s3) if isinstance(_s3, dict) else _s3
-                        _nr3.pop("noise_mask", None)
-                        dil = _nr3
-                        _done3 = True
-                        _log(f"Pass-3 全幅标量重绘完成: {_p3}"
-                             f"({int(cfg.get('pass3_steps') or 0)} 步) @ {_sp}x 全幅 "
-                             f"latent={tuple(_vd3.shape)}（段头 {_prot3} 行保持原样）")
+                        if _r3p2 and _r3p2[0] is not None:
+                            dil = _r3p2[0]
+                            _done3 = True
+                            _log(f"Pass-3 0.5MP 前置重绘 + 重新放大完成: {_p3}"
+                                 f"({int(cfg.get('pass3_steps') or 0)} 步) @ {_sp}x（安全档，几何不变）")
+                        else:
+                            _log("⚠️ Pass-3 0.5MP 前置重绘后重新放大未返回 latent")
                 except Exception as e:
-                    if type(e).__name__ == "OutOfMemoryError":
-                        _log(f"⚠️ Pass-3 全幅重绘显存不足（{_sp}x 全幅），改走窗口重绘")
-                    else:
-                        LOG.exception("[Temporal4x] Pass-3 全幅重绘失败")
-                        _log(f"⚠️ Pass-3 全幅重绘失败，改走窗口重绘: {type(e).__name__}: {e}")
+                    _log(f"⚠️ Pass-3 0.5MP 前置重绘失败: {type(e).__name__}: {e}")
 
-            # ---- Pass-3b-2: 只重绘高运动窗口（pass3_scope=window，或全幅重绘失败时兜底）
+            # ---- Pass-3b-2: 只重绘高运动窗口（pass3_scope=window，或上面都没成时兜底）
             if not _done3:
                 try:
                     _c3 = _args(
