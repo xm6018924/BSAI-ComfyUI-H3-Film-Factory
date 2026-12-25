@@ -97,7 +97,13 @@ DEFAULTS = {
     "hd_collapse_enable": True,
     "hd_collapse_scheduler": "distilled_3step",
     "hd_collapse_max_tokens": 190000,
-    "hd_collapse_min_free_gb": 9.0,
+    # v2.261 真渲实测（2026-12-26 00:48:16，183503 tokens）：
+    # free=11.64GB 时首个前向直接 abort（process exit code 3），9GB 这条线
+    # 只是「放得下模型」，不是「放得下 183K 序列的工作区」。084 期同尺寸
+    # （87 行 × 68×120）能跑，差的就是 RefVSR(1.3GB)+时序放大器(0.66GB)
+    # 还驻留在卡上这 ~2GB 余量 —— 所以门槛抬到 13.5GB，并在采样前主动
+    # 把放大器权重让位（下面 free_memory 目标 = 门槛 + 0.6GB）。
+    "hd_collapse_min_free_gb": 13.5,
 }
 
 # 一采画布（面积目标，沿用用户画布比例 —— 不做绝对横版注入）
@@ -992,20 +998,39 @@ def apply(
             _log(f"HD 坍缩 2.0x 完成: latent={tuple(_uv.shape)} tokens≈{_tok_hd}")
 
             _free_hd = -1.0
+            _cap_hd = int(cfg.get("hd_collapse_max_tokens") or 190000)
+            _min_hd = float(cfg.get("hd_collapse_min_free_gb") or 13.5)
+            _free_before = -1.0
             try:
                 import gc as _gc1
                 import comfy.model_management as _mm1
                 _dev1 = _uv.device
+                _free_before = float(_mm1.get_free_memory(_dev1)) / (1024 ** 3)
+                # v2.261：两个放大器已经出完力（RefVSR 1.3GB + 时序 4x 0.66GB），
+                # 但权重仍驻卡 —— 这 ~2GB 正是 084 期跑同尺寸（87 行 × 68×120）
+                # 时没占、本档却占着的差额。先丢掉返回包引用，再让 ComfyUI 按
+                # 目标显存卸载（它会挑最久没用的卸，必要时连主模型一起让位，
+                # 采样时再按需重载）。
+                _col = None
+                _cv = None
+                _uh = None
                 _gc1.collect()
                 _mm1.soft_empty_cache()
-                _mm1.free_memory(int(float(cfg.get("hd_collapse_min_free_gb") or 9.0) * 1024 ** 3)
-                                 + 2 * 1024 ** 3, _dev1)
+                _mm1.free_memory(int((_min_hd + 0.6) * 1024 ** 3), _dev1)
+                _gc1.collect()
                 _mm1.soft_empty_cache()
                 _free_hd = float(_mm1.get_free_memory(_dev1)) / (1024 ** 3)
+                _log(f"HD 坍缩让位: free {_free_before:.2f}GB → {_free_hd:.2f}GB"
+                     f"（放大器让位后；门槛 {_min_hd:g}GB）")
+                # 让位把**主模型**一起卸了（释放量远超两个放大器）→ 采样时还要
+                # 把 12GB 主模型重新装回来，峰值一点没降，只是换个地方 abort。
+                # 这种情况按「不可行」处理，走安全档，不拿进程赌。
+                if _free_before > 0 and (_free_hd - _free_before) > 6.0:
+                    _log(f"⚠️ HD 坍缩让位卸掉了主模型（+{_free_hd - _free_before:.2f}GB），"
+                         f"峰值不可控 → 按不可行处理")
+                    _free_hd = -1.0
             except Exception as _me1:
                 _log(f"⚠️ HD 坍缩让位失败(忽略): {type(_me1).__name__}: {_me1}")
-            _cap_hd = int(cfg.get("hd_collapse_max_tokens") or 190000)
-            _min_hd = float(cfg.get("hd_collapse_min_free_gb") or 9.0)
             _log(f"HD 坍缩预算: free={_free_hd:.2f}GB tokens≈{_tok_hd}"
                  f"（安全线 free>={_min_hd:g}GB 且 tokens<={_cap_hd}）")
             if _free_hd < _min_hd or _tok_hd > _cap_hd:
