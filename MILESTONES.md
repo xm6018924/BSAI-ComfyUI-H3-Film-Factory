@@ -827,3 +827,57 @@ python tools/check_quickbar_enum_sync.py      # 快捷条枚举 == 后端枚举
 ### 四、怎么回退 / Roll back
 
 `docs/upgrade/H3LongVideo5_v1/apply_upgrade.py --target <插件目录> --rollback <备份zip>`；或直接解包 `_backups/BSAI-H3-Film-Factory/` 下的 pre-H3LongVideo5 快照覆盖。
+
+---
+
+## M6 · 2026-12-25 · 分镜脚本格式 v4「标题式」——写脚本的人换一种写法，卡片照样自动分（v2.253）
+
+**一句话 / In one line**：分镜脚本从「插件认哪几种括号」变成「作者按 markdown 分段写就行」——`### 分镜 N：场景名【12秒】` 直接切成 N 张卡，每张卡的时长就从标题那个【12秒】里取，不用再为格式去迁就解析器。
+The storyboard parser stopped being a whitelist of bracket styles and became a reader of ordinary markdown headings: one `### 分镜 N：场景名【12秒】` line yields one clip whose duration comes from the heading itself.
+
+### 一、达成了什么 / What changed
+
+- 新增**第 5 种**脚本格式（内部 `version=4` / `format="heading_block"`）：散文全局前缀 + N 个 `### 分镜 N：场景名【12秒】` 标题，每段一整段正文。
+- 卡片自动分配：段数 = 标题数、卡片名 = 标题里 `：` 后的场景名、单段时长 = 标题 `【N秒】`。主节点、预览看板、官方六段层、Duration 节点**四层同口径**。
+- 角色绑定升级：这份脚本没有 `[角色档案]`，但散文里写了 `**柳香如@图1**`。标题式分支只取名字、不编造描述，把 `@图1` 绑成 `<Subject 1>`（而不是退化成 `<Picture 1>`）。
+- 旧格式（v0 无标记 / v1 `[分镜N]` / v2 `===== prompt_N =====` / v3 `[段N]`、`【段N】`、真一镜版 `[行走路线总表]` 变体）行为**逐字不变**，回归断言全部保留。
+
+### 二、靠什么做到 / How
+
+| 层 | 关键函数 |
+| --- | --- |
+| 主节点 `web/extender.js` | `h3ScanHeadingSegments`（行首锚定扫标题）、`h3HeadingDuration`、`h3HeadingName`、`h3TrimTrailingRules`、`h3BodyDurationSeconds`（v3/v4 共用时长链）；`h3SplitSource` 的 version=4 分支 + `parseStoryboard` 的 `heading_block` 分支 |
+| 看板 `web/js/storyboard_ref.js` | `headingSegmentMarks` / `headingDurationSeconds` / `headingSceneName` / `trimTrailingRules` / `splitHeadingBlocks`；`parseSegmentBlockClips` 支持 `block.scene` + `block.headSec` |
+| 六段层 `official_prompt.py` | `_convert_heading_segment_format`（写官方六段 + `[Recommended duration]`）、`_heading_prose_subject_defs`、`_segment_style_text` 的散文 `统一风格：` 兜底 |
+| Duration `node.py` | 复制同步的 `_convert_heading_segment_format`（`[Recommended duration]: N seconds` 放在段首 = 权威单段时长） |
+| 后端守卫 `extender.py` | 段标记常量加标题式备选（行首锚定）；重建 clip prompt 时段号取 `group(1) or group(2)` |
+
+三个坑（记在 `docs/备忘-分镜格式升级必改两处-两个节点同步-20261216.md`）这次全踩到了，处理口径：
+1) **时长读到总时长** —— 标题 `【12秒】` 必须排在正文之前；正文写着「共 6 个分镜，每镜 12 秒，总时长 72 秒」，先读正文就是 72s（>15s 报超限）。
+2) **幂等** —— 已是 `===== prompt_N =====` 直接短路；标题式转换不会再被 `[分镜N]` 旧路径二次套壳。
+3) **段标记行首锚定 + 段号是数字** —— 认标记要满足「`###` 前缀 / 数字后紧跟 `：` / 紧跟 `【N秒】`」之一，正文里随口提「分镜 1」不切段。
+
+外加一条本格式特有的：**标题壳不进正文**（正文从标题下一行起，`[Shot 1]` 里不会出现「：场景名【12秒】」）。
+
+### 三、怎么验证 / Verify
+
+```
+python tools/check_storyboard_formats.py            # 157 PASS / 0 FAIL + STORYBOARD FORMATS OK + VIEWER OK
+python tools/check_frontend_guard.py                # GUARD OK
+python tools/check_storyboard_script.py <脚本> --frames 294   # 真实脚本四层一致
+```
+
+真实脚本（6 段 / 12 秒 / 72 秒）实测：主节点 `version=4 切点=230 段数=6`、每段 12.00s、卡片名 6 个全部到位；
+看板 6 卡；Duration `12s @0/12/24/36/48/60`（294 帧、合计 1764 帧）；
+末行 `=== 四层一致，卡片自动分配可用 ===`。
+
+### 四、怎么回退 / Roll back
+
+无数据文件、无环境变量、无启动器依赖：还原 `web/extender.js`、`web/js/storyboard_ref.js`、`extender.py`、
+两个 `storyboard_nodes/*` 的 `.py` 与 `tools/check_storyboard_formats.py` 即可。旧格式不受影响，回退后历史脚本照旧可跑。
+
+### 五、边界 / Limits
+
+- 标题式只认「分镜」这个词（`分镜 N`）；`### 段 1` 这类写法不在支持范围（要支持需再扩词表，会与 v3 的 `[段N]` 语义重叠，暂不做）。
+- 散文角色绑定只取**加粗**的 `名称@图N`（`**柳香如@图1**`）；普通文本里的 `@图1` 仍按 `<Picture 1>` 处理，避免误把场景描述当角色名。
+- 每段仍是单条 clip、单段 ≤ 15 秒（H3 硬限），12 段 × 12 秒这类只能靠多次渲染拼接。

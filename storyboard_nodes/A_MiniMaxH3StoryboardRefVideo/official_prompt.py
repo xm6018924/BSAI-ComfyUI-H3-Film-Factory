@@ -80,6 +80,23 @@ _SEGMENT_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# v2.253 「标题式分镜」：### 分镜 1：门口空手打倒双打手【12秒】
+# 段标记是标题里**不带括号**的「分镜 N」，卡片名取「：」后的场景名，
+# 单段时长取标题末尾的【12秒】（这是该格式唯一的时长权威 —— 正文常写
+# 「共 6 个分镜，每镜 12 秒，总时长 72 秒」这类总纲，读正文会拿到总时长）。
+# 口径: 带括号的 [分镜1] / 【段1】 不进这条分支（走各自的路径，行为不变）。
+_HEADING_SEGMENT_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(#{1,6}[ \t]*)?分镜[ \t]*(\d+)[ \t]*([：:]?)[ \t]*([^\n]*)$"
+)
+_HEADING_DURATION_TAG_RE = re.compile(
+    r"[\[【（(][ \t]*(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)?[ \t]*[\]】）)]",
+    re.IGNORECASE,
+)
+_HEADING_LOOSE_DURATION_RE = re.compile(
+    r"(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)",
+    re.IGNORECASE,
+)
+
 
 class OfficialPromptError(ValueError):
     pass
@@ -186,9 +203,14 @@ def _parse_legacy_subject_definitions(opening):
 
 
 def _segment_block_seconds(text):
-    """段正文里最后一个 "A-B秒" 区间的末值；读不到返回 None。"""
+    """段头显式时长标签（【12秒】/（12 秒））→ 否则段内最后一个 "A-B秒" 区间的末值；读不到返回 None。"""
+    raw = str(text or "")
+    head = raw.split("\n", 1)[0]
+    tag = _HEADING_DURATION_TAG_RE.search(head)
+    if tag:
+        return float(tag.group(1))
     last = None
-    for match in _SEGMENT_RANGE_RE.finditer(str(text or "")):
+    for match in _SEGMENT_RANGE_RE.finditer(raw):
         last = match
     return float(last.group(2)) if last else None
 
@@ -199,7 +221,7 @@ def _format_seconds(value):
 
 
 def _segment_style_text(opening):
-    """取 [整体风格] 一段话（没有就退 [一镜到底总纲]），只到本节结束，不把后面的施工表拖进来。"""
+    """取 [整体风格] 一段话（没有就退 [一镜到底总纲] / [统一运镜]），只到本节结束，不把后面的施工表拖进来。"""
     for key in ("整体风格", "一镜到底总纲", "统一运镜"):
         match = re.search(
             r"[\[【][ \t]*" + key + r"[ \t]*[\]】][：:][ \t]*"
@@ -209,6 +231,15 @@ def _segment_style_text(opening):
         if match:
             text = " ".join(match.group(1).split())
             return text[:150] + "..." if len(text) > 150 else text
+    # v2.253: 标题式脚本的常见写法是散文前缀（「统一风格：电影级动作片，16:9，夜店霓虹光影…」）
+    match = re.search(
+        r"(?:统一风格|整体风格)[ \t]*[:：][ \t]*"
+        r"(.+?)(?:\n[ \t]*\n|\n[ \t]*[#\-*]|\Z)",
+        opening, re.DOTALL,
+    )
+    if match:
+        text = " ".join(match.group(1).split())
+        return text[:150] + "..." if len(text) > 150 else text
     return ""
 
 
@@ -268,6 +299,106 @@ def _convert_segment_block_format(text):
     )
 
 
+def _heading_segment_marks(raw):
+    """v2.253 标题式分镜的段标记：[(num, start, end, tail)]，end = 标题行末（正文从下一行起）。"""
+    marks = []
+    for match in _HEADING_SEGMENT_LINE_RE.finditer(str(raw or "")):
+        tail = (match.group(4) or "").strip()
+        tagged = bool(tail) and tail[0] in "【[（("
+        if not (match.group(1) or (match.group(3) or "") or tagged):
+            continue
+        marks.append((int(match.group(2)), match.start(), match.end(), tail))
+    return marks
+
+
+def _heading_duration_seconds(tail):
+    """标题末尾的【12秒】/（12 秒）；读不到返回 None。"""
+    raw = str(tail or "")
+    match = _HEADING_DURATION_TAG_RE.search(raw)
+    if match:
+        return float(match.group(1))
+    match = _HEADING_LOOSE_DURATION_RE.search(raw)
+    return float(match.group(1)) if match else None
+
+
+_HEADING_PROSE_SUBJECT_RE = re.compile(
+    r"\*\*([^\n*]*?)@(?:图|img)\s*(\d+)[^\n*]*\*\*", re.IGNORECASE
+)
+
+
+def _heading_prose_subject_defs(opening):
+    """v2.253: 标题式脚本常把角色写在散文里（「已按 **柳香如@图1** 为唯一锁定角色」），
+    没有 [角色档案] 段。这里只取名字、不编造外貌描述，让 @图N 能绑成本段的 <Subject N>。"""
+    defs = {}
+    for match in _HEADING_PROSE_SUBJECT_RE.finditer(str(opening or "")):
+        name = match.group(1).strip(" 　:：，,、-—")
+        if name:
+            defs.setdefault(match.group(2), f"@img{match.group(2)} identifies {name}")
+    return defs
+
+
+def _convert_heading_segment_format(text):
+    """v2.253: 把「### 分镜 1：场景名【12秒】」标题式脚本转成官方六段提示词。
+
+    与 [段N] 格式的区别只有三处，其余逐字沿用：
+      * 段标记是标题里**不带括号**的「分镜 N」（行首锚定，带括号的仍走老路径）；
+      * 单段时长取标题末尾的【12秒】—— 正文里的「共 6 个分镜，每镜 12 秒」
+        是总纲，读正文会拿到 72；标题读不到才回落正文区间；
+      * 正文从标题行的下一行起（标题壳「：场景名【12秒】」不会写进 [Shot 1]）。
+    不是标题式格式时返回 None，调用方继续走 [分镜N] 旧路径（行为不变）。
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    marks = _heading_segment_marks(raw)
+    if not marks:
+        return None
+
+    opening = raw[:marks[0][1]]
+    subject_defs = _parse_legacy_subject_definitions(opening)
+    for nid, line in _heading_prose_subject_defs(opening).items():
+        subject_defs.setdefault(nid, line)
+    style_text = _segment_style_text(opening)
+
+    segments = []
+    for i, (num, _start, end, tail) in enumerate(marks):
+        next_pos = marks[i + 1][1] if i + 1 < len(marks) else len(raw)
+        body = raw[end:next_pos].strip()
+
+        used_ids = sorted(set(m.group(1) for m in _SOURCE_IMAGE_RE.finditer(body)), key=int)
+        seg_defs = [subject_defs[nid] for nid in used_ids if nid in subject_defs]
+        duration_sec = _heading_duration_seconds(tail)
+        if duration_sec is None:
+            duration_sec = _segment_block_seconds(body)
+        if duration_sec is None:
+            duration_sec = 12.0
+
+        lines = []
+        lines.append("subject_definitions:")
+        lines.extend(seg_defs or ["N/A"])
+        lines.append("")
+        lines.append("summary:")
+        lines.append(f"[reference generation + audio reference] {style_text}".rstrip())
+        lines.append("")
+        lines.append("retention_analysis:")
+        lines.append("N/A")
+        lines.append("")
+        lines.append("detailed_description:")
+        lines.append(f"[Recommended duration]: {_format_seconds(duration_sec)} seconds")
+        lines.append(style_text)
+        lines.append("")
+        lines.append(f"[Shot 1] {body}")
+        lines.append("")
+        lines.append("overall_soundscape:")
+        lines.append("N/A")
+        lines.append("")
+        lines.append("non_diegetic_music:")
+        lines.append("N/A")
+        segments.append("\n".join(lines))
+
+    return "\n\n".join(
+        f"===== prompt_{idx + 1} =====\n{seg}" for idx, seg in enumerate(segments)
+    )
+
+
 def _convert_legacy_storyboard_format(text):
     """Convert legacy [分镜N] BSAI H3 Film Factory format to official six-section prompt."""
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -278,6 +409,10 @@ def _convert_legacy_storyboard_format(text):
     segment_converted = _convert_segment_block_format(raw)
     if segment_converted is not None:
         return segment_converted
+    # v2.253: 「### 分镜 N：场景名【12秒】」标题式分镜（不含括号段标记），不是该格式返回 None
+    heading_converted = _convert_heading_segment_format(raw)
+    if heading_converted is not None:
+        return heading_converted
     # 旧格式只由 [分镜N] 触发；[Shot N] 是官方六段格式内部的镜头标记，
     # 不能当作旧格式分隔符，否则按 [分镜N] 切块会切出 0 段、返回空串
     # （上游表现为 OfficialPromptError: 官方参考生提示词为空）。

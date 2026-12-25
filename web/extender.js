@@ -1951,6 +1951,96 @@ function h3StripAuxSections(text) {
 }
 
 /**
+ * v2.253 (2026-12-25): 「标题式分镜」格式探测 —— 一段一个 markdown 标题。
+ *
+ *     ### 分镜 1：门口空手打倒双打手【12秒】
+ *     ### 分镜 2：破门而入迎面群殴【12秒】
+ *
+ * 与前几代的区别: 段标记是标题里**不带括号**的「分镜 N」，标题后接「：场景名」，
+ * 单段时长写在标题末尾的【12秒】里（这是 v4 唯一的时长权威，优先于正文里的
+ * 时间码/区间，因为正文常写「共 6 个分镜，每镜 12 秒，总时长 72 秒」这类总纲）。
+ *
+ * 认标记的门槛（缺一条就放过，防止正文里随口提到"分镜1"把整篇切碎）:
+ *   * 有 markdown 标题前缀（### ...），或
+ *   * 数字后面紧跟「：」/「:」，或
+ *   * 数字后面紧跟【12秒】这类括号时长。
+ * 带括号的 [分镜1] / 【段1】 不进这条分支（它们走 v3 / v1，行为逐字不变）。
+ *
+ * 返回 [{num, pos, markerLen, tail}]；markerLen 含整行标题（正文从下一行起，
+ * 所以段 prompt 里不会残留「：场景名【12秒】」这种标题壳）。
+ */
+function h3ScanHeadingSegments(raw) {
+    const out = [];
+    let off = 0;
+    for (const ln of String(raw == null ? "" : raw).split("\n")) {
+        const text = ln.replace(/\r$/, "");
+        const m = /^[ \t]*(#{1,6}[ \t]*)?分镜[ \t]*(\d+)[ \t]*([：:]?)[ \t]*(.*)$/.exec(text);
+        if (m) {
+            const hasHash = !!m[1];
+            const sep = m[3] || "";
+            const tail = m[4] || "";
+            const tagged = /^[\[【（(]/.test(tail);
+            if (hasHash || sep || tagged) {
+                out.push({ num: parseInt(m[2], 10), pos: off, markerLen: ln.length, tail });
+            }
+        }
+        off += ln.length + 1;   // +1 = 被 split 掉的 "\n"（CRLF 的 \r 仍在 ln 里）
+    }
+    return out;
+}
+
+/** 标题末尾的时长标签：【12秒】 / [12秒] / （12秒） / 12 秒。读不到返回 null。 */
+function h3HeadingDuration(tail) {
+    const t = String(tail == null ? "" : tail);
+    const tagged = /[\[【（(][ \t]*(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)?[ \t]*[\]】）)]/i.exec(t);
+    if (tagged) return parseFloat(tagged[1]);
+    const loose = /(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)/i.exec(t);
+    return loose ? parseFloat(loose[1]) : null;
+}
+
+/** 标题里的场景名：「门口空手打倒双打手【12秒】」→「门口空手打倒双打手」（截 30 字，与 v3 同口径）。 */
+function h3HeadingName(tail) {
+    let s = String(tail == null ? "" : tail).replace(/^[\s：:、\-—]+/, "");
+    s = s.replace(/[（(][^）)]*[）)]/g, " ");
+    s = s.replace(/[【\[][^】\]]*[】\]]/g, " ");
+    s = s.replace(/\s{2,}/g, " ").trim();
+    s = s.replace(/^[：:]\s*/, "");
+    return s.slice(0, 30);
+}
+
+/** 全局前缀末尾的分隔线（--- / *** / ___）去掉，免得它被当成一句提示词发给模型。 */
+function h3TrimTrailingRules(text) {
+    const lines = String(text == null ? "" : text).split("\n");
+    while (lines.length && /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/.test(lines[lines.length - 1])) lines.pop();
+    return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * 段正文里读单段时长（v3/v4 共用）：
+ *   段头时间码 00:36–00:48 → 显式「本段时长 N 秒」→ 最后一个 "A-B秒" 区间末值 → null
+ * 段头时间码必须先取：一镜到底脚本的子弹时间会写 "0.9–1.5s"、"2.1–2.6s"，
+ * 只按"最后一个区间"取会把卡片压成 1.5 秒 / 2.6 秒（2026-12-20 线上实测）。
+ */
+function h3BodyDurationSeconds(body) {
+    const text = String(body == null ? "" : body);
+    const headLine = text.split("\n", 1)[0] || "";
+    const headTc = /^[\s：:]*(?:\[[^\]\n]{1,16}\][\s：:]*)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[-–—~至到]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(headLine);
+    if (headTc) {
+        const toSec = (a, b, c) => (c == null ? Number(a) * 60 + Number(b) : Number(a) * 3600 + Number(b) * 60 + Number(c));
+        const s0 = toSec(headTc[1], headTc[2], headTc[3]);
+        const s1 = toSec(headTc[4], headTc[5], headTc[6]);
+        return s1 > s0 ? s1 - s0 : s1;
+    }
+    const headCn = /(?:本段时长|时长)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/.exec(text);
+    if (headCn) return parseFloat(headCn[1]);
+    const timeRe = /(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec)/gi;
+    let lastTimeMatch = null;
+    let tm;
+    while ((tm = timeRe.exec(text)) !== null) lastTimeMatch = tm;
+    return lastTimeMatch ? parseFloat(lastTimeMatch[2]) : null;
+}
+
+/**
  * v14.409 / v14.596: 统一的分镜切点探测。
  *
  * 格式优先级:
@@ -1959,7 +2049,8 @@ function h3StripAuxSections(text) {
  *      绝不能当成新分镜的段标记 —— 否则 12 段会被切成 72 段。
  *   2) 「一镜到底对口型MV」式: 行首 [段1] / 【段1】：场景名-动作（人声时刻）
  *      一段 = 一条 clip，行内 [段N] 一律认作段标记；段数即卡片数。
- *   3) 旧版: 直接以 [分镜N] / [Shot N] 作为段标记（原有行为逐字不变）。
+ *   3) v2.253 「标题式分镜」: ### 分镜 1：场景名【12秒】
+ *   4) 旧版: 直接以 [分镜N] / [Shot N] 作为段标记（原有行为逐字不变）。
  *
  * 返回 { version, cut, globalText, storyboardText }；cut = -1 表示没有分镜。
  */
@@ -1992,6 +2083,16 @@ function h3SplitSource(fullText) {
         };
     }
     const legacy = /\[(?:分镜|Shot|shot|SHOT)\s*\d+\]/.exec(t);
+    // v2.253: 「### 分镜 1：场景名【12秒】」标题式分镜（不带括号的段标记）
+    const hv4 = h3ScanHeadingSegments(t);
+    if (hv4.length > 0) {
+        return {
+            version: 4,
+            cut: hv4[0].pos,
+            globalText: h3TrimTrailingRules(h3StripAuxSections(t.slice(0, hv4[0].pos))),
+            storyboardText: t.slice(hv4[0].pos).trim(),
+        };
+    }
     if (legacy) {
         return {
             version: 1,
@@ -2108,25 +2209,9 @@ function parseStoryboard(text) {
             const body = raw.slice(start, end).trim();
             // 时长优先级（v14.x 根治 2026-12-21）：段头时间码 00:36–00:48 → 显式「本段时长 N 秒」
             //   → 段内最后一个 "A-B秒" 区间的末值 → 15
-            // 段头时间码必须先取：一镜到底脚本的子弹时间会写 "0.9–1.5s"、"2.1–2.6s"，
-            // 只按"最后一个区间"取会把卡片压成 1.5 秒 / 2.6 秒（2026-12-20 线上实测）。
             let duration = 15;
-            const headLine = body.split("\n", 1)[0] || "";
-            const headTc = /^[\s：:]*(?:\[[^\]\n]{1,16}\][\s：:]*)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[-–—~至到]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(headLine);
-            const headCn = /(?:本段时长|时长)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)/.exec(body);
-            const timeRe = /(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*(?:秒|s|sec)/gi;
-            let lastTimeMatch = null;
-            let tm;
-            while ((tm = timeRe.exec(body)) !== null) {
-                lastTimeMatch = tm;
-            }
-            const toSec = (a, b, c) => (c == null ? Number(a) * 60 + Number(b) : Number(a) * 3600 + Number(b) * 60 + Number(c));
-            if (headTc) {
-                const s0 = toSec(headTc[1], headTc[2], headTc[3]);
-                const s1 = toSec(headTc[4], headTc[5], headTc[6]);
-                duration = s1 > s0 ? s1 - s0 : s1;
-            } else if (headCn) duration = parseFloat(headCn[1]);
-            else if (lastTimeMatch) duration = parseFloat(lastTimeMatch[2]);
+            const bodyDur = h3BodyDurationSeconds(body);
+            if (bodyDur != null) duration = bodyDur;
             segmentsV3.push({
                 num: segMarks[i].num,
                 name: h3SegmentName(body),
@@ -2136,6 +2221,30 @@ function parseStoryboard(text) {
             });
         }
         return segmentsV3;
+    }
+
+    // v2.253: 「### 分镜 1：场景名【12秒】」标题式分镜 —— 一段 = 一条 clip。
+    // 卡片名取标题（：后面的场景名），时长取标题末尾的【12秒】（读不到才回落到
+    // 正文的段头时间码 / 本段时长 / 最后一个区间），正文从标题行的下一行开始。
+    const hv4Marks = h3ScanHeadingSegments(raw);
+    if (hv4Marks.length > 0 && marks.length === 0) {
+        const segmentsV4 = [];
+        for (let i = 0; i < hv4Marks.length; i++) {
+            const start = hv4Marks[i].pos + hv4Marks[i].markerLen;
+            const end = i + 1 < hv4Marks.length ? hv4Marks[i + 1].pos : raw.length;
+            const body = raw.slice(start, end).trim();
+            let duration = h3HeadingDuration(hv4Marks[i].tail);
+            if (duration == null) duration = h3BodyDurationSeconds(body);
+            if (duration == null) duration = 15;
+            segmentsV4.push({
+                num: hv4Marks[i].num,
+                name: h3HeadingName(hv4Marks[i].tail),
+                prompt: body,
+                duration: duration,
+                format: "heading_block",
+            });
+        }
+        return segmentsV4;
     }
 
     // 旧格式（原有行为，逐字不变）

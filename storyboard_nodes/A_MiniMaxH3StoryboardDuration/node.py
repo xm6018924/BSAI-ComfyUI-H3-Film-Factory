@@ -70,6 +70,10 @@ def _convert_legacy_storyboard_format(text):
     segmented = _convert_segment_block_format(raw)
     if segmented is not None:
         return segmented
+    # v2.253: 「### 分镜 N：场景名【12秒】」标题式分镜，不是该格式返回 None
+    heading = _convert_heading_segment_format(raw)
+    if heading is not None:
+        return heading
     if not re.search(r"\[分镜\s*\d+\]", raw, re.IGNORECASE):
         return raw
 
@@ -111,6 +115,22 @@ _RECOMMENDED_DURATION_RE = re.compile(
     r"(\d+(?:\.\d+)?)[ \t]*(?:seconds?|secs?|s|秒)?"
 )
 
+# v2.253 「标题式分镜」：### 分镜 1：门口空手打倒双打手【12秒】
+# 段标记是标题里**不带括号**的「分镜 N」，单段时长取标题末尾的【12秒】
+# （正文里的「共 6 个分镜，每镜 12 秒」是总纲，读正文会拿到 72）。
+# 口径: 带括号的 [分镜1] / 【段1】 不进这条分支（走 _SEGMENT_BLOCK_RE，行为不变）。
+_HEADING_SEGMENT_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(#{1,6}[ \t]*)?分镜[ \t]*(\d+)[ \t]*([：:]?)[ \t]*([^\n]*)$"
+)
+_HEADING_DURATION_TAG_RE = re.compile(
+    r"[\[【（(][ \t]*(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)?[ \t]*[\]】）)]",
+    re.IGNORECASE,
+)
+_HEADING_LOOSE_DURATION_RE = re.compile(
+    r"(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)",
+    re.IGNORECASE,
+)
+
 
 def _timecode_to_seconds(hh_or_mm, mm_or_ss, ss):
     """'00:12' 视为 MM:SS，'00:00:12' 视为 HH:MM:SS。"""
@@ -127,6 +147,11 @@ def _segment_block_seconds(text):
     """
     raw = str(text or "")
     first_line = raw.split("\n", 1)[0]
+
+    # v2.253: 段头显式时长标签（【12秒】）优先，标题式分镜的唯一权威
+    tag = _HEADING_DURATION_TAG_RE.search(first_line)
+    if tag:
+        return float(tag.group(1))
 
     tc = list(_SEGMENT_TIMECODE_RE.finditer(first_line))
     if tc:
@@ -146,6 +171,60 @@ def _segment_block_seconds(text):
     for match in _SEGMENT_RANGE_RE.finditer(raw):
         last = match
     return float(last.group(2)) if last else None
+
+
+def _heading_segment_marks(raw):
+    """v2.253 标题式分镜的段标记：[(num, start, end, tail)]，end = 标题行末。"""
+    marks = []
+    for match in _HEADING_SEGMENT_LINE_RE.finditer(str(raw or "")):
+        tail = (match.group(4) or "").strip()
+        tagged = bool(tail) and tail[0] in "【[（("
+        if not (match.group(1) or (match.group(3) or "") or tagged):
+            continue
+        marks.append((int(match.group(2)), match.start(), match.end(), tail))
+    return marks
+
+
+def _heading_duration_seconds(tail):
+    """标题末尾的【12秒】/（12 秒）；读不到返回 None。"""
+    raw = str(tail or "")
+    match = _HEADING_DURATION_TAG_RE.search(raw)
+    if match:
+        return float(match.group(1))
+    match = _HEADING_LOOSE_DURATION_RE.search(raw)
+    return float(match.group(1)) if match else None
+
+
+def _strip_trailing_rules(text):
+    """去掉尾部 --- / *** / ___ 分隔线（标题式脚本常拿它收尾）。"""
+    lines = str(text or "").split("\n")
+    while lines and re.fullmatch(r"[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*", lines[-1]):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+def _convert_heading_segment_format(text):
+    """v2.232: 把「### 分镜 N：场景名【12秒】」转成 ===== prompt_N ===== 分段。
+
+    不是标题式格式时返回 None，调用方继续走 [分镜N] 旧路径（行为不变）。
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    marks = _heading_segment_marks(raw)
+    if not marks:
+        return None
+    opening = _strip_trailing_rules(_strip_aux_sections(raw[:marks[0][1]]))
+    segments = []
+    for i, (num, start, end, tail) in enumerate(marks):
+        next_pos = marks[i + 1][1] if i + 1 < len(marks) else len(raw)
+        block = raw[start:next_pos].strip()
+        duration_sec = _heading_duration_seconds(tail)
+        if duration_sec is None:
+            duration_sec = _segment_block_seconds(block)
+        if duration_sec is None:
+            duration_sec = 12.0
+        seg = f"[Recommended duration]: {_format_seconds(duration_sec)} seconds\n{opening}\n\n{block}"
+        segments.append(f"===== prompt_{i + 1} =====\n{seg}")
+    return "\n\n".join(segments)
 
 
 def _format_seconds(value):

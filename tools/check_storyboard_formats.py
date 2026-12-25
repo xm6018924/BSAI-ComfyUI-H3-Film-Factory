@@ -61,7 +61,7 @@ VIEWER_ANCHOR_END = "function el(tag"
 
 VIEWER_HARNESS = r"""
 const {parseStoryboard} = api;
-const SEG = __SEG__, V3B = __V3B__, V1 = __V1__;
+const SEG = __SEG__, V3B = __V3B__, V1 = __V1__, V4 = __V4__;
 let fails = 0;
 function ok(name, cond, extra) {
   if (cond) { console.log("  PASS " + name); return; }
@@ -91,8 +91,18 @@ const legacy = (oldBoard && oldBoard.clips) || [];
 ok("旧格式仍是 2 张卡", legacy.length === 2, legacy.length ? legacy.length : (oldBoard && oldBoard.error));
 ok("[分镜N] 走段族分支 (v2.201: 分镜=段别名)", legacy.every((c) => c.segmentBlock === true && !c.legacy));
 
-console.log("[看板] 真一镜版 13 段（与主节点同口径）");
-const b13 = parseStoryboard(V3B, 0, 294);
+console.log("[看板] v2.253 标题式分镜 ### 分镜 N：场景名【12秒】");
+const b4 = parseStoryboard(V4, 0, 294);
+const c4 = (b4 && b4.clips) || [];
+ok("3 张卡", c4.length === 3, c4.length ? c4.length : (b4 && b4.error));
+ok("时长 12/12/12", JSON.stringify(c4.map((c) => c.sec)) === JSON.stringify([12, 12, 12]), c4.map((c) => c.sec));
+ok("label 走段族口径 [段N] + 场景名", /^\[段1\][ \t]*门口空手打倒双打手$/.test(c4[0].label || ""), c4[0] && c4[0].label);
+ok("都不判超限", c4.every((c) => c.overLimit === false), c4.map((c) => c.overLimit));
+ok("全局卡是标题前的前缀", /唯一锁定角色/.test((b4 && b4.globalText) || "") && ((b4 || {}).globalText || "").indexOf("### 分镜") < 0, (b4 || {}).globalText);
+ok("全局卡不带尾部 ---", !/[ \t]*---[ \t]*$/.test(((b4 || {}).globalText || "").trim()));
+ok("首段带 @图1 资产", (c4[0].assets || []).some((a) => a.kind === "images" && a.number === 1), c4[0].assets);
+
+console.log("[看板] 真一镜版 13 段（与主节点同口径）");const b13 = parseStoryboard(V3B, 0, 294);
 const clips13 = (b13 && b13.clips) || [];
 ok("13 张卡", clips13.length === 13, clips13.length ? clips13.length : (b13 && b13.error));
 ok("时长 12×12 + 5.1",
@@ -273,9 +283,31 @@ V1_SAMPLE = "[整体风格]：test\n\n[分镜1]：走廊\n0-3秒：a\n3-6秒：b
 
 V0_SAMPLE = "[整体风格]：只有全局内容，没有分镜。\n"
 
+# ---- v2.253 标题式分镜（2026-12-25）：### 分镜 N：场景名【12秒】 ----
+# 用户这套脚本形态：散文全局前缀（唯一锁定角色 + 统一风格）+ 6 个 markdown 三段式标题，
+# 每段一个长正文，段内**不写**时间码/区间 —— 单段时长只在标题的【12秒】里。
+V4_SAMPLE = """已按 **柳香如@图1** 为唯一锁定角色，其余打手、枪手、道具、场景全部交给 H3 自由发挥。共 **3 个分镜，每镜 12 秒，总时长 36 秒**，保持服装、发型不变。
+
+统一风格：电影级动作片，16:9，夜店霓虹光影，粉紫蓝金混光，手持跟拍 + 快速推拉。
+
+---
+
+### 分镜 1：门口空手打倒双打手【12秒】
+
+柳香如@图1，26岁女性，黑色高马尾，赤手空拳走进夜店会所门口。两个黑衣打手堵门出拳，她侧身闪避，一记掌击、一记肘击，两个打手先后倒地。
+
+### 分镜 2：破门而入迎面群殴【12秒】
+
+柳香如@图1破门而入会所大厅，五光十色，迎面冲来四五个黑衣打手。她赤手空拳迎战，掌击、膝撞、扫踢、过肩摔，桌椅被撞翻。
+
+### 分镜 3：旋转楼梯躲子弹夺枪【12秒】
+
+柳香如@图1在中央旋转楼梯下躲避子弹，曳光子弹打出火花。她蛇形闪避，扣住枪手手腕夺下手枪，冲上半层。
+"""
+
 HARNESS = r"""
 const {h3SplitSource, parseStoryboard, h3ApplySegmentName} = api;
-const SEG = __SEG__, V3B = __V3B__, V2 = __V2__, V1 = __V1__, V0 = __V0__;
+const SEG = __SEG__, V3B = __V3B__, V2 = __V2__, V1 = __V1__, V0 = __V0__, V4 = __V4__;
 let fails = 0;
 function ok(name, cond, extra) {
   if (cond) { console.log("  PASS " + name); return; }
@@ -360,6 +392,37 @@ const s0 = h3SplitSource(V0);
 ok("version=0", s0.version === 0, s0.version);
 ok("cut=-1", s0.cut === -1, s0.cut);
 
+console.log("[v4] 标题式分镜 ### 分镜 N：场景名【12秒】");
+const s4 = h3SplitSource(V4);
+ok("version=4", s4.version === 4, s4.version);
+ok("cut 落在第一个标题", s4.cut === V4.indexOf("### 分镜 1"), [s4.cut, V4.indexOf("### 分镜 1")]);
+ok("global 是标题前的散文前缀", /唯一锁定角色/.test(s4.globalText) && s4.globalText.indexOf("### 分镜") < 0, s4.globalText);
+ok("global 保留统一风格", s4.globalText.indexOf("统一风格：电影级动作片") >= 0, s4.globalText);
+ok("global 末尾的分隔线 --- 已去掉", !/[ \t]*---[ \t]*$/m.test(s4.globalText), s4.globalText.slice(-12));
+const g4 = parseStoryboard(s4.storyboardText);
+ok("3 段就是 3 张卡", g4.length === 3, g4.length);
+ok("格式 heading_block", g4.every((s) => s.format === "heading_block"), g4.map((s) => s.format));
+ok("时长全取标题【12秒】", JSON.stringify(durs(g4)) === JSON.stringify([12, 12, 12]), durs(g4));
+ok("时长不等于总纲里的 36 秒", durs(g4).every((d) => d === 12), durs(g4));
+ok("卡片名取 : 后面的场景名", JSON.stringify(g4.map((s) => s.name)) ===
+   JSON.stringify(["门口空手打倒双打手", "破门而入迎面群殴", "旋转楼梯躲子弹夺枪"]), g4.map((s) => s.name));
+ok("卡片名不含【12秒】", g4.every((s) => !/秒/.test(s.name)), g4.map((s) => s.name));
+ok("段 prompt 不含标题壳", g4.every((s) => !/分镜\s*\d+/.test(s.prompt) && s.prompt.indexOf("【12秒】") < 0));
+ok("段 prompt 从正文起（以角色开头）", g4[0].prompt.startsWith("柳香如@图1"), g4[0].prompt.slice(0, 16));
+ok("段 prompt 保留 @图1", g4.every((s) => s.prompt.indexOf("@图1") >= 0));
+
+console.log("[v4] 标题式分镜的边界情况与不误判");
+const s4b = h3SplitSource("统一风格：x\n\n### 分镜 1【12秒】\n没有冒号场景名的正文\n\n### 分镜 2【8秒】\n第二段\n");
+ok("标题无 : 场景名也能切（3 个标记形态之一）", parseStoryboard(s4b.storyboardText).length === 2);
+ok("无场景名时卡片名留空", parseStoryboard(s4b.storyboardText)[0].name === "", parseStoryboard(s4b.storyboardText)[0].name);
+ok("标题时长 12/8", JSON.stringify(durs(parseStoryboard(s4b.storyboardText))) === JSON.stringify([12, 8]));
+const s4c = h3SplitSource("### 分镜 1：a【12秒】\n正文一点 6-9秒 区间\n");
+ok("标题有时长则不看正文区间", JSON.stringify(durs(parseStoryboard(s4c.storyboardText))) === JSON.stringify([12]));
+const s4d = h3SplitSource("### 分镜 1：a\n本段时长 9 秒\n正文\n");
+ok("标题没时长才回落正文「本段时长」", JSON.stringify(durs(parseStoryboard(s4d.storyboardText))) === JSON.stringify([9]));
+const s4e = h3SplitSource("前言里随口提一句 分镜 1 要这样写，但没有标题也不是段首\n正文\n");
+ok("正文里随口提「分镜 1」不切段", s4e.version === 0, s4e.version);
+
 console.log("卡片名: 自动名可刷新, 手改名永不覆盖");
 // v2.200 契约: 记住 _autoName。名字等于上次自动名(或空) → 按新脚本刷新;
 // 与 _autoName 不同 → 视为用户手改, 保持。
@@ -429,11 +492,19 @@ def check_backend_markers():
         any_re = _re.compile(eval(line.group(1)))
         num_re = _re.compile(eval(line_num.group(1)))
         for sample, want in (("[段1]", True), ("【段12】", True), ("[分镜3]", True),
-                             ("[Shot 2]", True), ("[Segment 4]", True)):
+                             ("[Shot 2]", True), ("[Segment 4]", True),
+                             ("### 分镜 1：门口空手打倒双打手【12秒】", True),
+                             ("### 分镜 6：二楼终局激战收尾【12秒】", True),
+                             ("分镜 2【8秒】", True)):
             ok(f"命中 {sample}", bool(num_re.search(sample)) is want, sample)
-        for sample in ("[段间 Motion Context]", "[段末交接]", "第3段"):
+        for sample in ("[段间 Motion Context]", "[段末交接]", "第3段",
+                       "前言里随口提一句 分镜 1 要这样写", "分镜 1 要这样写，但没有标题"):
             ok(f"不误判 {sample}", any_re.search(sample) is None, sample)
-        ok("段号可从标记里取到", [int(m.group(1)) for m in num_re.finditer("[段1][段2]【段3】")] == [1, 2, 3])
+        # v2.253: 标题式分镜的段号在 group(1)，带括号的老格式在 group(2)
+        _mix = "[段1]\n### 分镜 2：b【12秒】\n[Shot 3]"
+        ok("段号可从标记里取到",
+           [(m.group(1) or m.group(2)) for m in num_re.finditer(_mix)] == ["1", "2", "3"],
+           [m.group(0) for m in num_re.finditer(_mix)])
     ok("一镜到底 indent 守卫 _os_fit 存在", "_os_fit" in src and "and not _os_fit" in src)
     ok("守卫含「非均一」判据（默认全 15s 仍均分）", "len(set(_os_durs)) > 1" in src)
     ok("prompt_source 切点走常量化 regex", "_re.search(_H3_STORYBOARD_MARKER_RE" in src)
@@ -530,6 +601,36 @@ def check_python_parsers():
     conv_b_dur = nd._convert_legacy_storyboard_format(V3B_SAMPLE)
     dur_head = conv_b_dur.split("[段1]")[0]
     ok("Duration 侧剔掉行走路线总表", "行走路线总表" not in dur_head, dur_head[:200])
+
+    print("[后端] v2.253 标题式分镜（### 分镜 N：场景名【12秒】）")
+    conv4 = op._convert_legacy_storyboard_format(V4_SAMPLE)
+    ok("official_prompt 转出 3 个 prompt 段", conv4.count("===== prompt_") == 3, conv4.count("===== prompt_"))
+    segs4 = op.parse_official_prompt_segments(conv4)
+    ok("解析回 3 段", len(segs4) == 3, len(segs4))
+    ok("每段 Recommended duration 都是 12（不是总时长 36）",
+       all("[Recommended duration]: 12 seconds" in s.get("converted_prompt", "") for s in segs4),
+       [s.get("converted_prompt", "")[:60] for s in segs4])
+    first4 = segs4[0].get("converted_prompt", "")
+    ok("散文里的「名称@图N」绑成 <Subject 1>", "<Subject 1> is 柳香如" in first4, first4[:200])
+    ok("正文 @图1 全部转走（无 @图 / @img 残留）", "@图" not in first4 and "@img" not in first4)
+    ok("六段结构齐全", all(k + ":" in first4 for k in (
+        "subject_definitions", "summary", "retention_analysis",
+        "detailed_description", "overall_soundscape", "non_diegetic_music")))
+    ok("标题壳不进 [Shot 1]", "分镜 1" not in first4.split("[Shot 1]")[-1] and "【12秒】" not in first4,
+       first4[-160:])
+    ok("统一风格写进 summary", "电影级动作片" in first4.split("retention_analysis")[0], first4[:200])
+    ok("official_prompt 侧幂等", op._convert_legacy_storyboard_format(conv4) == conv4)
+
+    conv4_dur = nd._convert_legacy_storyboard_format(V4_SAMPLE)
+    ok("Duration 侧转出 3 个 prompt 段", conv4_dur.count("===== prompt_") == 3, conv4_dur.count("===== prompt_"))
+    ok("Duration 侧 3 段都是 12s",
+       [tuple(round(x, 3) for x in node.parse_duration(V4_SAMPLE, 294, i))[0] for i in (1, 2, 3)] == [12.0, 12.0, 12.0])
+    ok("Duration 侧累计起点 0/12/24",
+       [tuple(round(x, 3) for x in node.parse_duration(V4_SAMPLE, 294, i))[1] for i in (1, 2, 3)] == [0.0, 12.0, 24.0])
+    ok("Duration 段数 = 3", int(nd.A_MiniMaxH3SegmentCount().count_segments(V4_SAMPLE)[0]) == 3)
+    ok("Duration 侧 clip4 越界报错", _raises(lambda: node.parse_duration(V4_SAMPLE, 294, 4)))
+    ok("Duration 侧幂等", nd._convert_legacy_storyboard_format(conv4_dur) == conv4_dur)
+    ok("Duration 侧全局不带分隔线 ---", not conv4_dur.split("[Recommended duration]")[1].strip().startswith("---"))
     return fails
 
 
@@ -549,7 +650,7 @@ def run_viewer_js(node):
         print("[FAIL] 看板切出的解析层缺函数（锚点漂移）")
         return 1
     harness = VIEWER_HARNESS
-    for key, val in (("__SEG__", SEG_SAMPLE), ("__V3B__", V3B_SAMPLE), ("__V1__", V1_SAMPLE)):
+    for key, val in (("__SEG__", SEG_SAMPLE), ("__V3B__", V3B_SAMPLE), ("__V1__", V1_SAMPLE), ("__V4__", V4_SAMPLE)):
         harness = harness.replace(key, json.dumps(val, ensure_ascii=False))
     code = (
         "const api = new Function(\n"
@@ -594,7 +695,7 @@ def main():
         return 2
     harness = HARNESS
     for key, val in (("__SEG__", SEG_SAMPLE), ("__V3B__", V3B_SAMPLE), ("__V2__", V2_SAMPLE),
-                     ("__V1__", V1_SAMPLE), ("__V0__", V0_SAMPLE)):
+                     ("__V1__", V1_SAMPLE), ("__V0__", V0_SAMPLE), ("__V4__", V4_SAMPLE)):
         harness = harness.replace(key, json.dumps(val, ensure_ascii=False))
     code = "const api = new Function(\n" + json.dumps(body + "\nreturn {h3SplitSource, parseStoryboard, h3ApplySegmentName};", ensure_ascii=False) + "\n)();\n" + harness
     fd, tmp = tempfile.mkstemp(suffix=".mjs", prefix="sb_fmt_")

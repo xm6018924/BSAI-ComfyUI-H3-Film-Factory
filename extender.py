@@ -15721,9 +15721,11 @@ def _h3_render_sig(payload):
 # v14.596: 分镜段标记（后端统一口径，前端 h3SplitSource 同源）。
 #   [分镜1] / [Shot 1]  —— 旧格式（一段一 clip）
 #   [段1]  / 【段1】    —— 一镜到底对口型MV格式（一段一 clip，行首锚定）
+#   ### 分镜 1：场景名【12秒】 —— v2.253 标题式分镜（段标记不带括号，行首锚定）
 # 段标记必须后接数字：脚本里的「[段间 Motion Context]」「[段末交接]」不属于段标记。
-_H3_STORYBOARD_MARKER_RE = r'[\[【]\s*(?:分镜|Shot|shot|SHOT|段|Segment|Seg)\s*\d+\s*[\]】]'
-_H3_STORYBOARD_MARKER_NUM_RE = r'[\[【]\s*(?:分镜|Shot|shot|SHOT|段|Segment|Seg)\s*(\d+)\s*[\]】]'
+# 标题式的第三条只认「标题行」或「数字后紧跟 ：/【」——正文里随口提「分镜1」不算。
+_H3_STORYBOARD_MARKER_RE = r'(?m)^[ \t]*(?:#{1,6}[ \t]*)?分镜[ \t]*\d+[ \t]*(?:[：:][^\n]*|[\[【][^\n]*)$|[\[【]\s*(?:分镜|Shot|shot|SHOT|段|Segment|Seg)\s*\d+\s*[\]】]'
+_H3_STORYBOARD_MARKER_NUM_RE = r'(?m)^[ \t]*(?:#{1,6}[ \t]*)?分镜[ \t]*(\d+)[ \t]*(?:[：:][^\n]*|[\[【][^\n]*)$|[\[【]\s*(?:分镜|Shot|shot|SHOT|段|Segment|Seg)\s*(\d+)\s*[\]】]'
 
 
 def _parse_clips_json(value: str):
@@ -17818,7 +17820,7 @@ class BSAIH3FilmFactory:
             # v14.174: lip_voice 升级为对口型驱动音频（同 lip_audio 语义）。
             # v14.270: 优先级反转 — lip_audio 最高，lip_voice 仅在 lip_audio 未接时生效。
             "lip_voice": ("AUDIO", {"forceInput": True, "tooltip": "Lip-sync drive audio (v14.174+): the complete dialogue audio. Once connected, it behaves exactly like lip_audio — (1) drives lip-sync of every CLIP; (2) all model-generated audio is discarded; (3) output sound is exactly this audio, auto-sliced per CLIP; (4) applies only when lip_audio is NOT connected — lip_audio always takes top priority (v14.270+). Typical use: connect BSAI IndexTTS-2.5 synthesis output here to drive lip-sync with TTS voice lines."}),
-            "prompt_source": ("STRING", {"forceInput": True, "tooltip": "Unified external prompt source. Auto-split at the first storyboard marker ([段N] / [分镜N] / [Shot N]): text before → global prompt, text from the marker onwards → storyboard segments (auto-create N CLIPs with prompts, names and durations). Production tables such as [运镜与接缝总表] / [人声分布总表] / [H3 管线参数] are stripped from the global prompt."}),
+            "prompt_source": ("STRING", {"forceInput": True, "tooltip": "Unified external prompt source. Auto-split at the first storyboard marker ([段N] / [分镜N] / [Shot N] / heading-style \"分镜 N：场景名【12秒】\"): text before → global prompt, text from the marker onwards → storyboard segments (auto-create N CLIPs with prompts, names and durations). Production tables such as [运镜与接缝总表] / [人声分布总表] / [H3 管线参数] are stripped from the global prompt."}),
             "prompt_pack": (
                 PROMPT_PACK_TYPE,
                 {
@@ -22493,7 +22495,8 @@ class BSAIH3FilmFactory:
         if prompt_source and clips:
             import re as _sb_re
             _marker_re = _sb_re.compile(_H3_STORYBOARD_MARKER_NUM_RE)
-            _idxs = [(int(m.group(1)), m.end()) for m in _marker_re.finditer(str(prompt_source))]
+            # v2.253: 标题式分镜的段号在 group(1)，带括号的老格式在 group(2)，两者取其一。
+            _idxs = [(int(m.group(1) or m.group(2)), m.end()) for m in _marker_re.finditer(str(prompt_source))]
             if _idxs and len(_idxs) == len(clips):
                 for _i, _clip in enumerate(clips):
                     _s_start = _idxs[_i][1]

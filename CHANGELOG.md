@@ -1,3 +1,51 @@
+## v2.253 (2026-12-25) 分镜脚本格式 v4「标题式」：`### 分镜 N：场景名【12秒】` 自动建卡 + 自动取时长
+
+### 触发场景
+用户交来一份动作片分镜脚本，形态与前几代都不同：散文全局前缀（「已按 **柳香如@图1** 为唯一锁定角色…」+
+「统一风格：电影级动作片，16:9…」+ 一条 `---`），后面 **6 个 markdown 三段式标题**
+`### 分镜 1：门口空手打倒双打手【12秒】` … `### 分镜 6：二楼终局激战收尾【12秒】`，
+每段一整段正文，段内**不写**任何时间码/区间 —— 单段时长只写在标题末尾的 `【12秒】` 里。
+
+旧口径（v3 的 `[段1]` / `【段1】`、v1 的 `[分镜1]`、v2 的 `===== prompt_N =====`）的正则都要求
+段标记**带括号**，且括号在「分镜」之前 → 这份脚本判成 version=0，**整篇安静地落进全局提示词、
+卡片一张都不建**（典型症状：看板只显示一个全局卡，CLIP 数量不跟着脚本走）。
+
+### 改动（7 处同步，两个节点 + 两层后端）
+| 文件 | 改动 |
+| --- | --- |
+| `web/extender.js` | 新增 `h3ScanHeadingSegments` / `h3HeadingDuration` / `h3HeadingName` / `h3TrimTrailingRules` / `h3BodyDurationSeconds`；`h3SplitSource` 新增 version=4 分支；`parseStoryboard` 新增 `heading_block` 分支（v3 分支改用共用的 `h3BodyDurationSeconds`，语义逐字不变） |
+| `web/js/storyboard_ref.js` | 新增 `headingSegmentMarks` / `headingDurationSeconds` / `headingSceneName` / `trimTrailingRules` / `splitHeadingBlocks`；`parseStoryboard` 在段族分支之后、旧格式之前接标题式；`segmentBlockSeconds` 增加段头 `【N秒】` 优先 |
+| `extender.py` | `_H3_STORYBOARD_MARKER_RE` / `_H3_STORYBOARD_MARKER_NUM_RE` 各加一条标题式备选（行首锚定）；重建 clip prompt 时段号改取 `group(1) or group(2)`；`prompt_source` tooltip 补格式 |
+| `storyboard_nodes/A_MiniMaxH3StoryboardRefVideo/official_prompt.py` | 新增 `_heading_segment_marks` / `_heading_duration_seconds` / `_heading_prose_subject_defs` / `_convert_heading_segment_format`；插在 `[段N]` 之后、`[分镜N]` 旧路径之前；`_segment_block_seconds` 增加段头 `【N秒】`；`_segment_style_text` 增加散文 `统一风格：` 兜底 |
+| `storyboard_nodes/A_MiniMaxH3StoryboardDuration/node.py` | 同口径 `_heading_segment_marks` / `_heading_duration_seconds` / `_strip_trailing_rules` / `_convert_heading_segment_format`（与 official_prompt.py 是复制关系，手抄同步） |
+| `tools/check_storyboard_formats.py` | 新增 `V4_SAMPLE`（3 段同构样例）+ 主节点/看板/两个 .py 四处断言，后端常量检查补标题式命中与不误判 |
+| `CHANGELOG.md` / `MILESTONES.md` | 本条 + M6 |
+
+### 口径（与三处坑）
+1. **段标记**：标题里不带括号的「分镜 N」。认标记的门槛是 **有 `###` 前缀，或数字后紧跟 `：`/`:`，或紧跟 `【12秒】` 类括号时长**——缺一条就放过，正文里随口提一句「分镜 1 要这样写」不会把整篇切碎。
+2. **时长**：`标题【N秒】` → 正文「本段时长 N 秒」→ 段头时间码 → 段内最后一个 `A-B秒` 区间末值 → 15（`.py` 侧默认 12）。**必须标题优先**：这份脚本的全局前缀写着「共 6 个分镜，每镜 12 秒，总时长 72 秒」，读正文会拿到 72（>15s 直接报超限）。
+3. **正文**：从标题行的下一行起，标题壳「：场景名【12秒】」不进 `[Shot 1]`；卡片名取标题场景名（去括号、截 30 字）。
+4. **全局前缀**：额外去掉末尾 `---` / `***` / `___` 分隔线，避免它被当成一句提示词发给模型。
+5. **角色绑定**：这份脚本没有 `[角色档案]` 段，但散文里写了 `**柳香如@图1**`。标题式分支新增 `_heading_prose_subject_defs`，只从加粗的「名称@图N」取名字（**不编造外貌描述**），于是 `@图1` 绑成 `<Subject 1>` 而不是 `<Picture 1>`；有 `[角色档案]` 时仍以档案为准。
+6. **幂等**：已是 `===== prompt_N =====` 的文本在任何一层都直接短路返回，标题式转换本身也不再被二次套壳。
+
+### 自检（离线，不加载 torch、不渲染）
+```
+python tools/check_storyboard_formats.py     # 157 项 PASS / 0 FAIL（含 STORYBOARD FORMATS OK + VIEWER OK）
+python tools/check_frontend_guard.py         # 语法 + 枚举 + GUARD OK
+python tools/check_storyboard_script.py <这份 6 段脚本> --frames 294
+python -m py_compile extender.py official_prompt.py node.py
+node --check web/extender.js web/js/storyboard_ref.js
+```
+真实脚本四层实测：`主节点 version=4 切点=230 全局=223 字 段数=6`，6 段各 12.00s，
+卡片名「门口空手打倒双打手 / 破门而入迎面群殴 / 旋转楼梯躲子弹夺枪 / 夺枪反攻二楼走廊 /
+大厅混战火花四射 / 二楼终局激战收尾」，看板 6 卡同口径，Duration 节点 `12s @0/12/24/36/48/60`
+（294 帧/段，合计 72.00 秒 / 1764 帧），`=== 四层一致，卡片自动分配可用 ===`。
+
+### 生效条件 / 回退
+`.py` 改动需重启 ComfyUI，`.js` 需浏览器 Ctrl+F5；旧格式（v0/v1/v2/v3）行为逐字不变，
+回退只需把 7 处改动还原（无数据文件、无环境变量、无启动器依赖）。
+
 ## v2.252 (2026-12-24) 一镜到底：段头锚点对齐「上一段成片末帧」（段间切镜的代码级根因）
 
 ### 实机取证

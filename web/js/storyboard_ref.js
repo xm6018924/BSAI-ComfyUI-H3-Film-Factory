@@ -243,6 +243,67 @@ function splitSegmentBlocks(raw) {
     return { globalText: stripAuxSections(prefixText), blocks };
 }
 
+// --- v2.253 「标题式分镜」：### 分镜 1：场景名【12秒】（与 web/extender.js 的
+// h3ScanHeadingSegments 同口径）。段标记是标题里**不带括号**的「分镜 N」，卡片名
+// 取「：」后面的场景名，单段时长取标题末尾的【12秒】。带括号的 [分镜1]/【段1】
+// 不进这条分支（走上面的 SEGMENT_BLOCK_RE / 下面的旧格式）。
+const HEADING_SEGMENT_LINE_RE = /^[ \t]*(#{1,6}[ \t]*)?分镜[ \t]*(\d+)[ \t]*([：:]?)[ \t]*([^\n]*)$/;
+
+function headingSegmentMarks(raw) {
+    const out = [];
+    let off = 0;
+    for (const ln of String(raw || "").split("\n")) {
+        const text = ln.replace(/\r$/, "");
+        const m = HEADING_SEGMENT_LINE_RE.exec(text);
+        if (m) {
+            const tail = (m[4] || "").trim();
+            const tagged = /^[\[【（(]/.test(tail);
+            if (m[1] || (m[3] || "") || tagged) {
+                out.push({ num: Number(m[2]), pos: off, len: ln.length, tail });
+            }
+        }
+        off += ln.length + 1;
+    }
+    return out;
+}
+
+function headingDurationSeconds(tail) {
+    const t = String(tail == null ? "" : tail);
+    const tagged = /[\[【（(][ \t]*(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)?[ \t]*[\]】）)]/i.exec(t);
+    if (tagged) return Number(tagged[1]);
+    const loose = /(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)/i.exec(t);
+    return loose ? Number(loose[1]) : null;
+}
+
+function headingSceneName(tail) {
+    let s = String(tail == null ? "" : tail).replace(/^[\s：:、\-—]+/, "");
+    s = s.replace(/[（(][^）)]*[）)]/g, " ").replace(/[【\[][^】\]]*[】\]]/g, " ");
+    s = s.replace(/\s{2,}/g, " ").trim().replace(/^[：:]\s*/, "");
+    return s.length > 90 ? s.slice(0, 88) + "…" : s;
+}
+
+function trimTrailingRules(text) {
+    const lines = String(text == null ? "" : text).split("\n");
+    while (lines.length && /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/.test(lines[lines.length - 1])) lines.pop();
+    return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function splitHeadingBlocks(raw) {
+    const marks = headingSegmentMarks(raw);
+    if (!marks.length) return null;
+    const prefixText = raw.slice(0, marks[0].pos);
+    const blocks = marks.map((mark, i) => {
+        const end = i + 1 < marks.length ? marks[i + 1].pos : raw.length;
+        return {
+            num: mark.num,
+            text: raw.slice(mark.pos + mark.len, end).trim(),
+            scene: headingSceneName(mark.tail),
+            headSec: headingDurationSeconds(mark.tail),
+        };
+    });
+    return { globalText: trimTrailingRules(stripAuxSections(prefixText)), blocks };
+}
+
 // 段内最后一个 "A-B秒" 区间的末值 = 本段时长（0-3/3-6/6-9/9-12秒 → 12；尾段 4-5.1秒 → 5.1）。
 // 段正文里的拍内节拍就是靠这条读出来的，别改成"第一个区间"或"最大区间"。
 // v14.x 根治 2026-12-21：段头时间码（00:36–00:48）优先。一镜到底脚本的子弹时间会写
@@ -250,6 +311,9 @@ function splitSegmentBlocks(raw) {
 function segmentBlockSeconds(text) {
     const raw = String(text || "");
     const head = raw.split("\n", 1)[0] || "";
+    // v2.253: 段头自带的显式时长标签【12秒】/（12秒）优先（标题式分镜的唯一权威）
+    const tag = /[\[【（(][ \t]*(\d+(?:\.\d+)?)[ \t]*(?:秒|s\b|sec)?[ \t]*[\]】）)]/i.exec(head);
+    if (tag) return Number(tag[1]);
     const tc = /^[\s：:]*(?:\[[^\]\n]{1,16}\][\s：:]*)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[-–—~至到]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(head);
     if (tc) {
         const toSec = (a, b, c) => (c == null ? Number(a) * 60 + Number(b) : Number(a) * 3600 + Number(b) * 60 + Number(c));
@@ -278,8 +342,8 @@ function segmentBlockScene(text) {
 function parseSegmentBlockClips(blocks, videoDurationSec, fallbackFrames) {
     return blocks.map((block, i) => {
         const num = block.num || i + 1;
-        const scene = segmentBlockScene(block.text);
-        let durationSec = segmentBlockSeconds(block.text);
+        const scene = block.scene || segmentBlockScene(block.text);
+        let durationSec = block.headSec != null ? Number(block.headSec) : segmentBlockSeconds(block.text);
         if (durationSec == null) durationSec = recommendedDurationSeconds(block.text);
         if (durationSec == null) durationSec = maxExplicitDurationSeconds(block.text);
         if (durationSec == null) {
@@ -315,6 +379,13 @@ function parseStoryboard(text, videoDurationSec = 0, fallbackFrames = 124, marke
                 if (segmentBlock.blocks.length > MAX_CLIPS) throw new Error(`More than the ${MAX_CLIPS} segment limit.`);
                 const clips = parseSegmentBlockClips(segmentBlock.blocks, videoDurationSec, fallbackFrames);
                 return { globalText: segmentBlock.globalText, clips, segmentBlock: true };
+            }
+            // v2.253 「### 分镜 1：场景名【12秒】」标题式分镜（看板必须与主节点同口径）
+            const headingBlock = splitHeadingBlocks(raw);
+            if (headingBlock && headingBlock.blocks.length) {
+                if (headingBlock.blocks.length > MAX_CLIPS) throw new Error(`More than the ${MAX_CLIPS} segment limit.`);
+                const clips = parseSegmentBlockClips(headingBlock.blocks, videoDurationSec, fallbackFrames);
+                return { globalText: headingBlock.globalText, clips, segmentBlock: true };
             }
             const legacy = splitLegacyStoryboard(raw);
             if (legacy && legacy.blocks.length) {
