@@ -952,6 +952,7 @@ def apply(
             # 自己的先验重画一遍，只把段头锁行（token 0..prot）原样保留，段间锚点不动。
             if str(cfg.get("pass3_scope") or "full").strip().lower().startswith("full") and _vd3 is not None:
                 try:
+                    import torch  # 本模块是懒加载, 模块级没有 torch（v2.256 首跑 NameError 的根因）
                     _nt3 = getattr(pack, "NestedTensor", None)
                     if _nt3 is None:
                         from comfy.nested_tensor import NestedTensor as _nt3  # type: ignore
@@ -973,8 +974,10 @@ def apply(
                         (int(_vd3.shape[0]), 1, int(_vd3.shape[2]), int(_vd3.shape[3]), int(_vd3.shape[4])),
                         device=_vd3.device, dtype=_vd3.dtype,
                     )
-                    if _headw3 is not None and _prot3 > 0:
-                        _mv3[:, :, :_prot3] = _headw3.to(_mv3.dtype)
+                    # 段头锁行**硬锁**：一支都不重绘（保留 Pass-2 交出来的锚点状态）。
+                    # 注意不能照抄原 mask 的头权重 —— full_span 段原 mask 全 1, 照抄等于不保护。
+                    if _prot3 > 0:
+                        _mv3[:, :, :_prot3] = 0
                     _full3 = dict(dil) if isinstance(dil, dict) else {"samples": dil}
                     _full3["noise_mask"] = _nt3((_mv3, _ma3))
                     _sig3_res = pack.MiniMaxH3UpscaleSchedule.execute(
