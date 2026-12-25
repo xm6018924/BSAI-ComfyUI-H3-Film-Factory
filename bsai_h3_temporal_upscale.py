@@ -85,6 +85,19 @@ DEFAULTS = {
     # 全幅重绘的 token 上限：2.0x 后 token 数是 4 倍，24GB 卡上超过 15 万必 abort 进程
     # （真机两次实测），超限自动走 0.5MP 前置安全档。
     "pass3_full_max_tokens": 150000,
+    # ---- v2.260 HD 坍缩档（混合档）----
+    # 病根：膨胀后 1088p 全幅 = 422K tokens（24GB 卡已两次 abort，OOM 捕不到），
+    # 所以 1088p 永远是 RefVSR「画」出来的细节 = 蜡感/毛刺，与参考成片的
+    # 「真 1088p 采样」差一个数量级的信息量。
+    # 破法：先把膨胀 latent 按 VAE 自己的 (T-2)//5*17+5 时钟**收回 24fps 网格**
+    # （87 行，保留 Pass-2 的消拖影内容），再 2.0x 放大，然后在 1088p 上**真采样**
+    # 2~3 步（87 行 × 34 × 60 = 177K tokens，与 Pass-2 实测 112K/66s 同量级），
+    # 最后用恒等 hold_map 直出 294 帧 24fps。
+    # 失败/显存不够 → 一步不动退回原来的 0.5MP 安全档（不降级、不崩进程）。
+    "hd_collapse_enable": True,
+    "hd_collapse_scheduler": "distilled_3step",
+    "hd_collapse_max_tokens": 190000,
+    "hd_collapse_min_free_gb": 9.0,
 }
 
 # 一采画布（面积目标，沿用用户画布比例 —— 不做绝对横版注入）
@@ -467,6 +480,33 @@ def hold_starts(hold_map_json):
 
 # --------------------------------------------- 跨段锚帧（guide）越界治理 v2.229
 _GUIDE_IDX_KEY = "resolved_frame_index"
+
+
+def frame_to_row(s, T):
+    """膨胀时钟的**帧号** -> 该帧所在的 **latent 行号**（与节点包同一口径）。
+
+    口径来自节点包自己用的 ``source_world_len``::
+
+        frames = 5 + 17 * ((T - 2) // 5)
+
+    即 H3 VAE 是**因果**时间压缩：头 2 行给出前 5 帧，之后每 5 行给出 17 帧
+    （87 行 -> 294 帧、207 行 -> 702 帧，本机实测对得上）。反解就在这个网格上做。
+
+    v2.260 用于 HD 坍缩档：把膨胀 latent（207 行）收回 24fps 网格（87 行）时，
+    必须按这张换算表取行，错一行整段会抖。
+    """
+    try:
+        T = int(T)
+        s = int(max(0, int(s)))
+        if T <= 0:
+            return 0
+        if s < 5:
+            return 0 if s < 2 else 1
+        g = (s - 5) // 17
+        o = (s - 5) % 17
+        return min(2 + 5 * g + min(4, (o * 5) // 17), T - 1)
+    except Exception:
+        return 0
 
 
 def source_world_len(video):
@@ -878,7 +918,153 @@ def apply(
     # v2.258: 留一份 0.5MP 网格引用 —— 1088p 全幅放不下时，改在原始网格上重绘再放大
     # （时间/空间坐标都不变，几何零风险；dil 后面是重新赋值不是就地修改，引用即可）
     _dil_pre3 = dil if (_sp > 1.0 and isinstance(dil, dict)) else None
-    if _sp > 1.0:
+
+    # ---- v2.260 HD 坍缩档：把膨胀 latent 收回 24fps 网格 → 2.0x → **1088p 真采样**
+    # 为什么这么绕：膨胀后 1088p 是 207 行（422K tokens），24GB 卡两次 abort；
+    # 收回 24fps 网格后只有 87 行（177K tokens），落在 Pass-2 实测可行区间，
+    # 于是 1088p 的高频由 DiT **真采样**给出（对齐参考成片的路子），
+    # 而不是靠 RefVSR 在放大时画出来（那才是蜡感/毛刺的根）。
+    # 消拖影不丢：收回的行来自 Pass-2 已经重绘过的膨胀 latent。
+    # 任何一步不成就原样退回本档原来的 0.5MP 安全档，不 abort、不降级几何。
+    _hd_done = False
+    if (bool(cfg.get("hd_collapse_enable", True)) and _sp > 1.0
+            and _dilated > _world_out and _t_dil > 0 and _t0_shape[2] > 0):
+        try:
+            import torch as _th
+
+            _nt_h = getattr(pack, "NestedTensor", None)
+            if _nt_h is None:
+                from comfy.nested_tensor import NestedTensor as _nt_h  # type: ignore
+
+            _ratio = float(_dilated) / float(max(1, _world_out))
+            _rows = []
+            for _j in range(int(_t0_shape[2])):
+                if _j <= 0:
+                    _f = 0
+                elif _j == 1:
+                    _f = 2
+                else:
+                    # 行 j 在**组内**的起始帧：每组 5 行 = 17 帧（组内每行 +17/5 帧）
+                    _f = 5 + 17 * ((_j - 2) // 5) + int(round(17 * ((_j - 2) % 5) / 5))
+                _rows.append(frame_to_row(int(round(_f * _ratio)), int(_t_dil)))
+
+            _vv, _aa = _split_av(dil)
+            if _vv is None:
+                raise RuntimeError("坍缩取行失败（取不到视频成员）")
+            _idx = _th.as_tensor(_rows, dtype=_th.long, device=_vv.device)
+            _cv = _vv.index_select(2, _idx)
+            # 只喂视频成员：包内 _video() 认 (T-2)%5==0，_audio() 认不到就返回 None；
+            # 音频不参与放大/重绘，收尾 _rewrap(dil, _audio0) 会把一采原音接回去。
+            _col = {"samples": _cv}
+            _log(f"HD 坍缩: 膨胀 {int(_t_dil)} 行 → 24fps 网格 {int(_cv.shape[2])} 行"
+                 f"（膨胀率 x{_ratio:.2f}；取行首 {_rows[:3]} 尾 {_rows[-2:]}）")
+
+            _uh = _args(pack.MiniMaxH3TemporalUpscaler.execute(
+                samples=_col,
+                conditioning=_cond_dil,
+                checkpoint=cfg["checkpoint"],
+                motion_mode="off (spatial only)",
+                spatial_scale=_sp,
+                spatial_checkpoint=cfg["spatial_checkpoint"],
+                latent_sharpen=float(cfg["latent_sharpen"] or 0.0),
+            ))
+            _ul = _uh[0] if _uh else None
+            if _ul is None:
+                raise RuntimeError("HD 坍缩后 2.0x 放大未返回 latent")
+            _uv, _ua = _split_av(_ul)
+            _tok_hd = (int(_uv.shape[0]) * int(_uv.shape[2])
+                       * max(1, int(_uv.shape[3]) // 2) * max(1, int(_uv.shape[4]) // 2))
+            _log(f"HD 坍缩 2.0x 完成: latent={tuple(_uv.shape)} tokens≈{_tok_hd}")
+
+            _free_hd = -1.0
+            try:
+                import gc as _gc1
+                import comfy.model_management as _mm1
+                _dev1 = _uv.device
+                _gc1.collect()
+                _mm1.soft_empty_cache()
+                _mm1.free_memory(int(float(cfg.get("hd_collapse_min_free_gb") or 9.0) * 1024 ** 3)
+                                 + 2 * 1024 ** 3, _dev1)
+                _mm1.soft_empty_cache()
+                _free_hd = float(_mm1.get_free_memory(_dev1)) / (1024 ** 3)
+            except Exception as _me1:
+                _log(f"⚠️ HD 坍缩让位失败(忽略): {type(_me1).__name__}: {_me1}")
+            _cap_hd = int(cfg.get("hd_collapse_max_tokens") or 190000)
+            _min_hd = float(cfg.get("hd_collapse_min_free_gb") or 9.0)
+            _log(f"HD 坍缩预算: free={_free_hd:.2f}GB tokens≈{_tok_hd}"
+                 f"（安全线 free>={_min_hd:g}GB 且 tokens<={_cap_hd}）")
+            if _free_hd < _min_hd or _tok_hd > _cap_hd:
+                _log(f"⚠️ HD 坍缩不可行（free={_free_hd:.2f}GB, tokens≈{_tok_hd} > {_cap_hd}）"
+                     f"→ 不冒险采样，退回本档原安全档")
+            else:
+                _prot_d = int(cfg.get("pass3_protect_tokens") or 0) or 15
+                _prot_hd = max(1, min(int(round(_prot_d / _ratio)), int(_uv.shape[2]) - 1))
+                _mk = _th.ones(
+                    (int(_uv.shape[0]), 1, int(_uv.shape[2]), int(_uv.shape[3]), int(_uv.shape[4])),
+                    device=_uv.device, dtype=_uv.dtype,
+                )
+                _mk[:, :, :_prot_hd] = 0
+                if _ua is not None:
+                    _mka = _th.zeros_like(_ua)
+                else:
+                    _mka = _th.zeros((int(_uv.shape[0]), 1, int(_uv.shape[2]), 1, 1),
+                                     device=_uv.device, dtype=_uv.dtype)
+                _dh = dict(_ul) if isinstance(_ul, dict) else {"samples": _ul}
+                _dh["noise_mask"] = _nt_h((_mk, _mka))
+
+                _sched_list = []
+                for _s in (str(cfg.get("hd_collapse_scheduler") or "").strip(),
+                           str(cfg.get("pass3_scheduler") or "").strip()):
+                    if _s and _s not in _sched_list:
+                        _sched_list.append(_s)
+                _sg = None
+                _p3h = ""
+                for _s in _sched_list:
+                    try:
+                        _sr = pack.MiniMaxH3UpscaleSchedule.execute(
+                            model=model, samples=_dh, scheduler=_s,
+                            total_steps=12, inject=0.42, skip_if_unmasked=True,
+                        )
+                        _sg = _args(_sr)[0] if _args(_sr) else None
+                    except Exception as _se:
+                        _log(f"⚠️ HD 坍缩调度 {_s} 不可用: {type(_se).__name__}: {_se}")
+                        _sg = None
+                    if _sg is not None and int(getattr(_sg, "numel", lambda: 0)()) >= 2:
+                        _p3h = _s
+                        break
+                    _sg = None
+                if _sg is None:
+                    _log("⚠️ HD 坍缩调度为空（mask 全零/调度器缺失），退回本档原安全档")
+                else:
+                    try:
+                        _oh = sample_fn(_dh, _cond_dil, _sg, int(seed) + 131)
+                    except Exception as _ea_h:
+                        if (not _neg_guides) or _cond_dil is conditioning:
+                            raise
+                        _log(f"⚠️ HD 坍缩采样失败({type(_ea_h).__name__})，改用去锚 conditioning 重试")
+                        _oh = sample_fn(_dh, _cond_dil, _sg, int(seed) + 131)
+                    _rh = dict(_dh)
+                    _rh["samples"] = _oh.get("samples", _oh) if isinstance(_oh, dict) else _oh
+                    _rh.pop("noise_mask", None)
+                    dil = _rh
+                    _wv, _ = _split_av(dil)
+                    # 恒等 hold_map：24fps 网格直接出片（294 帧 / 24fps / 1920x1088）
+                    hold_json = json.dumps({"holds": [1] * int(_world_out)})
+                    _dilated = int(_world_out)
+                    _sp_done = True
+                    _hd_done = True
+                    _log(f"HD 坍缩档完成: {_p3h} @ {_sp}x **真 1088p 采样** "
+                         f"latent={tuple(_wv.shape) if _wv is not None else '?'}"
+                         f"（段头 {_prot_hd} 行保留；恒等 hold_map 直出 {int(_world_out)} 帧 24fps）")
+        except Exception as e:
+            _hd_done = False
+            if type(e).__name__ == "OutOfMemoryError":
+                _log(f"⚠️ HD 坍缩档显存不足（{_sp}x @ 24fps 网格），退回本档原安全档")
+            else:
+                LOG.exception("[Temporal4x] HD 坍缩档失败")
+                _log(f"⚠️ HD 坍缩档失败，退回本档原安全档: {type(e).__name__}: {e}")
+
+    if _sp > 1.0 and not _hd_done:
         try:
             _r3 = _args(
                 pack.MiniMaxH3TemporalUpscaler.execute(
@@ -930,7 +1116,7 @@ def apply(
     # 实现口径与 Pass-2 一致（Crop Motion Window → 蒸馏重绘 → Merge）：
     # ① 只重绘运动窗口（静态块/背景原样保留，不会像全幅重绘那样抹平细节）；
     # ② 裁切天然跳过段头锁区（t0 从锁行之后起），不破坏 v2.249 的段间锚点。
-    if _sp_done and bool(cfg.get("pass3_enable", True)):
+    if _sp_done and not _hd_done and bool(cfg.get("pass3_enable", True)):
         _p3 = str(cfg.get("pass3_scheduler") or "").strip()
         if not _p3:
             _log("Pass-3 标量重绘已关闭（pass3_scheduler 为空），仅做空间放大")
