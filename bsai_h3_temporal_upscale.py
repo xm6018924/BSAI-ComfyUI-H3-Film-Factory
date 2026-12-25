@@ -104,6 +104,19 @@ DEFAULTS = {
     # 还驻留在卡上这 ~2GB 余量 —— 所以门槛抬到 13.5GB，并在采样前主动
     # 把放大器权重让位（下面 free_memory 目标 = 门槛 + 0.6GB）。
     "hd_collapse_min_free_gb": 13.5,
+    # v2.262：采样网格自动降档的实测安全线。
+    # 真机证据：Pass-2 = 112,953 tokens 在 free 6~9GB 稳定 66s/it；
+    # HD 2.0x = 183,503 tokens 在 free 11.66GB 仍然 abort。
+    # 于是把「真采样网格」的上限定在 11.5 万 tokens，2.0x 装不下就沿
+    # 1.55 / 1.5 / 1.45 / 1.4 / 1.35 下探（294 帧的 clip → 1.55x = 104,052）。
+    "hd_collapse_safe_tokens": 115000,
+    # 降档网格（≤11.5 万 tokens）不需要 13.5GB，沿用 Pass-2 那条低显存线。
+    "hd_collapse_min_free_reduced_gb": 8.0,
+    # v2.263 窗口化重绘（对齐教程 Crop / Merge Motion Window）：
+    # 0 = 自动（按安全线推，294 帧 / 1088p 下自动得 52 行/窗，约 106K tokens）；
+    # 窗间重叠行数做线性融合，段头锁只在首窗置 0。
+    "hd_collapse_window_rows": 0,
+    "hd_collapse_window_overlap": 17,
 }
 
 # 一采画布（面积目标，沿用用户画布比例 —— 不做绝对横版注入）
@@ -980,26 +993,75 @@ def apply(
             _log(f"HD 坍缩: 膨胀 {int(_t_dil)} 行 → 24fps 网格 {int(_cv.shape[2])} 行"
                  f"（膨胀率 x{_ratio:.2f}；取行首 {_rows[:3]} 尾 {_rows[-2:]}）")
 
+            # ---- v2.262 采样网格自动降档（2026-12-26 真机实测）----
+            # 2.0x（68×120）要 177K tokens，本机 abort；而 Pass-2 用 112,953
+            # tokens 在 free≈6~9GB 就能跑通 66s/it —— 真正可行的是「11 万量级」，
+            # 不是 17 万。所以按「token 落进实测安全区、倍率尽量高」挑网格：
+            # 档位原倍率（2.0x）优先，不行沿 1.55/1.5/1.45/1.4/1.35 下探。
+            # 采样网格降下来后，最后用 latent 三次插值直接补到 1088p ——
+            # 高频由 DiT **真采样**给出，不再让 RefVSR 凭空画 2 倍（那才是蜡感源）。
+            _src_h, _src_w = int(_t0_shape[3]), int(_t0_shape[4])
+            _tgt_h = max(2, int(round(_src_h * _sp / 2.0)) * 2)
+            _tgt_w = max(2, int(round(_src_w * _sp / 2.0)) * 2)
+            _rows_n = int(_cv.shape[2])
+            _safe_tok = int(cfg.get("hd_collapse_safe_tokens") or 115000)
+
+            def _hw_for(_s):
+                _h2 = max(2, int(round(_src_h * float(_s) / 2.0)) * 2)
+                _w2 = max(2, int(round(_src_w * float(_s) / 2.0)) * 2)
+                return _h2, _w2
+
+            _sc_hd = 0.0
+            _h_hd = _w_hd = 0
+            _tok_est = 0
+            # v2.263：满幅放不下时**优先切窗**（教程 Crop/Merge Motion Window），
+            # 只有连最小窗（22 行）都超过安全线，才退而降低采样网格倍率。
+            _cell_full = max(1, (_hw_for(float(_sp))[0] // 2) * (_hw_for(float(_sp))[1] // 2))
+            _cands = [float(_sp)]
+            if 22 * _cell_full > _safe_tok:
+                _cands += [1.55, 1.5, 1.45, 1.4, 1.35]
+            for _s in _cands:
+                if _s <= 1.0:
+                    continue
+                _h2, _w2 = _hw_for(_s)
+                _tk = int(_rows_n * max(1, _h2 // 2) * max(1, _w2 // 2))
+                if _tk > _safe_tok:
+                    continue
+                _sc_hd, _h_hd, _w_hd, _tok_est = float(_s), _h2, _w2, _tk
+                break
+            if _sc_hd <= 0.0:
+                raise RuntimeError(f"HD 坍缩无可行采样网格（rows={_rows_n}）")
+            _asp_err = abs((_w_hd / _h_hd) - (_src_w / _src_h)) / (_src_w / _src_h)
+            _log(f"HD 坍缩采样网格: {_sc_hd:g}x → latent {_h_hd}×{_w_hd}"
+                 f"（约 {_tok_est} tokens，安全线 {_safe_tok}；宽高比偏差 {_asp_err*100:.2f}%）")
+
             _uh = _args(pack.MiniMaxH3TemporalUpscaler.execute(
                 samples=_col,
                 conditioning=_cond_dil,
                 checkpoint=cfg["checkpoint"],
                 motion_mode="off (spatial only)",
-                spatial_scale=_sp,
+                spatial_scale=_sc_hd,
                 spatial_checkpoint=cfg["spatial_checkpoint"],
                 latent_sharpen=float(cfg["latent_sharpen"] or 0.0),
             ))
             _ul = _uh[0] if _uh else None
             if _ul is None:
-                raise RuntimeError("HD 坍缩后 2.0x 放大未返回 latent")
+                raise RuntimeError(f"HD 坍缩后 {_sc_hd:g}x 放大未返回 latent")
             _uv, _ua = _plain(_ul)
             _tok_hd = (int(_uv.shape[0]) * int(_uv.shape[2])
                        * max(1, int(_uv.shape[3]) // 2) * max(1, int(_uv.shape[4]) // 2))
-            _log(f"HD 坍缩 2.0x 完成: latent={tuple(_uv.shape)} tokens≈{_tok_hd}")
+            _log(f"HD 坍缩 {_sc_hd:g}x 完成: latent={tuple(_uv.shape)} tokens≈{_tok_hd}")
 
             _free_hd = -1.0
             _cap_hd = int(cfg.get("hd_collapse_max_tokens") or 190000)
-            _min_hd = float(cfg.get("hd_collapse_min_free_gb") or 13.5)
+            # v2.263：窗口化之后真正的峰值是「每窗 tokens」，不是整段 tokens。
+            # 只要能把窗口夹进安全线，就沿用 Pass-2 已经实证的低显存线 8GB；
+            # 只有连最小窗（22 行）都夹不住，才用 13.5GB 那条单遍线。
+            _cell_hd = max(1, (int(_uv.shape[3]) // 2) * (int(_uv.shape[4]) // 2))
+            if _tok_hd <= _safe_tok or 22 * _cell_hd <= _safe_tok:
+                _min_hd = float(cfg.get("hd_collapse_min_free_reduced_gb") or 8.0)
+            else:
+                _min_hd = float(cfg.get("hd_collapse_min_free_gb") or 13.5)
             _free_before = -1.0
             try:
                 import gc as _gc1
@@ -1039,64 +1101,133 @@ def apply(
             else:
                 _prot_d = int(cfg.get("pass3_protect_tokens") or 0) or 15
                 _prot_hd = max(1, min(int(round(_prot_d / _ratio)), int(_uv.shape[2]) - 1))
-                _mk = _th.ones(
-                    (int(_uv.shape[0]), 1, int(_uv.shape[2]), int(_uv.shape[3]), int(_uv.shape[4])),
-                    device=_uv.device, dtype=_uv.dtype,
-                )
-                _mk[:, :, :_prot_hd] = 0
+                _rows_total = int(_uv.shape[2])
+                _cell = max(1, (int(_uv.shape[3]) // 2) * (int(_uv.shape[4]) // 2))
+                # ---- v2.263 窗口化重绘（对齐教程 Crop / Merge Motion Window）----
+                # 整段满幅 3 步在本机 24GB 上要 177K tokens（实测 abort）；
+                # 教程的做法是「按时间窗裁出来重绘、再无缝合并」，窗口 token 小一个量级。
+                # 这里按行切窗：每窗 ≤ 安全线（115K），窗间重叠若干行做线性融合，
+                # 段头锁只在首窗置 0。任一步失败 → 整体退回安全档，绝不 abort。
+                _win = int(cfg.get("hd_collapse_window_rows") or 0)
+                if _win <= 0:
+                    # 先按安全线取能装下的最大行数，再对齐 DiT 的 (T-2)%5==0，
+                    # 最后下行夹住，保证每窗 token 真的不越线（自检抓过一次越线）。
+                    _win = _safe_tok // max(1, _cell)
+                    _win = 22 + ((max(0, _win - 22)) // 5) * 5
+                _win = min(_rows_total, _win)
+                while _win * _cell > _safe_tok and _win > 22:
+                    _win -= 5
+                if (_win - 2) % 5 != 0:
+                    _win -= ((_win - 2) % 5)
+                _win = max(2, _win)
+                _ov = int(cfg.get("hd_collapse_window_overlap") or 17)
+                _ov = max(0, min(_ov, _win - 20)) if _win > 24 else 0
+                if _win >= _rows_total:
+                    _starts = [0]
+                else:
+                    _starts = []
+                    _s0 = 0
+                    while _s0 + _win < _rows_total:
+                        _starts.append(_s0)
+                        _s0 += max(1, _win - _ov)
+                    _starts.append(_rows_total - _win)
+                    _starts = sorted(set(int(_x) for _x in _starts))
+                _log(f"HD 坍缩窗口化: {_rows_total} 行 → {len(_starts)} 窗 × {_win} 行"
+                     f"（重叠 {_ov} 行；每窗约 {_win * _cell} tokens，安全线 {_safe_tok}）")
+
                 if _ua is not None:
                     _mka = _th.zeros_like(_ua)
                 else:
-                    _mka = _th.zeros((int(_uv.shape[0]), 1, int(_uv.shape[2]), 1, 1),
+                    _mka = _th.zeros((int(_uv.shape[0]), 1, _win, 1, 1),
                                      device=_uv.device, dtype=_uv.dtype)
-                _dh = dict(_ul) if isinstance(_ul, dict) else {"samples": _ul}
-                _dh["noise_mask"] = _nt_h((_mk, _mka))
 
                 _sched_list = []
                 for _s in (str(cfg.get("hd_collapse_scheduler") or "").strip(),
                            str(cfg.get("pass3_scheduler") or "").strip()):
                     if _s and _s not in _sched_list:
                         _sched_list.append(_s)
-                _sg = None
+
+                _acc = _th.zeros((1, int(_uv.shape[1]), _rows_total,
+                                  int(_uv.shape[3]), int(_uv.shape[4])),
+                                 device=_uv.device, dtype=_th.float32)
+                _wsum = _th.zeros((1, 1, _rows_total, 1, 1), device=_uv.device, dtype=_th.float32)
                 _p3h = ""
-                for _s in _sched_list:
-                    try:
-                        _sr = pack.MiniMaxH3UpscaleSchedule.execute(
-                            model=model, samples=_dh, scheduler=_s,
-                            total_steps=12, inject=0.42, skip_if_unmasked=True,
-                        )
-                        _sg = _args(_sr)[0] if _args(_sr) else None
-                    except Exception as _se:
-                        _log(f"⚠️ HD 坍缩调度 {_s} 不可用: {type(_se).__name__}: {_se}")
-                        _sg = None
-                    if _sg is not None and int(getattr(_sg, "numel", lambda: 0)()) >= 2:
-                        _p3h = _s
-                        break
+                for _i, _st in enumerate(_starts):
+                    _se = _st + _win
+                    _segv = _uv[:, :, _st:_se]
+                    _mk = _th.ones((int(_uv.shape[0]), 1, _win, int(_uv.shape[3]), int(_uv.shape[4])),
+                                   device=_uv.device, dtype=_uv.dtype)
+                    if _st == 0:
+                        _mk[:, :, :min(_prot_hd, _win)] = 0
+                    _dh = {
+                        "samples": _nt_h((_segv, _ua)) if _ua is not None else _nt_h((_segv,)),
+                        "noise_mask": _nt_h((_mk, _mka)),
+                    }
                     _sg = None
-                if _sg is None:
-                    _log("⚠️ HD 坍缩调度为空（mask 全零/调度器缺失），退回本档原安全档")
-                else:
+                    for _s in _sched_list:
+                        try:
+                            _sr = pack.MiniMaxH3UpscaleSchedule.execute(
+                                model=model, samples=_dh, scheduler=_s,
+                                total_steps=12, inject=0.42, skip_if_unmasked=True,
+                            )
+                            _sg = _args(_sr)[0] if _args(_sr) else None
+                        except Exception as _se2:
+                            _log(f"⚠️ HD 坍缩窗{_i} 调度 {_s} 不可用: {type(_se2).__name__}: {_se2}")
+                            _sg = None
+                        if _sg is not None and int(getattr(_sg, "numel", lambda: 0)()) >= 2:
+                            _p3h = _s
+                            break
+                        _sg = None
+                    if _sg is None:
+                        raise RuntimeError(f"HD 坍缩窗{_i} 调度为空（mask 全零/调度器缺失）")
+                    _sd_i = int(seed) + 131 + _i * 17
                     try:
-                        _oh = sample_fn(_dh, _cond_dil, _sg, int(seed) + 131)
+                        _oh = sample_fn(_dh, _cond_dil, _sg, _sd_i)
                     except Exception as _ea_h:
                         if (not _neg_guides) or _cond_dil is conditioning:
                             raise
-                        _log(f"⚠️ HD 坍缩采样失败({type(_ea_h).__name__})，改用去锚 conditioning 重试")
-                        _oh = sample_fn(_dh, _cond_dil, _sg, int(seed) + 131)
+                        _log(f"⚠️ HD 坍缩窗{_i} 采样失败({type(_ea_h).__name__})，改用去锚 conditioning 重试")
+                        _oh = sample_fn(_dh, _cond_dil, _sg, _sd_i)
                     _rh = dict(_dh)
                     _rh["samples"] = _oh.get("samples", _oh) if isinstance(_oh, dict) else _oh
                     _rh.pop("noise_mask", None)
-                    # 采样产物统一回包成 NestedTensor（下游链/解码按 nested 取成员）
-                    _sv, _sa = _plain(_rh)
-                    dil = {"samples": _nt_h((_sv, _sa)) if _sa is not None else _nt_h((_sv,))}
-                    # 恒等 hold_map：24fps 网格直接出片（294 帧 / 24fps / 1920x1088）
-                    hold_json = json.dumps({"holds": [1] * int(_world_out)})
-                    _dilated = int(_world_out)
-                    _sp_done = True
-                    _hd_done = True
-                    _log(f"HD 坍缩档完成: {_p3h} @ {_sp}x **真 1088p 采样** "
-                         f"latent={tuple(_sv.shape)}"
-                         f"（段头 {_prot_hd} 行保留；恒等 hold_map 直出 {int(_world_out)} 帧 24fps）")
+                    _wv, _wa = _plain(_rh)
+                    if _wv is None:
+                        raise RuntimeError(f"HD 坍缩窗{_i} 采样未返回视频成员")
+                    # 融合权重：按**实际重叠行数**做线性互补（升/降），重叠区和恒为 1
+                    _w = _th.ones((_win,), device=_uv.device, dtype=_th.float32)
+                    _ovp = (_starts[_i - 1] + _win - _st) if _i > 0 else 0
+                    _ovn = (_st + _win - _starts[_i + 1]) if _i < len(_starts) - 1 else 0
+                    if _ovp > 0:
+                        _w[:_ovp] = _th.linspace(0.0, 1.0, _ovp + 2, device=_uv.device)[1:-1]
+                    if _ovn > 0:
+                        _w[-_ovn:] = _th.linspace(1.0, 0.0, _ovn + 2, device=_uv.device)[1:-1]
+                    _acc[:, :, _st:_se] += _wv.float() * _w.view(1, 1, -1, 1, 1)
+                    _wsum += _w.view(1, 1, -1, 1, 1)
+                    _log(f"HD 坍缩窗{_i + 1}/{len(_starts)} 完成: 行 {_st}..{_se - 1}（{_p3h}，"
+                         f"约 {_win * _cell} tokens）")
+
+                _sv = (_acc / _wsum.clamp_min(1e-6)).to(_uv.dtype)
+                _sa = _ua
+                # 补格（只有走了降档网格才需要）
+                if (int(_sv.shape[3]), int(_sv.shape[4])) != (_tgt_h, _tgt_w):
+                    import torch.nn.functional as _F1
+                    _sv = _F1.interpolate(
+                        _sv.float(),
+                        size=(int(_sv.shape[2]), int(_tgt_h), int(_tgt_w)),
+                        mode="trilinear", align_corners=False,
+                    ).to(_sv.dtype)
+                    _log(f"HD 坍缩补格: latent {_h_hd}×{_w_hd} → {_tgt_h}×{_tgt_w}"
+                         f"（{_tgt_w * 16}×{_tgt_h * 16} px，三次插值）")
+                dil = {"samples": _nt_h((_sv, _sa)) if _sa is not None else _nt_h((_sv,))}
+                # 恒等 hold_map：24fps 网格直接出片（294 帧 / 24fps / 1920x1088）
+                hold_json = json.dumps({"holds": [1] * int(_world_out)})
+                _dilated = int(_world_out)
+                _sp_done = True
+                _hd_done = True
+                _log(f"HD 坍缩档完成: {_p3h} @ {_sc_hd:g}x **真采样网格 × {len(_starts)} 窗** "
+                     f"latent={tuple(_sv.shape)}"
+                     f"（段头 {_prot_hd} 行保留；恒等 hold_map 直出 {int(_world_out)} 帧 24fps）")
         except Exception as e:
             _hd_done = False
             if type(e).__name__ == "OutOfMemoryError":

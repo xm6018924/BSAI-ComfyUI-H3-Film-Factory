@@ -21163,10 +21163,11 @@ class BSAIH3FilmFactory:
                     f"Pass-3 标量重绘({_tup.DEFAULTS.get('pass3_scheduler')}"
                     f"={_tup.DEFAULTS.get('pass3_steps')} 步/"
                     f"{_tup.DEFAULTS.get('pass3_scope')} 全幅, 段头保护自动) → hold_map 还原 24fps; "
-                    + (f"v2.260 HD 坍缩档优先: 收回 24fps 网格 → {_dff_target_mp}x → "
-                       f"{_tup.DEFAULTS.get('hd_collapse_scheduler')} 真 1088p 采样"
-                       f"(@{int(_tup.DEFAULTS.get('hd_collapse_max_tokens') or 0)//1000}K token 上限, "
-                       "超限自动退回 0.5MP 安全档); "
+                    + (f"v2.260/2.263 HD 坍缩档: 收回 24fps 网格 → {_dff_target_mp}x → "
+                       f"{_tup.DEFAULTS.get('hd_collapse_scheduler')} 真采样"
+                       f"(@{int(_tup.DEFAULTS.get('hd_collapse_safe_tokens') or 0)//1000}K 实测安全线: "
+                       "满幅装不下就按教程 Crop/Merge Motion Window 行窗口化重绘+重叠融合, "
+                       "连最小窗都夹不住才降采样网格, 绝不 abort); "
                        if _tup.DEFAULTS.get("hd_collapse_enable", True) else "")
                     +
                     f"权重 {_tup.DEFAULTS['checkpoint'].replace('minimax_h3_temporal_upscaler_4x_desmear_', '')}; "
