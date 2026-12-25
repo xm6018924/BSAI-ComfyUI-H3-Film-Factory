@@ -82,6 +82,9 @@ DEFAULTS = {
     # 段头保护行数（token）。0 = 自动（取 Pass-2 裁切 t0，缺省 15；
     # extender 会把真实 head_lock_rows 透传进来覆盖）
     "pass3_protect_tokens": 0,
+    # 全幅重绘的 token 上限：2.0x 后 token 数是 4 倍，24GB 卡上超过 15 万必 abort 进程
+    # （真机两次实测），超限自动走 0.5MP 前置安全档。
+    "pass3_full_max_tokens": 150000,
 }
 
 # 一采画布（面积目标，沿用用户画布比例 —— 不做绝对横版注入）
@@ -1016,9 +1019,16 @@ def apply(
                 if _vd3 is not None:
                     _tok3 = (int(_vd3.shape[0]) * int(_vd3.shape[2])
                              * max(1, int(_vd3.shape[3]) // 2) * max(1, int(_vd3.shape[4]) // 2))
-                _log(f"Pass-3 全幅预算: free={_free3gb:.2f}GB tokens≈{_tok3}（安全线 9GB）")
-                if _free3gb < 9.0:
-                    _log(f"⚠️ 让位后 free={_free3gb:.2f}GB < 9GB → 不冒险在全幅 1088p 上采样（会 abort 进程）")
+                # v2.259 真机第二次 abort（23:22:54）后定死: 2.0x 后 tokens 是 4 倍
+                # （207t x 34x60 -> 207t x 68x120 = 422K tokens），24GB 卡上**必然 abort**，
+                # OOM 捕不到。所以按 token 数硬闸：只有 <=150K（Pass-2 实测 112K 能跑）
+                # 才允许全幅，其余一律走 0.5MP 安全档。
+                _tok_cap = int(cfg.get("pass3_full_max_tokens") or 150000)
+                _log(f"Pass-3 全幅预算: free={_free3gb:.2f}GB tokens≈{_tok3}"
+                     f"（安全线 free>=9GB 且 tokens<={_tok_cap}）")
+                if _free3gb < 9.0 or _tok3 > _tok_cap:
+                    _log(f"⚠️ 全幅不可行（free={_free3gb:.2f}GB, tokens≈{_tok3} > {_tok_cap}）"
+                         f"→ 不冒险采样（会 abort 整个进程），改走 0.5MP 安全档")
                 else:
                     try:
                         _r3f = _polish_full(dil, _prot3)
