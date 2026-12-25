@@ -1,3 +1,46 @@
+## v2.254 (2026-12-25) 时序4x 档权重位置自愈：升级插件即可用，不再卡开工前校验
+
+### 触发场景
+5090 笔记本 kano 整合包，节点 2456 跑「BSAI 时序4x放大」直接抛：
+`渲染管道「BSAI 时序4x放大」开工前校验未通过: 时序权重解析失败 models/h3_temporal_models/minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors: FileNotFoundError`。
+权重其实在库里，只是落在**下一层**：`models/latent_upscale_models/h3_temporal_models/`（659MB De-Smear V2 + 1318MB TaoMate-RefVSR），
+而 `Minimax-H3-Temporal-Latent-Upscaler/__init__.py` 只把文件夹名注册在 `models/h3_temporal_models`，
+`extra_model_paths.yaml` 里也没有 temporal 映射 → 解析必然抛 FileNotFoundError。
+
+上一轮给它手工建了两个目录联接（C 侧 `models/h3_temporal_models` → G 盘嵌套目录；模型库顶层同名 → 嵌套目录）。
+用户口径明确：**必须做成"插件升级就能用"**，不能靠手工联接、不能靠启动脚本、不能把权重复制到 C 盘。
+
+### 改动（全部在插件内部）
+| 位置 | 改动 |
+| --- | --- |
+| `bsai_h3_temporal_upscale.py` | 新增 `_TEMPORAL_FOLDER` / `_SPATIAL_FOLDER` / `_HEAL_STATE`、`_fp()`、`_registered_temporal_dirs()`、`temporal_candidate_dirs()`、`ensure_temporal_folder(force=False)`、`_local_temporal_file(name)`；`preflight()` 改为「先自愈位置 → 再解析 → 解析失败回落本地候选扫描」 |
+| 同上 | 空间放大器兜底：`h3_temporal_models/<file>` 解析失败时，从刚自愈的目录里按文件名再找一次（两份权重都放在 `h3_temporal_models` 里的机器不再误报） |
+| `tools/check_temporal_folder_heal.py` | 新增自检：用假 `folder_paths` 造 4 种机器形态（嵌套 / 标准 / 外加根 / 缺件），断言候选命中、注册幂等、缺失时仍抛 `FileNotFoundError` 不静默降级 |
+| `README.md` / `CHANGELOG.md` | 「渲染管道速查」新增第八节（权重该放哪、自愈找哪、报错怎么读）；本条 |
+
+### 候选顺序（`temporal_candidate_dirs()`）
+1. 已注册的全部 `h3_temporal_models` 路径（`folder_names_and_paths` 首元素）；
+2. `<models_dir>/latent_upscale_models/h3_temporal_models`（**本机踩到的就是这一档**）；
+3. `<models_dir>/h3_temporal_models`；
+4. 其它任意已注册文件夹基目录下的同名子目录（`extra_model_paths.yaml` 派生根、外挂模型库都覆盖）。
+命中即 `folder_paths.add_model_folder_path(TEMPORAL_FOLDER, dir)` 追加注册，日志打印一行
+`[BSAI H3 Temporal4x] 模型目录自愈: h3_temporal_models 追加注册 1 个位置 (latent_upscale_models/h3_temporal_models)`。
+
+### 口径
+1. **只追加注册、不建联接、不复制权重**：`folder_paths.get_full_path` 走 stat 不认缓存，注册完当次运行即生效，无需重启；659MB/1318MB 权重绝不落 C 盘（用户硬约束）。
+2. **幂等**：`_HEAL_STATE` 保证每进程只扫一次；第二次调用不产生新注册，`force=True` 也不会重复加同一目录。
+3. **不写死盘符、不读启动脚本/环境变量**（自检里有一条源码断言守这个）。
+4. **缺件仍要给可读错误**：两处都没有时报错点明 `models/h3_temporal_models/` 与 `models/latent_upscale_models/h3_temporal_models/` 两个合法位置，并列出扫过的候选目录数，不静默降级成别的权重。
+5. **默认权重仍钉 De-Smear V2**：不自动换成节点包 tooltip 推荐的 v3（换权重会改出片口径，要换须显式说明）。
+
+### 验证（真机 + 桩）
+- `py_compile bsai_h3_temporal_upscale.py` 退出码 0；
+- `tools/check_temporal_folder_heal.py`：16 项全 PASS（`[统计] PASS 16 / FAIL 0`），`=== TEMPORAL FOLDER HEAL OK ===`；
+- **真机反向验证**：把上一轮手工建的 `models/h3_temporal_models` 联接摘掉（G 盘目标原样保留）后，只用插件代码跑一遍 ——
+  `改造前注册路径 [models\h3_temporal_models]（该路径不存在）→ 候选命中 models\latent_upscale_models\h3_temporal_models → 自愈追加注册 1 个位置 → 时序权重解析 659.0 MB、空间放大器 1318.2 MB`。
+  即该机器现在完全靠插件自愈，联接已撤除，不留冗余机制。
+
+
 ## v2.253 (2026-12-25) 分镜脚本格式 v4「标题式」：`### 分镜 N：场景名【12秒】` 自动建卡 + 自动取时长
 
 ### 触发场景

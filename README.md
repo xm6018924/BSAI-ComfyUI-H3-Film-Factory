@@ -461,6 +461,24 @@ Tela exposes no keyframe/mask interface, so the motion-context chain is not used
 > **完整 LoRA 文件名与强度**见 [`RENDER_PIPELINES_REFERENCE.md`](./RENDER_PIPELINES_REFERENCE.md)。
 > Full LoRA filenames & strengths: see [RENDER_PIPELINES_REFERENCE.md](./RENDER_PIPELINES_REFERENCE.md).
 
+### 八、时序4x 档权重放哪 + 开工前自动找回（v2.254）/ Temporal-4x weights & auto-discovery
+
+**两个权重文件（合计约 2 GB，按硬约束只放 G/D 等非系统盘）/ Two files, ~2 GB, keep them off the system drive**：
+
+- `minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors`（659 MB，时序 4x + De-Smear，本档默认权重）
+- `TaoMate-RefVSR-upsampler.safetensors`（1.3 GB，空间放大器，默认值 `h3_temporal_models/TaoMate-RefVSR-upsampler.safetensors`）
+
+**两种放法都认 / Either layout works**：
+
+1. `ComfyUI/models/latent_upscale_models/h3_temporal_models/` —— 整合包里最常见（跟别的空间放大器放同一层）；
+2. `ComfyUI/models/h3_temporal_models/` —— 节点包 `Minimax-H3-Temporal-Latent-Upscaler` 默认注册的那个路径。
+
+**v2.254 起开工前自动找 / v2.254 auto-discovers the folder**：按「已注册路径 → `latent_upscale_models/h3_temporal_models` → `models/h3_temporal_models` → 其它任一已注册模型根下的同名子目录」顺序扫，命中就追加注册并打印一行
+`[BSAI H3 Temporal4x] 模型目录自愈: h3_temporal_models 追加注册 1 个位置 (latent_upscale_models/h3_temporal_models)`。
+**只追加注册，不复制权重、不建联接、不碰启动器**；`folder_paths.get_full_path` 走 stat 不认缓存，注册完当次运行即生效，不用重启。两处都没有时才报错，报错里直接点明上面两个合法位置。
+
+**常见误判 / Pitfall**：看到 `时序权重解析失败 ... FileNotFoundError` **不等于权重没下载** —— 先确认它是不是躲在 `latent_upscale_models/` 里。v2.254 之前只认 `models/h3_temporal_models`，必须手工挪位或建目录联接；升级到 v2.254 后这一步不再需要。
+
 ---
 
 

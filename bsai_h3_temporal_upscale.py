@@ -158,6 +158,123 @@ def unavailable_reason() -> str:
     return _PACK_ERR or ""
 
 
+# ---------------------------------------------------------------- 模型目录自愈
+# v2.254 (2026-12-25): 时段权重目录 `h3_temporal_models` 的**位置自愈**。
+#
+# 现场问题（5090 笔记本 kano 整合包，2026-12-25）：这份 659MB 的 De-Smear V2 权重
+# 落在模型库的**下一层**——`models/latent_upscale_models/h3_temporal_models/…`，
+# 而节点包只把文件夹名注册在 `models/h3_temporal_models`，于是开工前校验直接
+# FileNotFoundError，时序4x 档永远起不来（用户只能手工建联接）。
+#
+# 升级插件就该直接能跑：这里在 preflight 之前，按**已注册的模型路径**找一遍同名
+# 子目录（含 latent_upscale_models 下、以及 extra_model_paths 里的任意根），
+# 命中就把该目录追加注册给 h3_temporal_models。全程只读 folder_paths 的根，
+# 不写死盘符、不读写启动脚本与环境变量、不复制权重。
+_TEMPORAL_FOLDER = "h3_temporal_models"
+_SPATIAL_FOLDER = "latent_upscale_models"
+_HEAL_STATE = {"done": False, "added": [], "why": ""}
+
+
+def _fp():
+    """拿 folder_paths（只在 ComfyUI 运行时存在）。"""
+    try:
+        import folder_paths  # noqa: WPS433
+        return folder_paths
+    except Exception:
+        return None
+
+
+def _registered_temporal_dirs():
+    fp = _fp()
+    if fp is None:
+        return []
+    try:
+        return [os.path.abspath(p) for p in (fp.get_folder_paths(_TEMPORAL_FOLDER) or [])]
+    except Exception:
+        return []
+
+
+def temporal_candidate_dirs():
+    """枚举可能放着 h3_temporal_models 的目录（全部从 folder_paths 的根派生）。"""
+    fp = _fp()
+    out = []
+
+    def _add(path):
+        try:
+            p = os.path.abspath(str(path))
+        except Exception:
+            return
+        if os.path.isdir(p) and p not in out:
+            out.append(p)
+
+    # 1) 已经注册给 h3_temporal_models 的路径（标准安装形态）
+    for p in _registered_temporal_dirs():
+        _add(p)
+    if fp is None:
+        return out
+    # 2) latent_upscale_models 各基目录下的 h3_temporal_models 子目录（本机这种形态）
+    try:
+        for base in fp.get_folder_paths(_SPATIAL_FOLDER) or []:
+            _add(os.path.join(base, _TEMPORAL_FOLDER))
+    except Exception:
+        pass
+    # 3) models_dir 直下的 latent_upscale_models/h3_temporal_models
+    try:
+        _add(os.path.join(fp.models_dir, _SPATIAL_FOLDER, _TEMPORAL_FOLDER))
+        # 4) models_dir 直下的 h3_temporal_models（注册表还没建时的兜底）
+        _add(os.path.join(fp.models_dir, _TEMPORAL_FOLDER))
+    except Exception:
+        pass
+    # 5) 其他任意已注册文件夹基目录里的同名子目录（extra_model_paths 自定义根）
+    try:
+        for key, val in (fp.folder_names_and_paths or {}).items():
+            bases = val[0] if isinstance(val, (tuple, list)) and val else []
+            for base in list(bases)[:8]:
+                _add(os.path.join(str(base), _TEMPORAL_FOLDER))
+    except Exception:
+        pass
+    return out
+
+
+def ensure_temporal_folder(force: bool = False):
+    """确保 h3_temporal_models 至少注册了一个真实存在的目录。
+
+    返回被追加注册的目录列表（已自愈过则为空）。只注册一次，避免每段重复追加。
+    """
+    if _HEAL_STATE["done"] and not force:
+        return list(_HEAL_STATE["added"])
+    fp = _fp()
+    if fp is None:
+        _HEAL_STATE.update(done=True, added=[], why="folder_paths 不可用")
+        return []
+    have = _registered_temporal_dirs()
+    cands = temporal_candidate_dirs()
+    added = []
+    for d in cands:
+        if any(os.path.normcase(d) == os.path.normcase(h) for h in have):
+            continue
+        try:
+            fp.add_model_folder_path(_TEMPORAL_FOLDER, d)
+            added.append(d)
+        except Exception as e:  # pragma: no cover - 依赖本机环境
+            _HEAL_STATE["why"] = f"{type(e).__name__}: {e}"
+    _HEAL_STATE.update(done=True, added=added)
+    if added:
+        print(f"[BSAI H3 Temporal4x] 模型目录自愈: h3_temporal_models 追加注册 {len(added)} 个位置 "
+              f"({', '.join(os.path.basename(os.path.dirname(d)) + '/' + os.path.basename(d) for d in added)})",
+              flush=True)
+    return added
+
+
+def _local_temporal_file(name):
+    """在候选目录里直接找文件（不走 folder_paths 缓存，folder_paths 不可用时也能兜底）。"""
+    for d in temporal_candidate_dirs():
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
 def preflight():
     """开工前校验：节点包 + 时序权重 + 空间放大器都能真正解析到文件。
 
@@ -167,18 +284,48 @@ def preflight():
     pack = load_pack()
     if pack is None:
         return False, "缺少节点包 custom_nodes/Minimax-H3-Temporal-Latent-Upscaler: " + (unavailable_reason() or "")
+
+    # v2.254: 先把 h3_temporal_models 的位置自愈一遍（权重落在 latent_upscale_models
+    # 下一层、或 extra_model_paths 自定义根里，都靠这一步接上），再解析权重。
+    ensure_temporal_folder()
+    name = DEFAULTS["checkpoint"]
+    t_path = ""
     try:
-        t_path = pack._resolve_folder_file(pack.TEMPORAL_MODELS, DEFAULTS["checkpoint"])
+        t_path = pack._resolve_folder_file(pack.TEMPORAL_MODELS, name) or ""
     except Exception as e:
-        return False, (f"时序权重解析失败 models/{pack.TEMPORAL_MODELS}/"
-                       f"{DEFAULTS['checkpoint']}: {type(e).__name__}: {e}")
+        t_path = _local_temporal_file(name)
+        if not t_path:
+            cands = temporal_candidate_dirs()
+            return False, (f"时序权重解析失败 models/{pack.TEMPORAL_MODELS}/{name}: "
+                           f"{type(e).__name__}: {e}；已扫描 {len(cands)} 个候选位置"
+                           + (f"（{', '.join(cands)}）" if cands else "")
+                           + f"，需要该文件就位：models/{pack.TEMPORAL_MODELS}/ 或 "
+                           f"models/{_SPATIAL_FOLDER}/{pack.TEMPORAL_MODELS}/")
     if not t_path or not os.path.isfile(t_path):
-        return False, f"时序权重不存在: {t_path}"
+        t_path = _local_temporal_file(name)
+    if not t_path or not os.path.isfile(t_path):
+        return False, (f"时序权重不存在: models/{pack.TEMPORAL_MODELS}/{name}"
+                       f"（也查过 models/{_SPATIAL_FOLDER}/{pack.TEMPORAL_MODELS}/）")
     try:
         s_path, s_name = pack._resolve_spatial_checkpoint(DEFAULTS["spatial_checkpoint"])
     except Exception as e:
-        return False, (f"空间放大器解析失败 models/latent_upscale_models/"
-                       f"{DEFAULTS['spatial_checkpoint']}: {type(e).__name__}: {e}")
+        s_path, s_name = "", ""
+        try:
+            # v2.254: 空间放大器的默认值写成 "h3_temporal_models/<file>"，若本机把两份
+            # 权重都放在 h3_temporal_models 里，就从刚自愈的目录里按文件名兜一次。
+            s_path = pack._resolve_folder_file(pack.SPATIAL_MODELS, DEFAULTS["spatial_checkpoint"]) or ""
+        except Exception:
+            s_path = ""
+        if not s_path:
+            base = os.path.basename(str(DEFAULTS["spatial_checkpoint"]).replace("\\", "/"))
+            for d in temporal_candidate_dirs():
+                p = os.path.join(d, base)
+                if os.path.isfile(p):
+                    s_path, s_name = p, base
+                    break
+        if not s_path:
+            return False, (f"空间放大器解析失败 models/{pack.SPATIAL_MODELS}/"
+                           f"{DEFAULTS['spatial_checkpoint']}: {type(e).__name__}: {e}")
     if not s_path or not os.path.isfile(s_path):
         return False, f"空间放大器不存在: {DEFAULTS['spatial_checkpoint']}"
     try:
