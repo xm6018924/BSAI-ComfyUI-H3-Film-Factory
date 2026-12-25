@@ -60,17 +60,28 @@ DEFAULTS = {
     "pass2_sampler": "euler",
     # 裁切窗口左右各带 1 个完整块作为过渡手柄（教程 02 同款）
     "handle_blocks": 1,
-    # 空间放大时的轻度锐化补偿（官方 02 生产档 Pass-3 取 0.08；0=关）
-    "latent_sharpen": 0.08,
+    # 空间放大时的轻度锐化补偿（官方 02 生产档：1 步取 0.08；2 步 polish 取 0.12–0.16）
+    "latent_sharpen": 0.14,
     # 每段 Pass-2 重绘消耗的额外 NFE（仅用于日志口径）
     "pass2_steps": 2,
     # v2.255: Pass-3 空间放大后的**标量重绘**（官方 02/05 的 Pass 3 Schedule）。
-    # 关键：只做 latent 空间放大、不做 1 步重绘，等于把 6 步一采的低频 latent
-    # 硬拉 2.0x —— 出来就是「整体发糊 + 放大器的边缘毛刺」。官方两个参考工作流
-    # 都必带这一步：02 = distilled_1step_polish([0.65,0.0]) / 05 = taomate_1step([0.45,0.0])。
+    # 关键：只做 latent 空间放大、不做重绘，等于把 6 步一采的低频 latent 硬拉 2.0x
+    # —— 出来就是「整体发糊 + 放大器边缘毛刺」。
+    # v2.256: 默认从 1 步提到 **2 步**（官方 tooltip 的 HD quality 档
+    # distilled_2step_polish = [0.65, 0.32, 0.0]）。1 步只能压掉放大器毛刺，
+    # 压不掉 RefVSR 在 1088p「画」出来的蜡感纹理；2 步才真正用 DiT 重建细节。
     "pass3_enable": True,
-    "pass3_scheduler": "taomate_1step",
-    "pass3_steps": 1,
+    "pass3_scheduler": "distilled_2step_polish",
+    "pass3_steps": 2,
+    # Pass-3 窗口左右各带几块过渡手柄（1 = 官方；2 = 重绘覆盖面更大、静态区更干净）
+    "pass3_handle_blocks": 2,
+    # v2.256: 重绘范围。full = **全幅**标量重绘（官方 02 口径：整段 latent 在 σ0.65 起
+    # 重绘，只把段头锁行原样保留），静态区/背景/近景皮肤也会被 DiT 重建，不再留
+    # 放大器蜡感；window = 只重绘高运动窗口（老口径，速度快但静态区仍是放大器纹理）。
+    "pass3_scope": "full",
+    # 段头保护行数（token）。0 = 自动（取 Pass-2 裁切 t0，缺省 15；
+    # extender 会把真实 head_lock_rows 透传进来覆盖）
+    "pass3_protect_tokens": 0,
 }
 
 # 一采画布（面积目标，沿用用户画布比例 —— 不做绝对横版注入）
@@ -620,6 +631,8 @@ def apply(
     latent_sharpen=None,
     pass3_enable=None,
     pass3_scheduler=None,
+    pass3_scope=None,
+    pass3_protect_tokens=None,
     tag="",
 ):
     """段尾就地时序修复 + 空间放大。
@@ -655,6 +668,8 @@ def apply(
         ("latent_sharpen", latent_sharpen),
         ("pass3_enable", pass3_enable),
         ("pass3_scheduler", pass3_scheduler),
+        ("pass3_scope", pass3_scope),
+        ("pass3_protect_tokens", pass3_protect_tokens),
     ):
         if v is not None:
             cfg[k] = v
@@ -899,36 +914,72 @@ def apply(
             LOG.exception("[Temporal4x] 空间放大失败")
             _log(f"⚠️ 空间放大失败，保留 {_t_dil} 帧原分辨率 latent: {type(e).__name__}: {e}")
 
-    # ---- Pass-3b (v2.255): 空间放大后的**标量重绘**（官方 02/05 的 Pass 3 Schedule）
+    # ---- Pass-3b (v2.255 / v2.256): 空间放大后的**标量重绘**（官方 02/05 的 Pass 3 Schedule）
     # 官方两个参考工作流都不是「只放大」：02 = 2.0x + distilled_1step_polish，
     # 05 = 1.6x TaoMate + taomate_1step。少这一步，2.0x 只是把 6 步一采的低频
     # latent 用 RefVSR 硬拉大一倍 —— 出片必然「整体发糊 + 边缘毛刺/双边」。
-    # 实现口径与 Pass-2 完全一致（Crop Motion Window → 1 步蒸馏 → Merge）：
-    # ① 只重绘高运动窗口，静态块/背景原样保留（不会像全幅重绘那样把整片细节抹平）；
+    # v2.256: 默认 1 步 → **2 步**（distilled_2step_polish = [0.65,0.32,0.0]，官方
+    # tooltip 的 HD quality 档）+ 手柄 1 → 2 块 + 锐化 0.08 → 0.14：
+    # 1 步只能压掉放大器毛刺，压不掉 1088p 上的蜡感纹理，2 步才真正用 DiT 重建。
+    # 实现口径与 Pass-2 一致（Crop Motion Window → 蒸馏重绘 → Merge）：
+    # ① 只重绘运动窗口（静态块/背景原样保留，不会像全幅重绘那样抹平细节）；
     # ② 裁切天然跳过段头锁区（t0 从锁行之后起），不破坏 v2.249 的段间锚点。
     if _sp_done and bool(cfg.get("pass3_enable", True)):
         _p3 = str(cfg.get("pass3_scheduler") or "").strip()
         if not _p3:
             _log("Pass-3 标量重绘已关闭（pass3_scheduler 为空），仅做空间放大")
         else:
-            try:
-                _c3 = _args(
-                    pack.MiniMaxH3CropMotionWindow.execute(
-                        samples=dil, conditioning=cond_d, handle_blocks=int(cfg["handle_blocks"])
-                    )
-                )
-                _cr3, _cr3_cond, _plan3_json, _cg3 = (_c3 + (None,) * 4)[:4]
-                _plan3 = {}
+            _done3 = False
+            _vd3, _ad3 = _split_av(dil)
+            # 段头保护行数：extender 透传的真实 head_lock_rows 优先，其次 Pass-2 裁切 t0
+            _prot3 = int(cfg.get("pass3_protect_tokens") or 0)
+            if _prot3 <= 0:
                 try:
-                    _plan3 = json.loads(_plan3_json) if isinstance(_plan3_json, str) else (_plan3_json or {})
+                    _prot3 = int(_plan.get("t0") or 0)
                 except Exception:
-                    _plan3 = {}
-                if not _plan3.get("cropped", False):
-                    _log(f"Pass-3 无需窗口重绘（{_plan3.get('reason', 'unmasked')}），保留纯放大结果")
-                else:
+                    _prot3 = 0
+            if _prot3 <= 0:
+                _prot3 = 15
+            if _vd3 is not None:
+                _prot3 = max(0, min(_prot3, int(_vd3.shape[2]) - 1))
+            else:
+                _prot3 = 0
+
+            # ---- Pass-3b-1 (v2.256): **全幅**标量重绘（官方 02 口径）
+            # 为什么必须全幅：RefVSR 把 0.5MP latent 拉到 2.0x 时是"画"细节，静态区/
+            # 背景/近景皮肤都会留下蜡感纹理；只重绘运动窗口时，静态镜头（近景特写）
+            # 一点都修不到。全幅 + σ0.65 起 2 步，等于让 DiT 在这张 1088p latent 上按
+            # 自己的先验重画一遍，只把段头锁行（token 0..prot）原样保留，段间锚点不动。
+            if str(cfg.get("pass3_scope") or "full").strip().lower().startswith("full") and _vd3 is not None:
+                try:
+                    _nt3 = getattr(pack, "NestedTensor", None)
+                    if _nt3 is None:
+                        from comfy.nested_tensor import NestedTensor as _nt3  # type: ignore
+                    _base_mask = dil.get("noise_mask") if isinstance(dil, dict) else None
+                    _ma3 = None
+                    _headw3 = None
+                    if _base_mask is not None and getattr(_base_mask, "is_nested", False):
+                        _bmv3, _bma3 = _base_mask.unbind()
+                        _headw3 = _bmv3[:, :, :_prot3].clone()
+                        _ma3 = _bma3
+                    if _ma3 is None and _ad3 is not None:
+                        _ma3 = torch.zeros_like(_ad3)
+                    if _ma3 is None:
+                        _ma3 = torch.zeros(
+                            (int(_vd3.shape[0]), 1, int(_vd3.shape[2]), 1, 1),
+                            device=_vd3.device, dtype=_vd3.dtype,
+                        )
+                    _mv3 = torch.ones(
+                        (int(_vd3.shape[0]), 1, int(_vd3.shape[2]), int(_vd3.shape[3]), int(_vd3.shape[4])),
+                        device=_vd3.device, dtype=_vd3.dtype,
+                    )
+                    if _headw3 is not None and _prot3 > 0:
+                        _mv3[:, :, :_prot3] = _headw3.to(_mv3.dtype)
+                    _full3 = dict(dil) if isinstance(dil, dict) else {"samples": dil}
+                    _full3["noise_mask"] = _nt3((_mv3, _ma3))
                     _sig3_res = pack.MiniMaxH3UpscaleSchedule.execute(
                         model=model,
-                        samples=_cr3,
+                        samples=_full3,
                         scheduler=_p3,
                         total_steps=12,
                         inject=0.42,
@@ -939,33 +990,89 @@ def apply(
                         _log(f"⚠️ Pass-3 调度为空（{_p3}），跳过标量重绘")
                     else:
                         try:
-                            _s3 = sample_fn(_cr3, _cr3_cond, _sig3, int(seed) + 131)
+                            _s3 = sample_fn(_full3, _cond_p2, _sig3, int(seed) + 131)
                         except Exception as _e_anchor3:
                             if (not _neg_guides) or _cond_p2 is cond_d:
                                 raise
-                            _log(f"⚠️ 带声音锚的 Pass-3 采样失败({type(_e_anchor3).__name__})，改用去锚 conditioning 重试")
-                            _s3 = sample_fn(_cr3, cond_d, _sig3, int(seed) + 131)
-                        _m3 = _args(
-                            pack.MiniMaxH3MergeMotionWindow.execute(
-                                full_samples=dil,
-                                sampled_crop={"samples": _s3},
-                                stitch_plan=_plan3_json,
-                            )
+                            _log(f"⚠️ 带声音锚的 Pass-3 采样失败({type(_e_anchor3).__name__})，"
+                                 f"改用去锚 conditioning 重试")
+                            _s3 = sample_fn(_full3, cond_d, _sig3, int(seed) + 131)
+                        _nr3 = dict(_full3)
+                        _nr3["samples"] = _s3.get("samples", _s3) if isinstance(_s3, dict) else _s3
+                        _nr3.pop("noise_mask", None)
+                        dil = _nr3
+                        _done3 = True
+                        _log(f"Pass-3 全幅标量重绘完成: {_p3}"
+                             f"({int(cfg.get('pass3_steps') or 0)} 步) @ {_sp}x 全幅 "
+                             f"latent={tuple(_vd3.shape)}（段头 {_prot3} 行保持原样）")
+                except Exception as e:
+                    if type(e).__name__ == "OutOfMemoryError":
+                        _log(f"⚠️ Pass-3 全幅重绘显存不足（{_sp}x 全幅），改走窗口重绘")
+                    else:
+                        LOG.exception("[Temporal4x] Pass-3 全幅重绘失败")
+                        _log(f"⚠️ Pass-3 全幅重绘失败，改走窗口重绘: {type(e).__name__}: {e}")
+
+            # ---- Pass-3b-2: 只重绘高运动窗口（pass3_scope=window，或全幅重绘失败时兜底）
+            if not _done3:
+                try:
+                    _c3 = _args(
+                        pack.MiniMaxH3CropMotionWindow.execute(
+                            samples=dil,
+                            conditioning=cond_d,
+                            handle_blocks=int(cfg.get("pass3_handle_blocks", cfg["handle_blocks"])),
                         )
-                        if _m3 and isinstance(_m3[0], dict) and _m3[0].get("samples") is not None:
-                            dil = _m3[0]
-                            _log(f"Pass-3 标量重绘完成: {_p3} @ {_sp}x "
-                                 f"tokens[{_plan3.get('t0')}:{_plan3.get('t1')}]"
-                                 f"（修掉放大器的糊边/毛刺，静态区原样保留）")
+                    )
+                    _cr3, _cr3_cond, _plan3_json, _cg3 = (_c3 + (None,) * 4)[:4]
+                    _plan3 = {}
+                    try:
+                        _plan3 = json.loads(_plan3_json) if isinstance(_plan3_json, str) else (_plan3_json or {})
+                    except Exception:
+                        _plan3 = {}
+                    if not _plan3.get("cropped", False):
+                        _log(f"Pass-3 无需窗口重绘（{_plan3.get('reason', 'unmasked')}），保留纯放大结果")
+                    else:
+                        _sig3_res = pack.MiniMaxH3UpscaleSchedule.execute(
+                            model=model,
+                            samples=_cr3,
+                            scheduler=_p3,
+                            total_steps=12,
+                            inject=0.42,
+                            skip_if_unmasked=True,
+                        )
+                        _sig3 = _args(_sig3_res)[0] if _args(_sig3_res) else None
+                        if _sig3 is None or int(getattr(_sig3, "numel", lambda: 0)()) < 2:
+                            _log(f"⚠️ Pass-3 调度为空（{_p3}），跳过标量重绘")
                         else:
-                            _log("⚠️ Pass-3 Merge 未返回 latent，保留纯放大结果")
-            except Exception as e:
-                if type(e).__name__ == "OutOfMemoryError":
-                    _log(f"⚠️ Pass-3 标量重绘显存不足（{_sp}x 窗口重绘），本段保留纯放大结果；"
-                         f"要根治请把 spatial_scale 降到 1.6 或改用 distilled_1step_polish")
-                else:
-                    LOG.exception("[Temporal4x] Pass-3 标量重绘失败")
-                    _log(f"⚠️ Pass-3 标量重绘失败（保留纯放大结果）: {type(e).__name__}: {e}")
+                            try:
+                                _s3 = sample_fn(_cr3, _cr3_cond, _sig3, int(seed) + 131)
+                            except Exception as _e_anchor3:
+                                if (not _neg_guides) or _cond_p2 is cond_d:
+                                    raise
+                                _log(f"⚠️ 带声音锚的 Pass-3 采样失败({type(_e_anchor3).__name__})，"
+                                     f"改用去锚 conditioning 重试")
+                                _s3 = sample_fn(_cr3, cond_d, _sig3, int(seed) + 131)
+                            _m3 = _args(
+                                pack.MiniMaxH3MergeMotionWindow.execute(
+                                    full_samples=dil,
+                                    sampled_crop={"samples": _s3},
+                                    stitch_plan=_plan3_json,
+                                )
+                            )
+                            if _m3 and isinstance(_m3[0], dict) and _m3[0].get("samples") is not None:
+                                dil = _m3[0]
+                                _log(f"Pass-3 窗口标量重绘完成: {_p3}"
+                                     f"({int(cfg.get('pass3_steps') or 0)} 步) @ {_sp}x "
+                                     f"tokens[{_plan3.get('t0')}:{_plan3.get('t1')}]"
+                                     f"/手柄 {int(cfg.get('pass3_handle_blocks', 1))} 块")
+                            else:
+                                _log("⚠️ Pass-3 Merge 未返回 latent，保留纯放大结果")
+                except Exception as e:
+                    if type(e).__name__ == "OutOfMemoryError":
+                        _log(f"⚠️ Pass-3 窗口重绘显存不足（{_sp}x），本段保留纯放大结果；"
+                             f"要根治请把 spatial_scale 降到 1.6 或改用 distilled_1step_polish")
+                    else:
+                        LOG.exception("[Temporal4x] Pass-3 窗口重绘失败")
+                        _log(f"⚠️ Pass-3 窗口重绘失败（保留纯放大结果）: {type(e).__name__}: {e}")
 
     # ---- 收尾：音频成员换回一采原样（音频不参与重绘，解码必须留在原始时钟）
     try:

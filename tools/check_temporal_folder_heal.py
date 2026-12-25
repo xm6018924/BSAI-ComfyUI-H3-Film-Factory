@@ -182,8 +182,23 @@ def main():
         ok("DEFAULTS 带 Pass-3 开关与调度",
            bool(mod.DEFAULTS.get("pass3_enable")) and bool(str(mod.DEFAULTS.get("pass3_scheduler") or "")),
            (mod.DEFAULTS.get("pass3_enable"), mod.DEFAULTS.get("pass3_scheduler")))
-        ok("latent_sharpen 按官方 02 取 0.08",
-           abs(float(mod.DEFAULTS["latent_sharpen"]) - 0.08) < 1e-9, mod.DEFAULTS["latent_sharpen"])
+        ok("Pass-3 默认 2 步 HD polish（v2.256）",
+           str(mod.DEFAULTS.get("pass3_scheduler")) == "distilled_2step_polish"
+           and int(mod.DEFAULTS.get("pass3_steps") or 0) == 2,
+           (mod.DEFAULTS.get("pass3_scheduler"), mod.DEFAULTS.get("pass3_steps")))
+        ok("Pass-3 手柄块数 ≥1 且可从档位单独覆盖",
+           int(mod.DEFAULTS.get("pass3_handle_blocks") or 0) >= 1, mod.DEFAULTS.get("pass3_handle_blocks"))
+        ok("latent_sharpen 按 2 步 polish 取 0.12–0.16",
+           0.12 <= float(mod.DEFAULTS["latent_sharpen"]) <= 0.16, mod.DEFAULTS["latent_sharpen"])
+        ok("Pass-3 默认全幅重绘（静态区也重建，v2.256）",
+           str(mod.DEFAULTS.get("pass3_scope")) == "full", mod.DEFAULTS.get("pass3_scope"))
+        ok("Pass-3 段头保护为自动口径（0=自动取 head_lock_rows/t0）",
+           int(mod.DEFAULTS.get("pass3_protect_tokens") or 0) == 0,
+           mod.DEFAULTS.get("pass3_protect_tokens"))
+        import inspect as _insp
+        _sig = _insp.signature(mod.apply).parameters
+        ok("apply() 已对外开放 pass3_scope / pass3_protect_tokens",
+           "pass3_scope" in _sig and "pass3_protect_tokens" in _sig, list(_sig)[-4:])
         n_v2, p_v2, fb_v2 = mod.resolve_checkpoint()
         ok("本机只有 V2 时回退到 V2 且标记回退", n_v2 == CKPT and p_v2 != "" and fb_v2, (n_v2, p_v2, fb_v2))
         touch(os.path.join(nested, V3))

@@ -13684,6 +13684,9 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 latent_sharpen=_tup_cfg.get("latent_sharpen"),
                 pass3_enable=_tup_cfg.get("pass3_enable"),
                 pass3_scheduler=_tup_cfg.get("pass3_scheduler"),
+                # v2.256: Pass-3 全幅重绘 —— 段头锁行数必须由本段真实 head_lock_rows 说了算，
+                # 否则 1088p 全幅重绘会把段间锚点重画掉（一镜到底接缝必断）。
+                pass3_protect_tokens=int(_FF_SEAM_CACHE.get("head_lock_rows") or 0) or None,
                 tag=f"clip{int(clip_index) + 1}",
             )
             if _tup_res and _tup_res.get("samples") is not None:
@@ -21157,7 +21160,9 @@ class BSAIH3FilmFactory:
                     f"({_tup.DEFAULTS['motion_mode']}) + 2 步蒸馏窗口重绘"
                     f"({_tup.DEFAULTS['pass2_scheduler']}) → 标量 {_dff_target_mp}x 空间放大"
                     f"({_tup.DEFAULTS['spatial_checkpoint'].split('/')[-1]}) + "
-                    f"Pass-3 标量重绘({_tup.DEFAULTS.get('pass3_scheduler')}) → hold_map 还原 24fps; "
+                    f"Pass-3 标量重绘({_tup.DEFAULTS.get('pass3_scheduler')}"
+                    f"={_tup.DEFAULTS.get('pass3_steps')} 步/"
+                    f"{_tup.DEFAULTS.get('pass3_scope')} 全幅, 段头保护自动) → hold_map 还原 24fps; "
                     f"权重 {_tup.DEFAULTS['checkpoint'].replace('minimax_h3_temporal_upscaler_4x_desmear_', '')}; "
                     "工厂二采已由时序 pass 承担(不叠加)",
                     flush=True,
