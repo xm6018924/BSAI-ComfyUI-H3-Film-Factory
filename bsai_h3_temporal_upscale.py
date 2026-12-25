@@ -936,6 +936,21 @@ def apply(
             if _nt_h is None:
                 from comfy.nested_tensor import NestedTensor as _nt_h  # type: ignore
 
+            def _plain(_x):
+                """dict / NestedTensor → (video 普通张量, audio|None)。
+
+                v2.260 真渲坑 #1（00:22:17）：`_split_av()` 对 **dict** 入参只回
+                `samples.get("samples")`，也就是**原样返回 NestedTensor**，没有
+                unbind —— 直接 `.index_select()` 会抛
+                `AttributeError: 'NestedTensor' object has no attribute 'index_select'`。
+                这里一律先拆成普通张量再动手。
+                """
+                _r = _x.get("samples") if isinstance(_x, dict) else _x
+                if getattr(_r, "is_nested", False):
+                    _ps = list(_r.unbind())
+                    return _ps[0], (_ps[1] if len(_ps) > 1 else None)
+                return _r, None
+
             _ratio = float(_dilated) / float(max(1, _world_out))
             _rows = []
             for _j in range(int(_t0_shape[2])):
@@ -948,7 +963,7 @@ def apply(
                     _f = 5 + 17 * ((_j - 2) // 5) + int(round(17 * ((_j - 2) % 5) / 5))
                 _rows.append(frame_to_row(int(round(_f * _ratio)), int(_t_dil)))
 
-            _vv, _aa = _split_av(dil)
+            _vv, _aa = _plain(dil)
             if _vv is None:
                 raise RuntimeError("坍缩取行失败（取不到视频成员）")
             _idx = _th.as_tensor(_rows, dtype=_th.long, device=_vv.device)
@@ -971,7 +986,7 @@ def apply(
             _ul = _uh[0] if _uh else None
             if _ul is None:
                 raise RuntimeError("HD 坍缩后 2.0x 放大未返回 latent")
-            _uv, _ua = _split_av(_ul)
+            _uv, _ua = _plain(_ul)
             _tok_hd = (int(_uv.shape[0]) * int(_uv.shape[2])
                        * max(1, int(_uv.shape[3]) // 2) * max(1, int(_uv.shape[4]) // 2))
             _log(f"HD 坍缩 2.0x 完成: latent={tuple(_uv.shape)} tokens≈{_tok_hd}")
@@ -1046,15 +1061,16 @@ def apply(
                     _rh = dict(_dh)
                     _rh["samples"] = _oh.get("samples", _oh) if isinstance(_oh, dict) else _oh
                     _rh.pop("noise_mask", None)
-                    dil = _rh
-                    _wv, _ = _split_av(dil)
+                    # 采样产物统一回包成 NestedTensor（下游链/解码按 nested 取成员）
+                    _sv, _sa = _plain(_rh)
+                    dil = {"samples": _nt_h((_sv, _sa)) if _sa is not None else _nt_h((_sv,))}
                     # 恒等 hold_map：24fps 网格直接出片（294 帧 / 24fps / 1920x1088）
                     hold_json = json.dumps({"holds": [1] * int(_world_out)})
                     _dilated = int(_world_out)
                     _sp_done = True
                     _hd_done = True
                     _log(f"HD 坍缩档完成: {_p3h} @ {_sp}x **真 1088p 采样** "
-                         f"latent={tuple(_wv.shape) if _wv is not None else '?'}"
+                         f"latent={tuple(_sv.shape)}"
                          f"（段头 {_prot_hd} 行保留；恒等 hold_map 直出 {int(_world_out)} 帧 24fps）")
         except Exception as e:
             _hd_done = False

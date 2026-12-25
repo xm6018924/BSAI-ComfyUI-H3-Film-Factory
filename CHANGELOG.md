@@ -22,6 +22,13 @@ v2.256/v2.258/v2.259 出片（`_1_1798213708`，294f/1920x1088）仍「软主体
 | 同上 | 段头锁沿用：`pass3_protect_tokens`（膨胀 token 行）按膨胀率折算到 24fps 网格后置 0 硬锁，段间锚点不动 |
 | `extender.py` | 档位横幅补一行 v2.260 HD 坍缩档说明（纯文案，不改参数口径） |
 
+### 踩坑（真渲 2026-12-26 00:22:17，已修）
+- `_split_av()` 对 **dict** 入参只返回 `samples.get("samples")`，也就是**原样返回 NestedTensor**，没有 unbind；
+  坍缩取行时 `.index_select()` 直接抛 `AttributeError: 'NestedTensor' object has no attribute 'index_select'`。
+  → 新增局部 `_plain()`（dict/NestedTensor → 普通视频张量 + audio），取行与建 mask 前先拆；
+  采样产物统一回包成 NestedTensor。
+- 该次失败**按设计退回 0.5MP 安全档**（00:22:47 起照常出片、进程未崩），说明兜底链路是对的：
+  `_1_1798216181` 就是退回后的产物，画质与上一版同级。
 ### 验证口径
 - `py_compile`（G 正本 + kano 检出）通过；`tools/check_temporal_folder_heal.py` **27/27 PASS**。
 - 行映射纯数学自检：`T=87->294 帧`、`T=207->702 帧` 与节点包 `source_world_len` 完全一致；
