@@ -1,3 +1,38 @@
+## v2.255 (2026-12-25) 时序4x 档对齐官方三段式：V3 权重 + Pass-3 标量重绘（根治「毛刺 + 糊/拖影」）
+
+### 触发场景
+「BSAI 时序4x放大 (0.5MP→2.0x 消拖影)」出片（clip `_1_1798205212`，294f/24fps/1920x1088）出现
+**成片大段发糊 + 边缘毛刺/双边**。逐项对照上游参考工作流与节点包文档后定位到两处「少做」：
+
+1. **权重还是 V2**：本档 `DEFAULTS["checkpoint"]` 钉死 `..._desmear_v2_bf16.safetensors`。
+   上游节点包 3.0.0 起官方推荐 **V3**，V3 才带
+   `MotionWarpTemporalResampler`（逐像素光流对齐，专治 40–120px 帧间大位移）、
+   宽场 **fp32 DeGhost** 桥（±64px 窗式 3D 注意力）与 `C16MotionRefiner`（ch16..23 侧头）。
+   本档内容（打斗/挥臂/甩镜）正是 V2 会残留拖影与毛刺的那一类。
+2. **Pass-3 只放大、不重绘**：官方 02 生产档 = `2.0x + latent_sharpen 0.08 + Pass-3 Schedule`
+   （`distilled_1step_polish`），官方 05 = `1.6x TaoMate + taomate_1step`。
+   本档原来 `latent_sharpen=0.0` 且空间放大后 **0 步**：等于把 6 步一采的低频 latent
+   用 RefVSR 硬拉大一倍 —— 结果必然是整体发糊、边缘出毛刺。
+
+### 改动（全部在插件内部，不碰启动器/环境变量）
+| 位置 | 改动 |
+| --- | --- |
+| `bsai_h3_temporal_upscale.py` | 新增 `CHECKPOINT_CHAIN`(V3→V2→V1) 与 `resolve_checkpoint()`；`DEFAULTS["checkpoint"]` 改 V3，缺件时**显式回退并打印原因**；`preflight()` 同口径解析 |
+| 同上 | 新增 `pass3_enable=True` / `pass3_scheduler="taomate_1step"` / `pass3_steps=1`；`latent_sharpen` 0.0 → **0.08**（官方 02 口径） |
+| 同上 | `apply()` 新增 **Pass-3b 标量重绘**：空间放大后 `Crop Motion Window → 1 步蒸馏 → Merge`，与 Pass-2 完全同口径；只重绘高运动窗口，静态区/背景原样保留；裁切天然跳过段头锁区（不破坏 v2.249 段间锚点） |
+| 同上 | 运动 mask 重铺：`Merge` 会摘 `noise_mask`、空间档会把它写成全零 → 用膨胀阶段原 mask 按新几何最近邻重铺（token 活性不变），Pass-3 才有靶区 |
+| `extender.py` | 透传 `pass3_enable` / `pass3_scheduler`；开工报错文案由「只认 v2」改「v3（或回退 v2）」；档位横幅打印 Pass-3 与当前权重 |
+
+### 验证口径
+- 出片 `_1_1798205212` 量化：帧差中位 6.42，4 帧分组「组内 6.48 / 组间 15.61」= 时序结构正常；
+  问题集中在锐度（`lapvar` 区间 104–2255）与 f180 附近手臂/黑衣厚糊双边 → 与本条两处「少做」对应。
+- V3 权重落地：`models/latent_upscale_models/h3_temporal_models/minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors`
+  （661MB，safetensors 头 `model_version=v3a / has_motion_warp=1 / has_c16_head=1 / deghost_fp32_norm=1`）。
+- 缺 V3 时本档仍能跑（回退 V2，日志明写回退），不会开工即失败。
+
+### 回滚
+把 `DEFAULTS["pass3_enable"]` 置 `False` 即回到「纯放大」；把 `checkpoint` 写回 `..._v2_bf16` 即回 V2。
+
 ## v2.254 (2026-12-25) 时序4x 档权重位置自愈：升级插件即可用，不再卡开工前校验
 
 ### 触发场景

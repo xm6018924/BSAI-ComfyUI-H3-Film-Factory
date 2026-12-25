@@ -175,6 +175,22 @@ def main():
         ok("外加根的同名子目录也被接上",
            any(os.path.normcase(a) == os.path.normcase(extra) for a in added_d), added_d)
 
+        # ---- E v2.255 权重档位链（V3 优先 / 缺件显式回退 V2） ----
+        print("[E] 时序权重档位链 V3→V2→V1")
+        V3 = mod.CHECKPOINT_CHAIN[0]
+        ok("DEFAULTS 首选 V3", mod.DEFAULTS["checkpoint"] == V3, mod.DEFAULTS["checkpoint"])
+        ok("DEFAULTS 带 Pass-3 开关与调度",
+           bool(mod.DEFAULTS.get("pass3_enable")) and bool(str(mod.DEFAULTS.get("pass3_scheduler") or "")),
+           (mod.DEFAULTS.get("pass3_enable"), mod.DEFAULTS.get("pass3_scheduler")))
+        ok("latent_sharpen 按官方 02 取 0.08",
+           abs(float(mod.DEFAULTS["latent_sharpen"]) - 0.08) < 1e-9, mod.DEFAULTS["latent_sharpen"])
+        n_v2, p_v2, fb_v2 = mod.resolve_checkpoint()
+        ok("本机只有 V2 时回退到 V2 且标记回退", n_v2 == CKPT and p_v2 != "" and fb_v2, (n_v2, p_v2, fb_v2))
+        touch(os.path.join(nested, V3))
+        n_v3, p_v3, fb_v3 = mod.resolve_checkpoint()
+        ok("V3 就位后优先生效且不再标记回退", n_v3 == V3 and p_v3 != "" and (not fb_v3), (n_v3, p_v3, fb_v3))
+        os.remove(os.path.join(nested, V3))
+
         # ---- C 缺件形态 ----
         print("[C] 两处都没有权重")
         for p in (os.path.join(nested, CKPT), os.path.join(std, CKPT), os.path.join(extra, CKPT)):
@@ -188,6 +204,9 @@ def main():
         except FileNotFoundError:
             got = "FileNotFoundError"
         ok("缺件时解析确实抛 FileNotFoundError（不静默降级）", got == "FileNotFoundError")
+        n_none, p_none, _fb_none = mod.resolve_checkpoint()
+        ok("两档都缺时返回链首名 + 空路径（由调用方报错）",
+           n_none == mod.CHECKPOINT_CHAIN[0] and p_none == "", (n_none, p_none))
     finally:
         sys.modules.pop("folder_paths", None)
         shutil.rmtree(tmp, ignore_errors=True)

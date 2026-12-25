@@ -34,9 +34,21 @@ LOG = logging.getLogger("BSAI.H3.TemporalUpscale")
 
 # ---------------------------------------------------------------- 档位默认值
 # 全部为「插件内部代码默认值」，不读启动脚本、不读环境变量（口径只由插件自身提供）。
+# v2.255 (2026-12-25): 时序权重档位链 —— 官方从 3.0.0 起推荐 **V3**。
+# V2（DeGhostTemporalBridge 单档）在 40–120px 帧间大位移（打斗/甩镜/挥臂）上
+# 仍会残留拖影 + 边缘毛刺；V3 加了 MotionWarpTemporalResampler（逐像素光流对齐）、
+# fp32 宽场 DeGhost 桥（±64px）与 C16MotionRefiner（ch16..23 侧头），正是这一类
+# 伪影的对症项。本档优先 V3，缺文件时**明确回退** V2（打印日志，不静默降级）。
+CHECKPOINT_CHAIN = (
+    "minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors",
+    "minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors",
+    "minimax_h3_temporal_upscaler_4x_desmear_v1_bf16.safetensors",
+)
+
 DEFAULTS = {
-    # 时序重采样权重：V2 De-Smear（659MiB，含 DeGhostTemporalBridge）
-    "checkpoint": "minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors",
+    # 时序重采样权重：默认 V3 De-Smear（MotionWarp + 宽场 DeGhost + C16 侧头）；
+    # 本机缺 V3 文件时由 resolve_checkpoint() 回退 V2 并打印原因。
+    "checkpoint": CHECKPOINT_CHAIN[0],
     # 运动模式：按块自适应 1x/2x/3x/4x，平均膨胀上限 2.40（教程 02 生产档同款）
     "motion_mode": "auto_adaptive_4x (1x/2x/3x/4x)",
     # 空间档位：纯标量倍率。0.5MP(960x544) 一采 → 2.0x = 1920x1088
@@ -48,10 +60,17 @@ DEFAULTS = {
     "pass2_sampler": "euler",
     # 裁切窗口左右各带 1 个完整块作为过渡手柄（教程 02 同款）
     "handle_blocks": 1,
-    # 空间放大后不做额外重绘（0 步），仅按教程 03 的轻度锐化补偿
-    "latent_sharpen": 0.0,
+    # 空间放大时的轻度锐化补偿（官方 02 生产档 Pass-3 取 0.08；0=关）
+    "latent_sharpen": 0.08,
     # 每段 Pass-2 重绘消耗的额外 NFE（仅用于日志口径）
     "pass2_steps": 2,
+    # v2.255: Pass-3 空间放大后的**标量重绘**（官方 02/05 的 Pass 3 Schedule）。
+    # 关键：只做 latent 空间放大、不做 1 步重绘，等于把 6 步一采的低频 latent
+    # 硬拉 2.0x —— 出来就是「整体发糊 + 放大器的边缘毛刺」。官方两个参考工作流
+    # 都必带这一步：02 = distilled_1step_polish([0.65,0.0]) / 05 = taomate_1step([0.45,0.0])。
+    "pass3_enable": True,
+    "pass3_scheduler": "taomate_1step",
+    "pass3_steps": 1,
 }
 
 # 一采画布（面积目标，沿用用户画布比例 —— 不做绝对横版注入）
@@ -275,6 +294,24 @@ def _local_temporal_file(name):
     return ""
 
 
+def resolve_checkpoint(prefer=None):
+    """按 V3→V2→V1 解析实际存在的时序权重。
+
+    返回 (name, path, is_fallback)。prefer 指定的名字排最前（面板/配置显式选择优先）；
+    一个都找不到时返回 (prefer 或链首, "", False)，由调用方报错。
+    """
+    order = list(CHECKPOINT_CHAIN)
+    if prefer:
+        p = str(prefer).strip()
+        if p:
+            order = [p] + [x for x in order if x != p]
+    for i, name in enumerate(order):
+        path = _local_temporal_file(name)
+        if path:
+            return name, path, i > 0
+    return (order[0] if order else ""), "", False
+
+
 def preflight():
     """开工前校验：节点包 + 时序权重 + 空间放大器都能真正解析到文件。
 
@@ -288,7 +325,12 @@ def preflight():
     # v2.254: 先把 h3_temporal_models 的位置自愈一遍（权重落在 latent_upscale_models
     # 下一层、或 extra_model_paths 自定义根里，都靠这一步接上），再解析权重。
     ensure_temporal_folder()
-    name = DEFAULTS["checkpoint"]
+    # v2.255: 先按 V3→V2→V1 链解析实际权重（本机只有 V2 时明确打印回退原因）
+    name, _resolved_path, _fell_back = resolve_checkpoint(DEFAULTS["checkpoint"])
+    if _fell_back:
+        print(f"[BSAI H3 Temporal4x] 时序权重回退: 首选 {DEFAULTS['checkpoint']} 不在本机, "
+              f"改用 {name}（要 V3 特效请把 V3 权重放进 models/{_SPATIAL_FOLDER}/{_TEMPORAL_FOLDER}/ "
+              f"或 models/{_TEMPORAL_FOLDER}/）", flush=True)
     t_path = ""
     try:
         t_path = pack._resolve_folder_file(pack.TEMPORAL_MODELS, name) or ""
@@ -576,6 +618,8 @@ def apply(
     pass2_sampler=None,
     handle_blocks=None,
     latent_sharpen=None,
+    pass3_enable=None,
+    pass3_scheduler=None,
     tag="",
 ):
     """段尾就地时序修复 + 空间放大。
@@ -609,9 +653,18 @@ def apply(
         ("pass2_sampler", pass2_sampler),
         ("handle_blocks", handle_blocks),
         ("latent_sharpen", latent_sharpen),
+        ("pass3_enable", pass3_enable),
+        ("pass3_scheduler", pass3_scheduler),
     ):
         if v is not None:
             cfg[k] = v
+
+    # v2.255: 权重按 V3→V2→V1 解析（面板显式选择优先），回退必留日志
+    _ck_name, _ck_path, _ck_fell = resolve_checkpoint(cfg["checkpoint"])
+    if _ck_fell:
+        _ck_path = _ck_path or _local_temporal_file(_ck_name)
+    if _ck_path:
+        cfg["checkpoint"] = _ck_name
 
     _video0, _audio0 = _split_av(samples)
     if _video0 is None or _video0.dim() != 5:
@@ -631,7 +684,8 @@ def apply(
 
     _t0_shape = tuple(_video0.shape)
     _log(f"进入段内时序修复: latent={_t0_shape} mode={cfg['motion_mode']} "
-         f"spatial={cfg['spatial_scale']}x")
+         f"spatial={cfg['spatial_scale']}x 权重={cfg['checkpoint']}"
+         + (f"（回退：首选 {_ck_name} 不可用）" if _ck_fell else ""))
 
     # v2.229: 节点包的锚帧 remap 只认 0..world_src-1，跨段声音参考锚（负值）会让
     # 整段时序修复失败（第 2 段起必现）。进包前摘出来，膨胀完成后按膨胀率重锚回去。
@@ -673,6 +727,8 @@ def apply(
         _log("⚠️ 未取得 hold_map，本段保留原始 latent")
         return None
     _starts, _dilated = info
+    # v2.255: 膨胀阶段产出的运动 mask（Pass-3 窗口重绘要用；Merge 之后会丢）
+    _mask_dil = dil.get("noise_mask") if isinstance(dil, dict) else None
     _vid_d, _ = _split_av(dil)
     _t_dil = int(_vid_d.shape[2]) if _vid_d is not None else -1
     # v2.219 真渲踩坑 #4: 节点包的 world_len 是**膨胀后**世界长度(full_2x 时 158),
@@ -789,8 +845,18 @@ def apply(
             _log(f"⚠️ Pass-2 重绘失败，保留膨胀结果（可出片，拖影修复力度下降）: "
                  f"{type(e).__name__}: {e}")
 
-    # ---- Pass-3: 标量空间放大（不改画布朝向，0 步重绘）
+    # ---- Pass-3: 标量空间放大（不改画布朝向）
     _sp = float(cfg["spatial_scale"] or 1.0)
+    _sp_done = False
+    # v2.255: Pass-2 的 Merge 会把 noise_mask 摘掉（节点包 out.pop），空间档也会把它
+    # 写成全零 —— 两种情况下 Pass-3 窗口重绘都没靶子。这里用膨胀阶段的原 mask
+    # （_mask_dil）补回来，放大后按新几何最近邻重铺，token 活性完全不变。
+    if _mask_dil is not None and isinstance(dil, dict) and dil.get("noise_mask") is None:
+        dil = dict(dil)
+        dil["noise_mask"] = _mask_dil
+    _mask_pre = None
+    if isinstance(dil, dict):
+        _mask_pre = dil.get("noise_mask")
     if _sp > 1.0:
         try:
             _r3 = _args(
@@ -806,13 +872,100 @@ def apply(
             )
             if _r3 and _r3[0] is not None:
                 dil = _r3[0]
+                _sp_done = True
                 _v3, _ = _split_av(dil)
                 _log(f"空间放大完成: {_sp}x → latent={tuple(_v3.shape) if _v3 is not None else '?'}")
+                # 重铺运动 mask（新 H/W），给 Pass-3 窗口重绘用
+                try:
+                    if _mask_pre is not None and isinstance(dil, dict):
+                        import torch.nn.functional as _F
+                        _nt = getattr(pack, "NestedTensor", None)
+                        if _nt is None:
+                            from comfy.nested_tensor import NestedTensor as _nt  # type: ignore
+                        if getattr(_mask_pre, "is_nested", False) and _v3 is not None:
+                            _mv, _ma = _mask_pre.unbind()
+                            _tg = (int(_v3.shape[2]), int(_v3.shape[3]), int(_v3.shape[4]))
+                            if tuple(_mv.shape[2:]) != _tg:
+                                _mv = _F.interpolate(_mv.float(), size=_tg, mode="nearest")
+                            if _mv.shape[0] != _v3.shape[0]:
+                                _mv = _mv.expand(_v3.shape[0], -1, -1, -1, -1)
+                            dil["noise_mask"] = _nt((_mv.to(_v3.dtype), _ma.to(_v3.dtype)))
+                            _log(f"运动 mask 已重铺到 {_tg}（Pass-3 重绘靶区）")
+                except Exception as _mk_err:
+                    _log(f"⚠️ 运动 mask 重铺失败，Pass-3 重绘将跳过: {type(_mk_err).__name__}: {_mk_err}")
             else:
                 _log("⚠️ 空间放大未返回 latent，保留原分辨率")
         except Exception as e:
             LOG.exception("[Temporal4x] 空间放大失败")
             _log(f"⚠️ 空间放大失败，保留 {_t_dil} 帧原分辨率 latent: {type(e).__name__}: {e}")
+
+    # ---- Pass-3b (v2.255): 空间放大后的**标量重绘**（官方 02/05 的 Pass 3 Schedule）
+    # 官方两个参考工作流都不是「只放大」：02 = 2.0x + distilled_1step_polish，
+    # 05 = 1.6x TaoMate + taomate_1step。少这一步，2.0x 只是把 6 步一采的低频
+    # latent 用 RefVSR 硬拉大一倍 —— 出片必然「整体发糊 + 边缘毛刺/双边」。
+    # 实现口径与 Pass-2 完全一致（Crop Motion Window → 1 步蒸馏 → Merge）：
+    # ① 只重绘高运动窗口，静态块/背景原样保留（不会像全幅重绘那样把整片细节抹平）；
+    # ② 裁切天然跳过段头锁区（t0 从锁行之后起），不破坏 v2.249 的段间锚点。
+    if _sp_done and bool(cfg.get("pass3_enable", True)):
+        _p3 = str(cfg.get("pass3_scheduler") or "").strip()
+        if not _p3:
+            _log("Pass-3 标量重绘已关闭（pass3_scheduler 为空），仅做空间放大")
+        else:
+            try:
+                _c3 = _args(
+                    pack.MiniMaxH3CropMotionWindow.execute(
+                        samples=dil, conditioning=cond_d, handle_blocks=int(cfg["handle_blocks"])
+                    )
+                )
+                _cr3, _cr3_cond, _plan3_json, _cg3 = (_c3 + (None,) * 4)[:4]
+                _plan3 = {}
+                try:
+                    _plan3 = json.loads(_plan3_json) if isinstance(_plan3_json, str) else (_plan3_json or {})
+                except Exception:
+                    _plan3 = {}
+                if not _plan3.get("cropped", False):
+                    _log(f"Pass-3 无需窗口重绘（{_plan3.get('reason', 'unmasked')}），保留纯放大结果")
+                else:
+                    _sig3_res = pack.MiniMaxH3UpscaleSchedule.execute(
+                        model=model,
+                        samples=_cr3,
+                        scheduler=_p3,
+                        total_steps=12,
+                        inject=0.42,
+                        skip_if_unmasked=True,
+                    )
+                    _sig3 = _args(_sig3_res)[0] if _args(_sig3_res) else None
+                    if _sig3 is None or int(getattr(_sig3, "numel", lambda: 0)()) < 2:
+                        _log(f"⚠️ Pass-3 调度为空（{_p3}），跳过标量重绘")
+                    else:
+                        try:
+                            _s3 = sample_fn(_cr3, _cr3_cond, _sig3, int(seed) + 131)
+                        except Exception as _e_anchor3:
+                            if (not _neg_guides) or _cond_p2 is cond_d:
+                                raise
+                            _log(f"⚠️ 带声音锚的 Pass-3 采样失败({type(_e_anchor3).__name__})，改用去锚 conditioning 重试")
+                            _s3 = sample_fn(_cr3, cond_d, _sig3, int(seed) + 131)
+                        _m3 = _args(
+                            pack.MiniMaxH3MergeMotionWindow.execute(
+                                full_samples=dil,
+                                sampled_crop={"samples": _s3},
+                                stitch_plan=_plan3_json,
+                            )
+                        )
+                        if _m3 and isinstance(_m3[0], dict) and _m3[0].get("samples") is not None:
+                            dil = _m3[0]
+                            _log(f"Pass-3 标量重绘完成: {_p3} @ {_sp}x "
+                                 f"tokens[{_plan3.get('t0')}:{_plan3.get('t1')}]"
+                                 f"（修掉放大器的糊边/毛刺，静态区原样保留）")
+                        else:
+                            _log("⚠️ Pass-3 Merge 未返回 latent，保留纯放大结果")
+            except Exception as e:
+                if type(e).__name__ == "OutOfMemoryError":
+                    _log(f"⚠️ Pass-3 标量重绘显存不足（{_sp}x 窗口重绘），本段保留纯放大结果；"
+                         f"要根治请把 spatial_scale 降到 1.6 或改用 distilled_1step_polish")
+                else:
+                    LOG.exception("[Temporal4x] Pass-3 标量重绘失败")
+                    _log(f"⚠️ Pass-3 标量重绘失败（保留纯放大结果）: {type(e).__name__}: {e}")
 
     # ---- 收尾：音频成员换回一采原样（音频不参与重绘，解码必须留在原始时钟）
     try:

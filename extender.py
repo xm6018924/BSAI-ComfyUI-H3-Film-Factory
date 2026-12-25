@@ -13682,6 +13682,8 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 pass2_sampler=_tup_cfg.get("pass2_sampler"),
                 handle_blocks=_tup_cfg.get("handle_blocks"),
                 latent_sharpen=_tup_cfg.get("latent_sharpen"),
+                pass3_enable=_tup_cfg.get("pass3_enable"),
+                pass3_scheduler=_tup_cfg.get("pass3_scheduler"),
                 tag=f"clip{int(clip_index) + 1}",
             )
             if _tup_res and _tup_res.get("samples") is not None:
@@ -21118,8 +21120,8 @@ class BSAIH3FilmFactory:
                         "渲染管道「BSAI 时序4x放大」缺少时序放大节点包/权重, 当前不可用: "
                         + (str(_tup.unavailable_reason() or "unknown"))
                         + "。请确认 custom_nodes/Minimax-H3-Temporal-Latent-Upscaler 与 "
-                        "models/h3_temporal_models/minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors "
-                        "都已就位(本档不做静默降级)。"
+                        "models/h3_temporal_models/minimax_h3_temporal_upscaler_4x_desmear_v3_bf16.safetensors "
+                        "(或回退档 _v2_bf16.safetensors) 都已就位(本档不做静默降级)。"
                     )
                 # v2.219: 开工前把「时序权重 + 空间放大器」都解析一遍 —— 缺件当场报错,
                 # 不让几十段的长跑在段尾才失败。
@@ -21154,7 +21156,9 @@ class BSAIH3FilmFactory:
                     f"@{_dff_first_mp}MP(面积接管, 沿用用户比例) → 段内就地时序膨胀"
                     f"({_tup.DEFAULTS['motion_mode']}) + 2 步蒸馏窗口重绘"
                     f"({_tup.DEFAULTS['pass2_scheduler']}) → 标量 {_dff_target_mp}x 空间放大"
-                    f"({_tup.DEFAULTS['spatial_checkpoint'].split('/')[-1]}) → hold_map 还原 24fps; "
+                    f"({_tup.DEFAULTS['spatial_checkpoint'].split('/')[-1]}) + "
+                    f"Pass-3 标量重绘({_tup.DEFAULTS.get('pass3_scheduler')}) → hold_map 还原 24fps; "
+                    f"权重 {_tup.DEFAULTS['checkpoint'].replace('minimax_h3_temporal_upscaler_4x_desmear_', '')}; "
                     "工厂二采已由时序 pass 承担(不叠加)",
                     flush=True,
                 )
