@@ -992,14 +992,52 @@ def apply(
                     if _sig3 is None or int(getattr(_sig3, "numel", lambda: 0)()) < 2:
                         _log(f"⚠️ Pass-3 调度为空（{_p3}），跳过标量重绘")
                     else:
+                        def _run3(_cd3):
+                            try:
+                                return sample_fn(_full3, _cond_p2, _sig3, int(seed) + 131)
+                            except Exception as _e_anchor3:
+                                if (not _neg_guides) or _cond_p2 is _cd3:
+                                    raise
+                                _log(f"⚠️ 带声音锚的 Pass-3 采样失败({type(_e_anchor3).__name__})，"
+                                     f"改用去锚 conditioning 重试")
+                                return sample_fn(_full3, _cd3, _sig3, int(seed) + 131)
+
+                        # v2.257: 全幅 1088p 采样前的显存整理 —— 空间放大器(RefVSR 1.3GB)
+                        # 刚用完仍驻留, 不清掉它 105K tokens 全幅必 OOM（23:07 实测 1.8s 就炸）。
                         try:
-                            _s3 = sample_fn(_full3, _cond_p2, _sig3, int(seed) + 131)
-                        except Exception as _e_anchor3:
-                            if (not _neg_guides) or _cond_p2 is cond_d:
+                            import gc as _gc
+                            import comfy.model_management as _mm
+                            _gc.collect()
+                            _mm.soft_empty_cache()
+                            _mm.free_memory(6 * 1024 ** 3, _vd3.device)
+                            _mm.soft_empty_cache()
+                            try:
+                                _free3 = float(_mm.get_free_memory(_vd3.device)) / (1024 ** 3)
+                            except Exception:
+                                _free3 = -1.0
+                            _log(f"Pass-3 全幅采样前显存整理: free={_free3:.2f}GB")
+                        except Exception as _mem_err:
+                            _log(f"⚠️ Pass-3 显存整理失败(忽略): {type(_mem_err).__name__}: {_mem_err}")
+
+                        _s3 = None
+                        for _att3 in (1, 2):
+                            try:
+                                _s3 = _run3(cond_d)
+                                break
+                            except Exception as _e3:
+                                if type(_e3).__name__ == "OutOfMemoryError" and _att3 == 1:
+                                    _log("⚠️ Pass-3 全幅采样 OOM，清缓存/强制让位后重试一次")
+                                    try:
+                                        import gc as _gc2
+                                        import comfy.model_management as _mm2
+                                        _gc2.collect()
+                                        _mm2.soft_empty_cache()
+                                        _mm2.free_memory(10 * 1024 ** 3, _vd3.device)
+                                        _mm2.soft_empty_cache()
+                                    except Exception:
+                                        pass
+                                    continue
                                 raise
-                            _log(f"⚠️ 带声音锚的 Pass-3 采样失败({type(_e_anchor3).__name__})，"
-                                 f"改用去锚 conditioning 重试")
-                            _s3 = sample_fn(_full3, cond_d, _sig3, int(seed) + 131)
                         _nr3 = dict(_full3)
                         _nr3["samples"] = _s3.get("samples", _s3) if isinstance(_s3, dict) else _s3
                         _nr3.pop("noise_mask", None)
