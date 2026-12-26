@@ -549,7 +549,7 @@ y = x + w·(mid_up − low_up)
   打印告警。
 
 离线验证（clip1 / clip2 直接跑 demulti→flatten）：残留 末帧/收尾处/shot ends/
-BEATS:/本段时长/.—/ –3s 全部为 0；clip1 文本 5024→4948 字。
+BEATS:/本段时长/.—/–3s 全部为 0；clip1 文本 5024→4948 字。
 自检：py_compile 0 / seam_guards FAIL 0 / 口径表全过。
 # CHANGELOG ｜ 更新日志
 
