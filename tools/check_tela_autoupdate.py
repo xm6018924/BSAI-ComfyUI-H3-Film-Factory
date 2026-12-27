@@ -144,6 +144,45 @@ def main():
     check("不写 .bat/.cmd/.ps1",
           not re.search(r"open\([^)]*\.(bat|cmd|ps1)", updater_src, re.I), "")
 
+    # ---------------- G. 实跑验证闸门 ----------------
+    print("\nG. 实跑通过才删旧版 (v2.274)")
+    check("updater 有实跑标记文件与接口",
+          "auto_update_verified.json" in updater_src
+          and "def mark_verified" in updater_src and "def is_verified" in updater_src, "")
+    check("prune 未实跑通过时至少保留 3 个", "max(keep, 3)" in updater_src, "")
+    check("status 暴露 verified 快照", '"verified": load_verified()' in updater_src, "")
+    engine_src = (ROOT / "tela_native" / "engine.py").read_text(encoding="utf-8", errors="replace")
+    check("engine 一采/二采成功后都打实跑标记",
+          engine_src.count("_mark_runtime_verified(executable)") >= 2
+          and "def _mark_runtime_verified" in engine_src, "")
+    check("实跑标记写失败不影响出片(try/except 吞掉)",
+          "记账失败不影响出片" in engine_src, "")
+
+    with tempfile.TemporaryDirectory(prefix="tela_verify_") as tmp:
+        vhome = Path(tmp)
+        for name in ("tela-v0.5.26-cu134", "tela-v0.6.0-cu134",
+                     "tela-v0.6.1-cu134", "tela-v0.6.2-cu134"):
+            (vhome / name / "bin").mkdir(parents=True, exist_ok=True)
+        orig_home = runtime.runtime_home
+        runtime.runtime_home = lambda: vhome
+        try:
+            def _left():
+                return sorted(p.name for p in vhome.iterdir()
+                              if p.is_dir() and p.name.startswith("tela-v"))
+
+            pruned = updater.prune()
+            check("最新版未实跑: 只清最旧的第 4 个, 保留最新+最近2",
+                  pruned == ["tela-v0.5.26-cu134"] and len(_left()) == 3, str(pruned) + " " + str(_left()))
+            updater.mark_verified(vhome / "tela-v0.6.2-cu134")
+            check("实跑标记只落在最新版, 不连带旧版",
+                  updater.is_verified("tela-v0.6.2-cu134")
+                  and not updater.is_verified("tela-v0.6.1-cu134"), "")
+            updater.prune()
+            check("最新版实跑通过后按 keep_versions=2 收到 2 个",
+                  _left() == ["tela-v0.6.1-cu134", "tela-v0.6.2-cu134"], str(_left()))
+        finally:
+            runtime.runtime_home = orig_home
+
     # ---------------- 结果 ----------------
     print("\n" + "=" * 66)
     if FAILS:

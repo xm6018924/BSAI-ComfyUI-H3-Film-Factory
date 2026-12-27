@@ -336,33 +336,45 @@ def _resize_for_track(frames, long_side):
 
 
 def _track_masks(frames, cfg, tag=""):
-    """SAM3 文本跟踪 → 掩膜 [T,H,W]（0..1）。失败抛异常由调用方兜住。"""
+    """SAM3 文本跟踪 → 掩膜 [T,H,W]（0..1）。失败抛异常由调用方兜住。
+
+    v2.289: `target_text` 支持用 `|` 写多个提示（如 "product|person"），
+    逐个跟踪后取并集 —— 产品被修好但人脸仍是蜡质时用得上；默认仍是单个
+    "product"，不改教程口径。
+    """
     from comfy_extras.nodes_sam3 import SAM3_VideoTrack, SAM3_TrackToMask
 
     model, clip = _sam3_bundle()
-    cond = _text_conditioning(clip, cfg["target_text"])
     images = _resize_for_track(frames, int(cfg["track_long_side"]))
+    prompts = [p.strip() for p in str(cfg["target_text"]).split("|") if p.strip()] or ["product"]
     _log(f"{tag} SAM3 跟踪：{int(images.shape[0])} 帧 @ {int(images.shape[2])}x{int(images.shape[1])}"
-         f"，提示 \"{cfg['target_text']}\"，阈值 {cfg['detection_threshold']}")
-    out = SAM3_VideoTrack.execute(
-        images=images,
-        model=model,
-        conditioning=cond,
-        detection_threshold=float(cfg["detection_threshold"]),
-        max_objects=int(cfg["max_objects"]),
-        detect_interval=int(cfg["detect_interval"]),
-    )
-    track_data = out[0]
-    mask_out = SAM3_TrackToMask.execute(track_data=track_data, object_indices="")[0]
-    masks = mask_out.detach().to(torch.float32)
-    if masks.dim() == 4:
-        masks = masks[:, 0]
-    # 跟踪分辨率 → 原像素分辨率
-    if (int(masks.shape[-2]), int(masks.shape[-1])) != (int(frames.shape[1]), int(frames.shape[2])):
-        masks = torch.nn.functional.interpolate(
-            masks.unsqueeze(1), size=(int(frames.shape[1]), int(frames.shape[2])),
-            mode="bilinear", align_corners=False).squeeze(1)
-    return masks.clamp(0.0, 1.0).cpu()
+         f"，提示 \"{'|'.join(prompts)}\"，阈值 {cfg['detection_threshold']}")
+    acc = None
+    for prompt in prompts:
+        cond = _text_conditioning(clip, prompt)
+        out = SAM3_VideoTrack.execute(
+            images=images,
+            model=model,
+            conditioning=cond,
+            detection_threshold=float(cfg["detection_threshold"]),
+            max_objects=int(cfg["max_objects"]),
+            detect_interval=int(cfg["detect_interval"]),
+        )
+        track_data = out[0]
+        mask_out = SAM3_TrackToMask.execute(track_data=track_data, object_indices="")[0]
+        part = mask_out.detach().to(torch.float32)
+        if part.dim() == 4:
+            part = part[:, 0]
+        # 跟踪分辨率 → 原像素分辨率
+        if (int(part.shape[-2]), int(part.shape[-1])) != (int(frames.shape[1]), int(frames.shape[2])):
+            part = torch.nn.functional.interpolate(
+                part.unsqueeze(1), size=(int(frames.shape[1]), int(frames.shape[2])),
+                mode="bilinear", align_corners=False).squeeze(1)
+        part = part.clamp(0.0, 1.0).cpu()
+        acc = part if acc is None else torch.maximum(acc, part)
+        if len(prompts) > 1:
+            _log(f"{tag} SAM3 提示 \"{prompt}\" 覆盖 {float((part > 0.5).float().mean()):.2%}")
+    return acc
 
 
 def _latent_mask_from_frame_masks(frame_masks, t_lat, h_lat, w_lat, cfg):

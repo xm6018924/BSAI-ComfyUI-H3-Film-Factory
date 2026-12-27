@@ -64,6 +64,21 @@ def _release_vram():
     prepare_vram_for_subprocess(model_management)
 
 
+def _mark_runtime_verified(executable) -> None:
+    """v2.274: 真出过一次片，才给这个引擎版本打「实跑通过」标记。
+
+    ``updater.verify_runtime()`` 只证明装得上（版本串 / ABI / 结构体），
+    证明不了跑得通；自动更新清旧版必须等这里落过标记。标记写失败一律吞掉，
+    绝不让一次已经成功的渲染因为记账失败而报错。
+    """
+    try:
+        from . import updater
+
+        updater.mark_verified(executable, note="generate/refine ok")
+    except Exception as error:  # noqa: BLE001 - 记账失败不影响出片
+        logger.debug("[H3-Tela] 实跑标记写入失败（忽略）: %s", error)
+
+
 def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, knots, loras,
                     images, reference_video=None, reference_audio=None, first=None, last=None, *,
                     preview=False, video_shift=12.0, audio_mode="generate",
@@ -207,6 +222,7 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
                     "sample_rate": int(data["audio_rate"]),
                 }
                 preview_frames = torch.from_numpy(data["frames"]).float().div_(255) if preview else None
+            _mark_runtime_verified(executable)
             return latent, audio, preview_frames
         finally:
             output.unlink(missing_ok=True)
@@ -337,6 +353,7 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
             raise RuntimeError(f"Tela 返回的 latent 形状 {shape} 与期望 {tuple(video.shape)} 不一致。")
         if sys.platform == "win32":
             refined = refined.clone()
+        _mark_runtime_verified(executable)
         return {"samples": refined.to(video.dtype)}
     finally:
         for path in (request_path, replay_config, output):

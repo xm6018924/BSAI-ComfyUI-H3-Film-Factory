@@ -1088,3 +1088,15 @@ Preset 61 went from "announcing the fix while silently falling back" to actually
 - 只要细节回补、不要整帧 LoRA：`BSAI_REFVSR_FIX_LORA_REFINE=0`（区域重绘照常，强度仍取 `BSAI_REFVSR_FIX_LORA_STRENGTH`）。
 - 只回到"能跑但不补细节"：回退 v2.288 提交（改动 = `bsai_h3_refvsr_fix.py` 一处日志变量 + 新增 `apply_refine_lora` + `extender.py` 一处钩子与四处兜底引用）。
 - 分块相关回退需同时回 v2.285/287 两处，否则会重新掉进"包装器挂废弃采样器"的坑。
+
+### 五、追加 · v2.289（同日 17:45 真机）：分块与按步缓存互斥
+
+**新现场**：9 块全部跑完后，第 2 步首块一进 forward 就 `easycache observe → dx = x2 - x1`
+`RuntimeError: size of tensor a (22) must match b (20) at dim 4`，二采整段失败、回退主采样——
+成片又变回"放大但无精修"的软片。**这是"分块"与"按 step 复用预测"两种机制的结构性冲突**：
+缓存把上一个 tile 的 x 记成本 step 的 x，末块宽 20 / 下轮首块宽 22 必然错位；
+形状相同的档不报错，只把 tile 2 静默画成 tile 1（更危险）。
+
+**口径**：分块二采期间**整层摘除**按步缓存补丁（`strip_step_caches_for_sample`，在 guider 建立前跑，
+摘 `wrappers` 全层 + `patches_replace["dit"]`，`finally` 复位），2 步二采上这些缓存本来就 1.00x。
+判读行：`v2.289 分块二采已摘除按步缓存: N 处`。

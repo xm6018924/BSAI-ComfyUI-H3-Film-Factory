@@ -1,3 +1,41 @@
+## v2.289 补丁：分块二采与「按步预测缓存」互斥 —— 二采不再整段失败回退成软片
+
+**现场（2026-12-27 17:45 真机 clip1）**：分块二采 9 块**全部正常跑完**
+（`tile 9/9 用时 31.2s tokens≈97920`、`收尾 free=2.3GB`），
+第 2 步首块 `tile 1/9 起算 free=5.0GB tokens≈107,712` 一进去就炸：
+
+```
+nodes_easycache.py:674 observe → dx = x2 - x1
+RuntimeError: The size of tensor a (22) must match the size of tensor b (20) at non-singleton dimension 4
+```
+
+随后 `[H3 Extender] Refine 双采失败（回退主采样结果）`——**二采彻底没跑，成片退回
+「潜空间放大 + 无精修」的软片**，也就是用户看到的"还不够干净高清"。
+
+**根因**：LiteCa / ForecastCache / EasyCache 这类补丁是**按 step** 缓存模型输出／
+复用预算的，它把"上一个 tile"的 x 当成本 step 的 x。末块宽 20、下一轮首块宽 22 →
+`dx = x2 - x1` 直接形状不符。**形状恰好相同的档更隐蔽**：会把 tile 2 静默画成
+tile 1 的预测结果（不报错、只糊）。2 步二采上这些缓存本来就是 1.00x 收益。
+
+**做法（两层）**
+1. `bsai_h3_spatial_tiles.py` 新增 `strip_step_caches_for_sample(model)`：克隆模型副本，
+   按 `transformer_options["wrappers"]` + `patches_replace["dit"]` **逐层摘掉**
+   easycache / lazycache / forecast_cache / liteca / teacache / cachedit / blockcache / magcache
+   全部层（含 `outer_sample` / `sampler_sample`——LiteCa 一旦进入自己的分段循环，
+   半摘的补丁会让它的 holder 状态机缺观察值）。键名命中或函数 `__module__`/`__qualname__` 命中都算。
+   `extender.py` 在 **建 guider 之前**调用（分块主路径 + 兜底分块路径各一处），
+   命中打 `v2.289 分块二采已摘除按步缓存: N 处（…）`。
+2. 兜底网：`_tiled_model_call` 内原有 per-forward 摘除保留（只摘 diffusion/predict/cond 层），
+   `finally` 复位，防止将来别的路径漏摘。
+
+**判读**：`v2.289 分块二采已摘除按步缓存: N 处` 出现即生效（N 至少 2~4）；
+此后应是 `LiteCa … 0 of 2 steps in full` 消失、`v14.417 分块二采: tile i/9 用时 …` 正常推进、
+最后 `Refine 双采完成`。若仍出现 `Refine 双采失败（回退主采样结果）`，问题在别处。
+
+**附带**：`bsai_h3_refvsr_fix.py` 的 `target_text` 支持 `|` 多提示并集
+（如 `product|person`，逐个跟踪后取 max）——产品被修好但人脸仍偏蜡时用得上；
+**默认仍是 `product`，不改教程口径**。
+
 ## v2.288 补丁：档61「局部修复」第一次真正跑完，并把 RefVSR 细节 LoRA 挂到整帧二采
 
 **现场（2026-12-27 15:57 真机 clip1）**：`[H3 RefVSR-FIX] clip1 SAM3 跟踪：243 帧 @ 16x720` 之后紧跟
@@ -164,6 +202,33 @@ tokens ≈ 9.4GB 激活，来自两次实测 18.65+5.46 / 22.43+2.08）。只要
 只改 clone（每层都换新 dict），主采样链路完全不受影响；识别不到就原样返回。日志追加 `已剥离跳步缓存 N 处`。
 
 **验证**：桩测（伪造 ModelPatcher，含 `forecast_cache`/`easycache` 持有者 + 三个 wrapper 键 + 一个非缓存 `sol` 键）→ 剥离 5 处、`sol` 保留、原 model 的 options/wrappers 逐项仍在；`py_compile` OK。
+## v2.274 Tela 自动更新：最新引擎必须实跑通过，才允许清旧版
+
+**问题**：v2.216 起自动更新按 `keep_versions: 2` 一装上就清旧版 —— 但「装得上」不等于「跑得通」。
+`verify_runtime()` 只校验可执行文件在、版本串能解析、ABI/结构体对得上，一次出片都没跑过。
+0.5.26 就是这样被清掉的：0.6.1 装完立刻就删，可 0.6.1 当时（到现在）都还没实跑过一次 Tela 档。
+新版本万一出片挂、画质崩、段间不一致，手上已经没有可用旧版了。
+
+**改法**
+- `tela_native/engine.py`：`generate_latent` / `refine_latent` **真正成功返回前**调
+  `_mark_runtime_verified(executable)`，由 `updater.mark_verified()` 落标记到
+  `tela_runtime/auto_update_verified.json`（记录版本、ABI、首次/最近时间、累计 runs）。
+  标记写失败一律吞掉 —— 记账不能把一次成功的渲染搞成报错。
+- `tela_native/updater.py::prune()` 三档判定：
+  - 最新版**没有实跑标记** → 保留「最新 + 最近 2 个」（至少 3 个，`keep_versions` 设成 1 也照样保 3）；
+  - 最新版**有实跑标记** → 按 `keep_versions` 收到目标数量；
+  - 当前正在用的版本、最新版本身，任何时候都不删。
+- `check_once()` 改为 `prune()` 自己读配置 + 标记，不再把 keep 硬传进去。
+- `updater.status()` 增加 `verified` / `verified_path` 快照，面板可直接看哪个版本真跑过。
+
+**验证**（`tools/check_tela_autoupdate.py` 新增 G 段，共 5 条静态 + 3 条功能断言，全绿）
+- 4 个版本、最新未实跑 → 只清最旧的第 4 个，剩「最新+最近2」3 个；
+- `mark_verified(最新)` 只标记最新，不连带旧版；
+- 最新已实跑 → 按 `keep_versions=2` 收到 2 个；`prune(1)` → 只剩最新。
+
+**口径**：全部改动留在插件内部（`tela_native/`），不碰启动器、计划任务、环境变量；
+标记文件与配置/状态/日志同目录，随整合包一起搬走。
+
 ## v2.273 二采 delegate 从「永远回退」改成「部分驻留生效」（不改任何档位参数）
 
 **现象（12-26 凌晨实跑日志，Sol-H3 双采默认档 × 11 段）**：每段二采都打印

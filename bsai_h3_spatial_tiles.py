@@ -416,6 +416,144 @@ def _invoke_model(model_k, x, sigma, denoise_mask, call_kw: dict):
     return type(model_k).__call__(model_k, x, sigma, denoise_mask, **kwargs)
 
 
+# ---------------------------------------------------------------- v2.289
+# 分块二采 × 按步预测缓存 = 互斥。
+#
+# 2026-12-27 17:45 真机（085 档61 第 2 条）：
+#   tile 9/9 用时 31.2s（第 1 步 9 块全过）→ 第 2 步 tile 1/9 →
+#   nodes_easycache.observe → `dx = x2 - x1`
+#   RuntimeError: The size of tensor a (22) must match the size of tensor b (20) at dim 4
+# 根因：LiteCa / ForecastCache / EasyCache 这类「按 step 复用预测」的补丁把
+# **上一个 tile** 的 x 记成本 step 的 x（末块宽 20，下一轮首块宽 22），形状对不上。
+# 形状恰好相同时更糟：缓存会把上一块的预测当本步结果，静默把 tile 2 画成 tile 1。
+# 因此分块期间必须把这些补丁整层摘掉（只摘 DIFFUSION_MODEL / PREDICT_NOISE /
+# CALC_COND_BATCH / APPLY_MODEL 这一层，outer_sample 与 sampler_sample 留着 ——
+# 它们一次采样只进一次，不随 tile 变形状），tile 循环结束立刻复位。
+_CACHE_HINT_KEYS_289 = (
+    "easycache", "lazycache", "forecast_cache", "forecastcache", "liteca",
+    "teacache", "cachedit", "cache_dit", "blockcache", "magcache",
+)
+_CACHE_WRAPPER_TYPES_289 = ("diffusion_model", "predict_noise", "calc_cond_batch", "apply_model")
+
+
+def _is_cache_key_289(key) -> bool:
+    low = str(key).lower()
+    return any(h in low for h in _CACHE_HINT_KEYS_289)
+
+
+def _is_cache_obj_289(obj) -> bool:
+    fn = getattr(obj, "func", obj)
+    tag = f"{getattr(fn, '__module__', '')} {getattr(fn, '__qualname__', '')} {fn!r}".lower()
+    return any(h in tag for h in _CACHE_HINT_KEYS_289)
+
+
+def _strip_step_caches_289(model_k):
+    """摘掉本次 forward 会跑的按步缓存补丁。返回 [(容器 dict, key, 原值)] 供复位。"""
+    saved = []
+    try:
+        opts = getattr(model_k, "model_options", None)
+        if not isinstance(opts, dict):
+            return saved
+        to = opts.get("transformer_options")
+        if not isinstance(to, dict):
+            return saved
+        wrappers = to.get("wrappers")
+        if isinstance(wrappers, dict):
+            for wtype in _CACHE_WRAPPER_TYPES_289:
+                keyed = wrappers.get(wtype)
+                if not isinstance(keyed, dict):
+                    continue
+                for k in list(keyed.keys()):
+                    vals = keyed.get(k)
+                    if _is_cache_key_289(k) or (
+                        isinstance(vals, list) and any(_is_cache_obj_289(v) for v in vals)
+                    ):
+                        saved.append((keyed, k, keyed.pop(k)))
+        pr = to.get("patches_replace")
+        if isinstance(pr, dict):
+            dit = pr.get("dit")
+            if isinstance(dit, dict):
+                for k in list(dit.keys()):
+                    v = dit.get(k)
+                    if _is_cache_key_289(k) or _is_cache_obj_289(v):
+                        saved.append((dit, k, dit.pop(k)))
+    except Exception as exc:  # 摘不干净也不能拦住渲染
+        print(f"[H3 Extender] v2.289 摘除按步缓存补丁时出错(忽略): "
+              f"{type(exc).__name__}: {exc}", flush=True)
+    return saved
+
+
+def _restore_step_caches_289(saved):
+    for container, key, val in reversed(saved or []):
+        try:
+            container[key] = val
+        except Exception:
+            pass
+
+
+def strip_step_caches_for_sample(model):
+    """v2.289: 采样**开始前**把按步预测缓存补丁从 model 副本上整层摘掉。
+
+    与 `_strip_step_caches_289` 的分工：那个是 tile forward 内的兜底（只摘
+    diffusion/predict/cond 层），这个在 guider 建立之前跑，把 outer_sample /
+    sampler_sample 也一并摘掉 —— LiteCa 的 `_sampler_wrapper` 一旦进入自己的
+    分段循环，半摘的补丁会让它的 holder 状态机缺观察值。
+    返回 (model, 说明)；无命中或异常时原样返回，绝不阻断渲染。
+    """
+    try:
+        m = model.clone()
+    except Exception:
+        return model, ""
+    hits = []
+    try:
+        base = dict(getattr(m, "model_options", None) or {})
+        options = dict(base.get("transformer_options") or {})
+        wrappers = options.get("wrappers")
+        if isinstance(wrappers, dict):
+            new_wrappers = {}
+            for wtype, keyed in wrappers.items():
+                if isinstance(keyed, dict):
+                    kept = {}
+                    for k, val in keyed.items():
+                        if _is_cache_key_289(k) or (
+                            isinstance(val, list) and any(_is_cache_obj_289(v) for v in val)
+                        ):
+                            hits.append(f"{wtype}:{k}")
+                        else:
+                            kept[k] = val
+                    new_wrappers[wtype] = kept
+                else:
+                    new_wrappers[wtype] = keyed
+            options["wrappers"] = new_wrappers
+        pr = options.get("patches_replace")
+        if isinstance(pr, dict):
+            new_pr = dict(pr)
+            dit = pr.get("dit")
+            if isinstance(dit, dict):
+                kept = {}
+                for k, v in dit.items():
+                    if _is_cache_key_289(k) or _is_cache_obj_289(v):
+                        hits.append(f"dit:{k}")
+                    else:
+                        kept[k] = v
+                new_pr["dit"] = kept
+            options["patches_replace"] = new_pr
+        base["transformer_options"] = options
+        m.model_options = base
+    except Exception as exc:
+        print(f"[H3 Extender] v2.289 采样前摘缓存出错(按原 model 继续): "
+              f"{type(exc).__name__}: {exc}", flush=True)
+        return model, ""
+    if not hits:
+        return model, ""
+    tally = {}
+    for h in hits:
+        key = "dit" if h.startswith("dit:") else h.split(":")[0]
+        tally[key] = tally.get(key, 0) + 1
+    note = f"{len(hits)} 处（" + "/".join(f"{k} {v}" for k, v in sorted(tally.items())) + "）"
+    return m, note
+
+
 def _resolve_blocks(obj, depth=6):
     """沿 diffusion_model / model / inner_model 链找到带 blocks[*].attn 的扩散模型。"""
     seen = set()
@@ -659,6 +797,14 @@ def _tiled_model_call(
     _pred_cache_prev = int(getattr(_builtins, _PRED_CACHE_TILE_KEY, 0))
     setattr(_builtins, _PRED_CACHE_TILE_KEY, _pred_cache_prev + 1)
 
+    # v2.289: 分块与按步缓存互斥 —— 见 _strip_step_caches_289 注释。整层摘掉,
+    # 循环结束复位; 摘到的条数落日志(判读: 至少应看到 liteca / forecast 之类)。
+    _caches289 = _strip_step_caches_289(model_k)
+    if _caches289:
+        _names289 = sorted({str(k) for _c, k, _v in _caches289})
+        print(f"[H3 Extender] v2.289 分块二采: 已摘除按步缓存补丁 {len(_caches289)} 处 "
+              f"({', '.join(_names289[:6])}{'…' if len(_names289) > 6 else ''})"
+              "—— 缓存按 step 记 x, 分块每块形状不同, 不摘会错位/静默错画", flush=True)
     try:
         for _ti, (ax_start, ax_end, ov_left, ov_right) in enumerate(plan["regions"]):
             # v14.377: 每块前检查中断。此前分块二采是一个不可打断的长循环 ——
@@ -803,6 +949,8 @@ def _tiled_model_call(
                 pass
         setattr(_builtins, _TST_SKIP_KEY, _tst_flag_prev)
         setattr(_builtins, _PRED_CACHE_TILE_KEY, _pred_cache_prev)
+        # v2.289: 复位按步缓存补丁(分块只在本 forward 内摘)
+        _restore_step_caches_289(_caches289)
         if device.type == "cuda":
             torch.cuda.empty_cache()
 

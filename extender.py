@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident+v2274-tela-verified-before-prune"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -12872,6 +12872,25 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     _prog_enabled = False
 
             if not _prog_enabled:
+                # v2.289 (2026-12-27 17:45 真机): 分块二采必须先摘掉「按步预测」类
+                # 缓存补丁(LiteCa / ForecastCache / EasyCache …)再建 guider。
+                # 它们按 step 记 x: 第 1 步第 9 块宽 20, 第 2 步第 1 块宽 22 →
+                # `dx = x2 - x1` 直接 RuntimeError(形状不符), 二采整段失败并回退
+                # 一采结果(成片变回软片); 形状恰好相同的档更糟 —— 会静默拿上一块
+                # 的预测当本步结果。2 步二采上这些缓存本来就 1.00x 无收益。
+                if _r_restore_tiles is not None:
+                    try:
+                        try:
+                            from . import bsai_h3_spatial_tiles as _tiles289
+                        except Exception:
+                            import bsai_h3_spatial_tiles as _tiles289  # type: ignore
+                        _refine_model, _rc289 = _tiles289.strip_step_caches_for_sample(_refine_model)
+                        if _rc289:
+                            print(f"[H3 Extender] v2.289 分块二采已摘除按步缓存: {_rc289}",
+                                  flush=True)
+                    except Exception as _ec289:
+                        print(f"[H3 Extender] v2.289 摘除按步缓存失败(继续): "
+                              f"{type(_ec289).__name__}: {_ec289}", flush=True)
                 _r_guider = _BasicGuider(_refine_model)
                 _r_guider.set_conds(conditioning)
             # v1.64: 恢复 v1.59 驻留补丁(v1.61 改诊断时误删)——二采采样前
@@ -13596,6 +13615,18 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     print(f"[H3 Extender] v2.285 分块包装器挂载失败, 退回原始尺寸兜底: {_tw285}", flush=True)
             _r2_guider = _BasicGuider(_refine_model)
             _r2_guider.set_conds(conditioning)
+            # v2.289: 兜底分块路径同样必须在建 guider 前摘掉按步预测缓存
+            # （否则第 1 步末块宽 20 的观察值会砸在第 2 步首块宽 22 上）。
+            if _fb_use_tiles and _r_restore_tiles is not None:
+                try:
+                    _refine_model, _rc289b = _tiles_mod2.strip_step_caches_for_sample(_refine_model)
+                    if _rc289b:
+                        _r2_guider = _BasicGuider(_refine_model)
+                        _r2_guider.set_conds(conditioning)
+                        print(f"[H3 Extender] v2.289 兜底分块已摘除按步缓存: {_rc289b}", flush=True)
+                except Exception as _ec289b:
+                    print(f"[H3 Extender] v2.289 兜底摘缓存失败(继续): "
+                          f"{type(_ec289b).__name__}: {_ec289b}", flush=True)
             import comfy.sampler_helpers as _sh_fb
             _bsai_orig_prepare_fb = _sh_fb._prepare_sampling
             def _bsai_fb_prepare(model, noise_shape, conds, model_options=None, force_full_load=False, force_offload=False):

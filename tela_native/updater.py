@@ -572,38 +572,140 @@ def install(tag: str, asset_name: str, sha: str = "", mirrors=None, size: int = 
         archive.unlink(missing_ok=True)
 
 
-def prune(keep: int = 2) -> list:
-    """保留最近 keep 个版本，其余删除（当前正在用的那个永远保留）。"""
+# --------------------------------------------------------------------------- #
+# 实跑验证标记（v2.274, 2026-12-27）                                           #
+# --------------------------------------------------------------------------- #
+# 口径：``verify_runtime()`` 只证明「装得上」——可执行文件在、版本串能解析、结构体
+# ABI 对得上。它证明不了「跑得通」。所以旧版不能一装上就被清掉：
+#   * 最新版**还没有实跑标记**时，prune 保留「最新 + 最近 2 个」；
+#   * 最新版**打上实跑标记**后，才按 keep_versions 收到目标数量。
+# 标记由 ``engine.py`` 在 generate_latent / refine_latent 真正成功返回后写入，
+# 落在 ``tela_runtime/auto_update_verified.json``（与配置/状态同目录，跨机可带）。
+VERIFIED_NAME = "auto_update_verified.json"
+_VERIFIED_LOCK = threading.Lock()
+
+
+def verified_path() -> Path:
+    return home() / VERIFIED_NAME
+
+
+def load_verified() -> dict:
+    data = read_json(verified_path(), {})
+    return data if isinstance(data, dict) else {}
+
+
+def _version_dir_of(target):
+    """接受「版本目录」或「bin 下的可执行文件」，统一解析成版本目录。"""
+    try:
+        path = Path(target)
+    except Exception:
+        return None
+    if path.is_dir() and path.name.startswith("tela-v"):
+        return path
+    if not path.is_file():
+        return None
+    try:
+        return runtime.runtime_root(path).parent
+    except Exception:
+        return None
+
+
+def mark_verified(target, *, segments=None, note: str = "") -> dict:
+    """给「真的跑完过一次出片」的版本打标记（可重复调用，累计 runs）。"""
+    version_dir = _version_dir_of(target)
+    if version_dir is None:
+        raise RuntimeError(f"无法从 {target} 解析版本目录")
+    name = version_dir.name
+    with _VERIFIED_LOCK:
+        marks = load_verified()
+        entry = dict(marks.get(name) or {})
+        entry.update({
+            "version": ".".join(str(p) for p in vkey(name)),
+            "verified_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "runs": int(entry.get("runs") or 0) + 1,
+        })
+        if segments is not None:
+            try:
+                entry["segments"] = int(segments)
+            except (TypeError, ValueError):
+                pass
+        if note:
+            entry["note"] = str(note)[:200]
+        marks[name] = entry
+        marks["current"] = name
+        write_json(verified_path(), marks)
+    log(f"实跑通过标记: {name}（第 {entry['runs']} 次）")
+    return entry
+
+
+def is_verified(name: str) -> bool:
+    name = str(name)
+    marks = load_verified()
+    if marks.get(name):
+        return True
+    return marks.get("current") == name
+
+
+def prune(keep: int = None) -> list:
+    """清理旧版本。
+
+    v2.274 口径：**最新版实跑通过前不删旧版**。
+      * 最新版没有实跑标记 → 保留「最新 + 最近 2 个」（至少 3 个，不管 keep_versions 多小）；
+      * 最新版已有实跑标记 → 按 ``keep_versions`` 收到目标数量；
+      * 当前正在用的版本永远保留，最新版永远保留。
+    """
     versions = installed_versions()
     removed = []
+
+    def _cleanup_leftovers():
+        for leftover in (home() / ".staging", home() / ".quarantine"):
+            if not leftover.is_dir():
+                continue
+            for entry in leftover.iterdir():
+                try:
+                    if time.time() - entry.stat().st_mtime > 7 * 86400:
+                        shutil.rmtree(entry, ignore_errors=True)
+                except OSError:
+                    pass
+
+    if not versions:
+        _cleanup_leftovers()
+        return removed
+
+    if keep is None:
+        try:
+            keep = int(load_config().get("keep_versions", 2) or 2)
+        except (TypeError, ValueError):
+            keep = 2
+    else:
+        keep = int(keep)
     if keep < 1:
         keep = 1
-    protected = set()
+
+    newest_name = versions[0][1]
+    newest_verified = is_verified(newest_name)
+    floor = keep if newest_verified else max(keep, 3)
+    protected = {newest_name}
     try:
         active = runtime.find_executable()
         protected.add(runtime.runtime_root(active).parent.name)
     except Exception:
         pass
-    for _, name in versions[keep:]:
+
+    if not newest_verified and len(versions) > floor:
+        log(f"最新版 {newest_name} 尚未实跑通过：旧版只按「最新 + 最近 2 个」保留 {floor} 个")
+    for _, name in versions[floor:]:
         if name in protected:
             continue
         path = home() / name
         try:
             shutil.rmtree(path)
             removed.append(name)
-            log(f"清理旧版本 {name}")
+            log(f"清理旧版本 {name}（保留 {floor} 个，"
+                + ("最新版已实跑通过" if newest_verified else "最新版未实跑") + "）")
         except OSError as error:
             log(f"清理 {name} 失败: {error}")
-    # 临时目录别攒着
-    for leftover in (home() / ".staging", home() / ".quarantine"):
-        if not leftover.is_dir():
-            continue
-        for entry in leftover.iterdir():
-            try:
-                if time.time() - entry.stat().st_mtime > 7 * 86400:
-                    shutil.rmtree(entry, ignore_errors=True)
-            except OSError:
-                pass
+    _cleanup_leftovers()
     return removed
 
 
@@ -671,7 +773,7 @@ def check_once(*, force: bool = False, install_if_newer: bool = True) -> dict:
     result.update({"installed_after": installed["version"], "folder": installed["folder"],
                    "abi": installed["abi"], "elapsed_seconds": round(time.time() - start, 1)})
     try:
-        result["pruned"] = prune(int(config.get("keep_versions", 2) or 2))
+        result["pruned"] = prune()
     except Exception as error:
         log(f"清理旧版本出错（不影响新版本）: {error}")
     return save_state(last_result="installed", checked_at=attempt_at, **result)
@@ -691,6 +793,8 @@ def status() -> dict:
         "runtime": info,
         "installed": [{"name": name, "version": ".".join(map(str, key))}
                       for key, name in installed_versions()],
+        "verified": load_verified(),
+        "verified_path": str(verified_path()),
         "busy": tela_busy(),
         "paths": {"home": str(home()), "config": str(config_path()),
                   "state": str(state_path()), "log": str(log_path())},
