@@ -15,7 +15,7 @@
 用法:
   python tools/check_seam_guards.py                 # 用最新一份 chain cache 实测
   python tools/check_seam_guards.py --frames 316 --trim 22
-  python tools/check_seam_guards.py --root C:\\BSAI\\ComfyUI-BSAI_pro_v44\\ComfyUI
+  python tools/check_seam_guards.py --root <install_root>\\ComfyUI
 退出码 0 = 全过(或只剩已知 GAP), 1 = 有硬拦失败。
 """
 import argparse

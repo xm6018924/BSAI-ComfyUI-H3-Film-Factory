@@ -4,6 +4,8 @@
   "Sol-H3 Self-Lift 双采 (默认)",
   "Sol-H3 Self-Lift Dual-Pass (default)",
   "BSAI 时序4x放大 (0.5MP→2.0x 消拖影)",
-  "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)"
+  "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)",
+  "BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘)",
+  "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)"
  ]
 }

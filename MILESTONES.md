@@ -967,3 +967,124 @@ HD 坍缩档完成: distilled_3step @ 2x 真采样网格 × 2 窗
 - 显存更宽裕的机器（32GB+）可重开 `hd_collapse_enable=True` 吃真采样；本档适用面按 `hd_collapse_min_free_gb` 自动判定，判不过就软退。
 - 时间分块仍**全局屏蔽**（`TEMPORAL_CHUNK_DISABLED=True`）；膨胀段不做 latent 级 pair 拼接，段间接缝不做 pair 校正（承 M5 口径）。
 - 消拖影只修"运动被平均成拖影"，修不了"模型没生成过的东西"；一采步数低于蒸馏契约时糊是采样问题。
+
+---
+
+## M8 · 2026-12-26 · 局部细节修复进工厂（第 61 档「BSAI-TaoMate-RefVSR-FIX」·v2.270）
+
+**一句话 / In one line**：电影工厂第一次能在**不重出整段**的前提下修细节——SAM3 按一句话（默认 `product`）跟住主体，只在主体那一小块潜空间低噪重画一遍再贴回，画面其余部分逐位不动。
+For the first time the factory can fix detail **without re-rendering the whole segment**: SAM3 tracks the subject from one word (`product` by default), a tiny latent window is re-drawn at low noise and pasted back, and every other pixel stays bit-identical.
+
+### 一、达成了什么 / What was achieved
+
+- 渲染管道新增第 61 档 `BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)`（中英两写法都在 tunable 白名单，手动面板可调）。
+- 教程（BV1kNS3zGEjq）原链路依赖 `ComfyUI-Arbor` 的 `Arbor_H3RegionRedraw`，本机没装 → **改成插件内自研等价实现** `bsai_h3_refvsr_fix.py`，只升级本插件即可用，零第三方依赖。
+- 与既有档位严格分工：本档**不注入任何生成配方**（不强制 0.5MP、不注入倍率、不扳画布朝向），一采/二采/步数/采样器全归用户面板；档60 时序 4x 守「消拖影」，双采守「干净高清」，本档守「主体细节」。
+
+### 二、靠什么做到 / How
+
+1. `_sample_h3` 段尾钩子（时序修复块之后、链几何对齐之前）：拿到 `samples` 后**只解码一次**，长边缩到 720 做跟踪，出片仍用原分辨率 latent。
+2. SAM3.1 multiplex 走 ComfyUI 原生节点语义（`SAM3_VideoTrack` 阈值 0.5 / max_objects 4 / detect_interval 1 → `SAM3_TrackToMask`），文本 cond 用 `clip.tokenize` + `encode_from_tokens_scheduled`。
+3. 帧掩膜按 17 帧步长取代表帧缩到 latent 网格，外扩 24px、羽化 12px；取包围盒 +12% padding 得**空间窗口**（对齐偶数），**时间维绝不裁**。
+4. `BasicGuider`(CFG 1.0) + `euler` + `sigmas=(0.5, 0.324324369430542, 0.0)` 2 步，噪声用 `prepare_noise`（**不能** `prepare_empty_noise`，否则 σ0.5 inpaint 退化成原图直通）；`TaoMate-RefVSR-1550-raw-PCA-r16` 强度 1.0 只挂 `model.clone()`。
+5. 音频成员一律取本段**原始 latent** 带回（v2.271：重绘只修画面，绝不动一采原声）；一镜到底段头锁行强制 m=0，接缝锚点不重画。
+6. 任一环失败（解码/跟踪/面积闸/窗口/token 预算/采样/细节闸）→ 该段按原 latent 出片并打印原因，**不中断整片**。
+
+### 二·补 · v2.271 真机事故与修法 / v2.271 real-run incident
+
+- 现象：084 双加速 clip1（243 帧 960×544）出片整帧彩色块、人物只剩剪影，用户判定「局部精修不仅没高清精修，反而全片马赛克模糊」。
+- 根因：掩膜交给 `denoise_mask` 在 H3 的 AV `NestedTensor` 上**未生效**（等效全 1），整幅 latent 被按 σ0.5 做了 2 步部分去噪 —— 部分去噪的中间态就是"彩色块"。
+- 修法：`_sample_region` 不再传掩膜；窗口正常 img2img，回来在 latent 空间 `base*(1-m)+fix*m` 手工混合；音频取原 latent；新增 `_region_std` 细节强度闸（<0.35x / >2.5x 即整段跳过）；删掉同样依赖失效掩膜的「整幅兜底」。
+- 验证：桩测 `mask外逐位相等=True`、`mask内=重绘值`、被洗平的窗口被闸门拦下；`check_pipeline_recipes.py` 新增 3 条 v2.271 断言全 PASS。
+
+### 二·补2 · v2.272 脚本内「@图N（精修）」/ inline fix-tag picking
+
+- 写法：`@图1左手拿起@图2（精修）展示，然后放下，右手举起@图3（精修）展示` → 只有 `@图2`、`@图3` 参与本段局部修复。
+- 解析 `_ff_split_fix_ref_tags()`：只摘括号标记、`@图N` 保留；认全/半角 + `【】[]〔〕<>` + 局部/修复/精调/fix。
+- 实现：命中槽号取 `ref_items/ref_blocks` 子集 → 紧接着主条件再编一份 conditioning（TE 热着）→ `_FF_REFVSR_FIX_CFG["ref_conditioning"]`；`apply()` 优先用它；主采样 `positive` 不动。
+- 开关 `BSAI_REFVSR_FIX_REF_TAGS=1`（默认开）；未标注/未激活回退整段条件。
+- 代价：带标记段多一次 TE encode；`check_pipeline_recipes.py` 新增 5 条 v2.272 断言全 PASS。
+
+### 二·补3 · v2.280 / v2.281 第二次真机事故：糊的不是局部修复，是二采 OOM 掉兜底
+
+- 现象：085 期档61，17.8s 段（107 latent / 362 帧）出片 `h3_clip_2456_1_1798274039.mp4` 整帧 16px 块状马赛克。
+- 根因两层：① `二采 tokens=873,120` + `mem=global` → `Refine OOM`（allocated 20.48GB / 还要 8.42GB）→ `v1.92 模型全卸重驻留` → 二采在 **一采 34×60** 上重跑 → decode 544×960 → `输出重采样 bicubic 1920×1088`；② 同轮局部修复因旧「整段 218,280 > 210,000 tokens」闸**直接跳过**，一次没修。
+- 修法：`_region_windows()`（连通域拆窗，`max_windows=6`）让"修不修"按窗口判；refine OOM 兜底新增 `_fb_upscaled` → 放大过的段先试分块重绘（保 68×120）；`BSAI_H3_REFINE_GLOBAL_MAX_TOKENS`（默认 700000）给 global 二采加安全线，超线自动改分块，不再掉进拉糊兜底。
+- 验证：拆窗桩测 T=107/68×120/两团掩膜 → 2 窗口（128,400 / 121,980 tokens）、噪点块被 `min_area` 过滤；`check_pipeline_recipes.py` 新增 v2.280 三条 + v2.281 两条断言全 PASS，四件自检全绿。
+
+### 三、怎么验证 / How to verify
+
+- 离线：`check_pipeline_recipes.py`（17 条 v2.270 + 3 条 v2.271 断言全 PASS，全表无 FAIL）、`check_quickbar_enum_sync.py` → SYNC OK、`check_plugin_env_defaults.py` → 全 PASS、`node --check web/extender.js`、`py_compile` 两个 .py。
+- 权重解析实跑：`preflight()` → `SAM3=sam3.1_multiplex_fp16.safetensors (1.63GB) | LoRA=H3\TaoMate-RefVSR-1550-raw-PCA-r16.safetensors (148MB)`（G 盘模型库，经 extra_model_paths 映射）。
+- SAM3 真实装载/跟踪：装载 11.3s（class=`SAM3`）、文本 cond `(1,32,1024)`、8 帧 512x288 跟踪 7.5s → `masks=(8,288,512)`（噪声帧无主体，掩膜空=符合预期）。
+- 采样桩测：per-member 噪声形状正确、sigmas `[0.5,0.324324,0.0]`、影像掩膜覆盖 0.39 / 音频 max 0.00、seed 透传、sampler=`KSAMPLER`。
+- 端到端：用户手动在 kano 里选本档 + 真实口播带货片段跑一段（助手不启停进程），看日志 `[BSAI RefVSR FIX]` 每段汇总中的掩膜占比与窗口尺寸是否合理。
+
+### 四、怎么回退 / How to roll back
+
+- 把 `render_pipeline` 切回任意旧档即可，本档是独立 `elif` 分支，不动任何既有配方；旧工作流里的档名由 `_RENDER_PIPELINE_EN2ZH` + 前端别名双向兼容。
+- 若怀疑本档拖慢/异常：`BSAI_REFVSR_FIX_MAX_SEGMENTS=1` 只修第一段，或直接把该档从 `pipeline_tunable.json` 的白名单移出（面板会显示「锁定」不再生效）。
+- 本档不改任何全局状态：每轮开头 `globals()["_FF_REFVSR_FIX_CFG"] = None` 复位，LoRA 只作用于 `model.clone()`。
+
+---
+
+## M9 · 2026-12-26 · 二采 delegate 真的驻留了（v2.273）
+
+**一句话**：二采的 KJNodes head 分组 + Sol-Attn 稀疏这两条加速，第一次从「每段都判显存不足、写了等于没写」变成「按 reserve 预算部分驻留、真的吃上」——档位参数一个都没动。
+
+### 一、达成了什么 / What changed
+
+12-26 凌晨 11 段实跑日志里，每段二采都打印 `回退 DynamicVRAM 流式二采(不硬驻留防OOM)` 并附带一句「刚才那两条 delegate 补丁/Sol-Attn 键本次【不生效】」。表面是显存不够，实际是**两处口径互相咬死**：
+
+- 门控 `free - delegate全量 < 6.5` 按「整块塞下 19.5GB 基座」算账，24GB 卡只要还挂着 VAE/TE 就永远不通过；
+- 而真正的执行体 `load_models_gpu` 本来就是 **reserve 预算部分驻留 + 尾部 offload**（v14.142 注释原文「换页量减 2/3」），根本不需要全量；
+- 再加上整帧档 reserve 公式只给 3.0~4.5GB，装不下 LoRA 3.5GB + 激活 1.5GB，就算放行也会重演 v14.435 的 `lora qkv_proj 分配失败 23.72/23.86GB`。
+
+改法就三处：整帧 reserve 下限抬到 6.5GB；门控改成 `cap = free - reserve ≥ 8GB 且 ≥ 基座 60%`；`EXTRA_RESERVED_VRAM` 与门控用同一个 reserve，并留 `BSAI_H3_REFINE_DELEGATE_RESERVE` 可调。
+
+### 二、靠什么做到 / How
+
+- 只动「权重放哪、留多少余量」，不碰 steps / sampler / scheduler / shift / denoise / 画布朝向 / LoRA 契约 / 时间分块屏蔽。
+- 量化权重**绝不碰 `partially_unload`**（comfy_kitchen QuantizedTensor 在该路径原生 access violation，Python 抓不到）；实测驻留超 cap 只播报不回收。
+
+### 三、怎么验证 / How to verify
+
+- 离线：`py_compile extender.py` 过。
+- 账面模拟（按 12-26 实跑数值）：free 20.8 / 全量 19.5 → 旧判定余量 1.3GB 判死；新判定 cap 14.3GB（73%）放行、尾部 5.2GB offload。free 17.0 → cap 10.5（54%）回退；free 14.0 → cap 7.5（38%）回退。
+- 真机：用户起渲染跑一段一镜到底，看日志是否出现 `v2.273 二采 delegate 改走部分驻留 ... 预计驻留 14.xGB / 全量 19.xGB` 与 `resident=…`，以及二采每步耗时相对 12-26 那次（约 11~12 min/段）是否下降。
+
+### 四、怎么回退 / How to roll back
+
+- `set BSAI_H3_REFINE_DELEGATE_RESERVE=10`：cap 不足会自动回到旧的「回退流式」行为；
+- 或 `git revert` v2.273 提交（改动集中在 dynamic delegate 分支三处，不牵连其它档）。
+
+---
+
+## M10 · 2026-12-27 · 档61 第一次真的修到画面上（v2.285 → v2.288）
+
+**一句话 / In one line**：第 61 档「局部细节修复」从"日志里宣布自己在修、实际一个窗口没修"变成"真跑完 + 整帧也补细节"——24GB 卡上 1088p 干净高清第一次有了可量化的进步路径。
+Preset 61 went from "announcing the fix while silently falling back" to actually running the region redraw, plus a whole-frame detail LoRA pass — the first measurable path to clean 1088p output on a 24GB card.
+
+### 一、三个根因（都不在"参数没调对"上）
+
+1. **分块二采从未执行**：包装器装在 `_r_sampler`，OOM 兜底又新建 `_r2_sampler` 实际采样（v2.285 修）。此前 587,520 tokens 整帧硬跑，输出 latent 逐 token 崩坏 → 满屏 32px 色块。
+2. **分块真跑后单块 592 秒**：reserve 6.5GB → 驻留 14.7GB → 块起算 free 3.9GB、块间不归位掉到 0.1GB，全程权重换页（v2.287 修：reserve 抬到 7.4GB + 1088p 细粒度 9 块/64px + 块间 gc/empty_cache）。修后单块 19–24 秒。
+3. **档61 的修复内核一次都没跑完**：`拆窗结果` 日志里引用了不存在的 `w0`（实际解包是 `(lx0, lx1, ly0, ly1)`），`NameError` 直接回落到"按原 latent 出片"。**TaoMate-RefVSR LoRA 从未生效**（v2.288 修）。
+
+### 二、量化验收口径（本轮新增，可复现）
+
+- **真细节占比**：全分辨率帧 lanczos 缩回 544p 再放大回来作对照，比较高频能量比。交付片：2s 帧 1.91x、8s 帧 2.17x、**5s 帧仅 1.55x**（蜡质脸）。
+- **平坦区噪声 / 列向凹陷 / 帧间抖动**：平坦区相邻像素差均值 0.105（旧崩坏片 0.0215）、最低单帧 0.002；列差尖峰全部落在人像真实边缘（x=1306/847/1251），无 32px 周期结构。
+- 4090 24GB 与 5090 32GB 的口径分叉：`_act_need286` 按激活足迹判（587,520 tokens ≈ 9.4GB），24GB 直接翻块、32GB 仍整帧，不牺牲大卡。
+
+### 三、怎么验证 / How to verify
+
+- 日志必看四行：`v2.286 撤销 dynamic 整帧豁免`、`v2.287 1088p 细粒度分块` + `v2.287 分块二采 reserve 6.5GB -> 7.4GB`、`v2.287 块间归位`、**`v2.288 档61 整帧二采 RefVSR 细节 LoRA: …@0.70（整帧二采）`**。
+- 档61 段尾必须出现 `v2.270 clipN 局部细节修复完成: …LoRA=TaoMate-RefVSR-…@1.00`；若出现"局部修复异常/本段未做局部修复"，说明又退回了原 latent。
+- 离线：`tools/check_pipeline_recipes.py`、`check_quickbar_enum_sync.py`、`check_plugin_env_defaults.py`、`check_refine_timing_guards.py` 四项 + `node --check web/extender.js` 全绿；三个内核文件过「整模块未定义名」静态扫描。
+
+### 四、怎么回退 / How to roll back
+
+- 只要细节回补、不要整帧 LoRA：`BSAI_REFVSR_FIX_LORA_REFINE=0`（区域重绘照常，强度仍取 `BSAI_REFVSR_FIX_LORA_STRENGTH`）。
+- 只回到"能跑但不补细节"：回退 v2.288 提交（改动 = `bsai_h3_refvsr_fix.py` 一处日志变量 + 新增 `apply_refine_lora` + `extender.py` 一处钩子与四处兜底引用）。
+- 分块相关回退需同时回 v2.285/287 两处，否则会重新掉进"包装器挂废弃采样器"的坑。

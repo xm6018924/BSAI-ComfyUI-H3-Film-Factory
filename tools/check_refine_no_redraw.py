@@ -61,12 +61,12 @@ def main():
     check("内容锁 denoise 上限被夹进 [0.05, 1.0] 合法区",
           "_FF_REFINE_LOCK_DENOISE = max(0.05, min(1.0, _FF_REFINE_LOCK_DENOISE))" in src)
     idx_entry = src.find("if _FF_REFINE_NO_REDRAW:")
-    idx_else = src.find("elif _r_denoise > _FF_REFINE_LOCK_DENOISE:", idx_entry)
+    idx_else = src.find("elif _r_denoise > _FF_REFINE_LOCK_DENOISE", idx_entry)
     check("refine 入口按开关分支(NO_REDRAW=1 仍回纯超分)",
           idx_entry > 0 and idx_else > idx_entry, f"entry={idx_entry} else={idx_else}")
     seg2 = src[idx_else:idx_else + 800] if idx_else > 0 else ""
     check("重绘路径把 denoise 夹到内容锁上限", "_r_denoise = _FF_REFINE_LOCK_DENOISE" in seg2)
-    idx_floor = src.find("elif _r_denoise > 1e-6 and _r_denoise < _FF_REFINE_FLOOR_DENOISE:", idx_else)
+    idx_floor = src.find("_r_denoise < _FF_REFINE_FLOOR_DENOISE", idx_else)
     check("轻档被抬到真重绘下限(v14.393)", idx_floor > idx_else
           and "_r_denoise = _FF_REFINE_FLOOR_DENOISE" in src[idx_floor:idx_floor + 900],
           f"floor at {idx_floor}")
@@ -87,7 +87,7 @@ def main():
     check("闸门在采样之后(位于塌陷检测之后、几何对齐之前)",
           idx_gate > idx_skip
           and idx_gate < src.find("v1.74b (2026-09-15 fix #10)"))
-    seg3 = src[idx_gate - 1200:idx_gate + 2600] if idx_gate > 0 else ""
+    seg3 = src[idx_gate - 1200:idx_gate + 3200] if idx_gate > 0 else ""
     check("闸门用 4x4 低通(只比结构, 不比细节纹理)",
           "avg_pool2d" in seg3 and "4, ceil_mode=True" in seg3.replace(" ", " "))
     check("闸门用余弦相似度",

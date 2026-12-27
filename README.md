@@ -479,6 +479,42 @@ Tela exposes no keyframe/mask interface, so the motion-context chain is not used
 
 **常见误判 / Pitfall**：看到 `时序权重解析失败 ... FileNotFoundError` **不等于权重没下载** —— 先确认它是不是躲在 `latent_upscale_models/` 里。v2.254 之前只认 `models/h3_temporal_models`，必须手工挪位或建目录联接；升级到 v2.254 后这一步不再需要。
 
+### 九、局部修复档（v2.270 → v2.271）/ TaoMate-RefVSR-FIX local detail fix (v2.270 → v2.271)
+
+**这一档做什么 / What it does**：渲染管道新增 `BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)`（B站 BV1kNS3zGEjq《H3口播带货强力帮手-局部细节修复》）。它**不改生成配方**——一采/二采/步数/采样器/画布完全按你的手动面板跑；唯一增量是**每段采样完成后，在段内就地做一次局部细节修复**：把该段 latent 解码一次 → ComfyUI 原生 SAM3.1 multiplex 按文本提示（默认 `product`）跟踪主体 → 掩膜映射到 latent 网格 → 只把主体所在的潜空间窗口按 `σ 0.5 / 0.324324369430542 / 0.0`（2 步，euler，CFG 1.0 单前向）低噪重绘，采样时临时挂 `TaoMate-RefVSR-1550-raw-PCA-r16` LoRA（强度 1.0）→ 窗口原位贴回。
+The new `render_pipeline` tier `BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)` (Bilibili BV1kNS3zGEjq) does **not** replace any generation recipe: first pass / second pass / steps / sampler / canvas all follow your manual panel. The only addition is a per-segment, in-place local detail fix right after a segment finishes sampling: decode the segment latent once → track the subject with ComfyUI's native SAM3.1 multiplex using a text prompt (default `product`) → map the mask onto the latent grid → low-noise redraw **only the subject's latent window** at `σ 0.5 / 0.324324369430542 / 0.0` (2 steps, euler, CFG 1.0 single forward) with `TaoMate-RefVSR-1550-raw-PCA-r16` mounted at 1.0 → paste the window back.
+
+**为什么掩膜外一个数都不动 / Why nothing outside the mask changes**：掩膜在 **latent 空间手工混合**（`blend = 原 latent*(1-m) + 重绘*m`），`m=0` 处逐位取自原 latent，构图、背景、段间接缝与不修时**逐位相同**；时间维不裁（只裁空间窗口），音频成员直接取本段原始 latent，AV 对齐与一采原声都不变；一镜到底的段头锁行强制 m=0，接缝锚点不会被重画。另带**细节强度闸**：重绘区细节 std 落到原值 `<0.35x` 或 `>2.5x`（被洗平 / 炸成色块）就整段跳过，宁可不出效果也不糊片。
+The mask is blended **in latent space by hand** (`blend = base*(1-m) + redraw*m`), so every `m=0` value is taken bit-exactly from the original latent: composition, background and inter-segment seams stay **bit-identical**; only the spatial window is cropped (never the temporal axis), the audio member is taken straight from the segment's original latent, and the one-shot head-lock rows are forced to m=0 so seam anchors are never repainted. A detail-strength gate also skips the segment whenever the redrawn region's std falls below `0.35x` or above `2.5x` the original — no effect beats a smeared clip.
+
+**v2.271 修的是什么 / What v2.271 fixes**：首版把掩膜交给 `denoise_mask`，在 H3 的 AV `NestedTensor` 上这个语义**没生效**（掩膜等于全 1），真机 084 双加速 clip1（243 帧 960×544）出片**整帧彩色块、人物只剩剪影**——即"局部精修反而全片马赛克"。v2.271 起掩膜只用于 latent 混合，不再进 sampler；并加了细节强度闸与按类汇总的缓存剥离日志。
+The first version handed the mask to `denoise_mask`, which **does not work** on H3's AV `NestedTensor` (mask behaved as all-ones): a real 084 dual-accel clip1 run (243 frames, 960×544) came out as full-frame colour blocks with the subject reduced to a silhouette. Since v2.271 the mask is only used for latent blending, plus a detail-strength gate and per-class cache-strip logging.
+
+**双加速可以照开 / Safe with step-skip accelerators**：重绘那 2 步会先把「按步预测 / 跳步复用」类补丁摘掉（LiteCa 特征缓存、ForecastCache、EasyCache/TeaCache、CacheDiT、blockcache）——这类补丁复用主采样那几步的预测，拿它去修局部只会糊成块；`wrappers`（`outer_sample` / `predict_noise` / `diffusion_model`）、`transformer_options` 持有者、`patches_replace` 里的 dit 块补丁三处都会摘，且只改 clone，主采样链路一条不受影响。日志里会显示 `已剥离跳步缓存 N 处`。
+The 2 redraw steps first strip step-skip accelerators (LiteCa / ForecastCache / EasyCache / TeaCache / CacheDiT / blockcache): they reuse the main pass's per-step predictions, which would smear a local fix into blocks. All three attachment points are removed — `wrappers` (`outer_sample` / `predict_noise` / `diffusion_model`), the `transformer_options` holder and the dit entries in `patches_replace` — on a clone only, so the main sampling path is untouched. The log reports `已剥离跳步缓存 N 处`.
+
+**换机只需两个权重（不复制、不建联接、不用第三方插件）/ Two weights, nothing else**：
+
+- `models/checkpoints/sam3.1_multiplex_fp16.safetensors`（1.63 GB，SAM3.1 multiplex，文本提示跟踪）
+- `models/loras/`（子目录不限，`H3/` 最常见）`TaoMate-RefVSR-1550-raw-PCA-r16.safetensors`（148 MB，RefVSR 细节还原 LoRA，rank16）
+
+两处都按 **basename 链式解析**（先同名精确匹配，再按 `sam3.1_multiplex_*` / `TaoMate-RefVSR-1550-*` 前缀回退），所以目录层级/中文子目录/盘符变了都能命中；权重缺任何一个，**开工前直接报错**并在报错里点明该放哪，不做静默降级（不会悄悄退化成"跑一遍什么都没修"）。
+Both are resolved by **basename chains** (exact name first, then prefix fallback), so a different folder layout, a Chinese sub-directory or another drive still works. If either weight is missing the tier fails **before the run starts** with the exact expected location — never a silent no-op degradation.
+
+**脚本里指定"只精修哪张参考图" / Picking which reference gets fixed (v2.272 / v2.273)**：在分镜正文里给要精修的那张加括号标记即可 ——
+`@图1左手拿起@图2（精修）展示，然后放下，右手举起@图3（精修）展示`
+这样主采样照旧吃本段全部 `@图N`，**只有 `@图2`、`@图3` 会另编一份条件专供局部修复**。标记写法：`（精修）`/`(精修)`/`【精修】`/`〔精修〕`/`<精修>`/`（局部精修）`/`（fix）`/`（修复）`/`（精调）` 都认；标记本身不是画面内容，一定会从送进文本编码器的提示词里摘掉（图号标签保留）。**v2.273 起图号也认分镜看板的规范形式 `<Picture N>`**（`<Picture 2>（精修）` 与 `@图2（精修）` 等价；看板保存时会把 `@图N` 规范成这种写法）。不写标记 = 整段全部参考图参与修复（与 v2.271 一致）。关掉整套选择可用 `BSAI_REFVSR_FIX_REF_TAGS=0`。
+代价：带标记的段会多一次 TE encode（TE 全量约 14.9GB，多花一次编码时间）；不带标记的段零额外开销。
+Tag the reference you want fixed — `@图1左手拿起@图2（精修）展示，然后放下，右手举起@图3（精修）展示` — and the main pass still consumes every `@图N` of that clip while **only the tagged pictures get their own conditioning for the local fix**. Accepted markers: `（精修）`/`(精修)`/`【精修】`/`〔精修〕`/`<精修>`/`（局部精修）`/`（fix）`/`（修复）`/`（精调）`. The marker is a directive, never scene content, so it is always stripped before tokenization (`@图N` stays). No marker = the whole clip's references take part (same as v2.271). Disable the whole feature with `BSAI_REFVSR_FIX_REF_TAGS=0`. Cost: a tagged segment pays one extra TE encode (~14.9GB TE); untagged segments pay nothing extra.
+
+**v2.280 / v2.281 修的是什么（第二次真机事故）/ What v2.280 & v2.281 fix**：085 期 17.8s 段（107 latent）出片整帧 16px 块状马赛克，根因**不在本档**——`二采 tokens=873,120` 撞上 `mem=global` 直接 `Refine OOM`，掉 `v1.92` 兜底后二采退回一采 `34×60` 重跑，decode 544×960 再 `bicubic` 拉到 1920×1088；同一轮本档因旧「整段 token 闸」一次都没修。现在 ①「修不修」按**连通域窗口**判（`max_windows` 默认 6），整段超预算只打日志；② 放大过的段 OOM 兜底先试分块重绘以保住 68×120；③ `BSAI_H3_REFINE_GLOBAL_MAX_TOKENS`（默认 700000）给 global 二采加安全线，超线自动改分块，不再掉进"一采尺寸 + bicubic 拉糊"。
+The 085 run's blocky mosaic came from the **refine pass**, not this tier: 873,120 tokens with `mem=global` hit `Refine OOM`, the `v1.92` fallback re-ran the second pass at the first pass's `34×60` geometry, decoded 544×960 and `bicubic`-stretched it to 1920×1088 — while this tier had been skipped outright by the old whole-clip token gate. Now: windows are derived per connected component (`max_windows`, default 6) so an over-budget clip is still fixed; an OOM fallback on an already-upscaled clip first tries tiled redraw to keep 68×120; and `BSAI_H3_REFINE_GLOBAL_MAX_TOKENS` (default 700000) caps global refine so it switches to tiling instead of degrading to a stretched first pass.
+
+**调参（可选，写进 `plugin_env_defaults.json` 即长期生效）/ Optional knobs (`plugin_env_defaults.json`)**：`BSAI_REFVSR_FIX_TARGET`（跟踪目标，默认 `product`；也可写 `face` / `logo` / `口红`）、`BSAI_REFVSR_FIX_THRESHOLD`（0.5）、`BSAI_REFVSR_FIX_MAX_OBJECTS`（4）、`BSAI_REFVSR_FIX_DETECT_INTERVAL`（1）、`BSAI_REFVSR_FIX_TRACK_SIDE`（跟踪分辨率长边，720）、`BSAI_REFVSR_FIX_DILATE` / `_FEATHER`（掩膜外扩/羽化，24 / 12 px）、`BSAI_REFVSR_FIX_LORA_STRENGTH`（1.0）、`BSAI_REFVSR_FIX_LORA_REFINE`（**0.7** = 同一颗 RefVSR 细节 LoRA 也叠到整帧二采，给掩膜外的皮肤/发丝/边缘补微纹理；0 = 关；v2.288）、`BSAI_REFVSR_FIX_SIGMAS`（`0.5,0.324324369430542,0.0`）、`BSAI_REFVSR_FIX_MAX_SEGMENTS`（0 = 全片；设 1 可先只修第一段看画质）。
+
+**适用面 / When to use it**：口播带货/美妆/数码这类"画面主体是产品，产品细节被 0.5MP 一采糊掉"的片子；人或产品几乎不动的静态构图收益最大。产品占画面 > 55%、或主体一直在换（多人快速切换）时本档会主动跳过该段并在日志写明原因——那种情况用二采档更划算。
+Best for talking-head commerce / beauty / gadget clips where the product detail got blurred by a low-res first pass and the subject is fairly static. If the tracked subject covers >55% of the frame, or keeps changing between clips, the tier skips that segment and says why in the log — use a second-pass tier there instead.
+
 ---
 
 

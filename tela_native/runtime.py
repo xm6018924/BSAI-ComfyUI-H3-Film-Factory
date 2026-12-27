@@ -4,7 +4,7 @@ Vendored into the BSAI H3 Film Factory so the Tela render tier no longer needs
 the ComfyUI-Mie-Tela plugin to be installed. The runtime is a plain folder that
 contains one or more ``tela-vX.Y.Z-*`` releases:
 
-    <pro_v44>\\tela_runtime\\tela-v0.5.18-cu134\\bin\\tela.exe
+    <install_root>\\tela_runtime\\tela-v0.5.18-cu134\\bin\\tela.exe
                                                   \\bin\\h3.dll
                                                   \\assets\\qwen2-tokenizer
 

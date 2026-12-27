@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -5216,6 +5216,45 @@ def _strip_archive_sections(text):
                 continue
         out.append(ln)
     return "\n".join(out).strip()
+
+
+# v2.272 (2026-12-26): 脚本内「@图N（精修）」标记 —— 指定哪张参考图参与局部修复。
+# 写法（全/半角括号、精修/精调/修复/fix 都认）：
+#   "左手拿起@图2（精修）展示 → 放下 → 右手举起@图3（精修）展示"
+# 语义：主采样照旧吃本段全部 @图N；只有被标注的那几张会另编一份条件，
+#       专供「局部修复」那一次低噪重绘（每段多一次 TE encode）。
+# 标记本身不是画面内容，一律从送进文本编码器的提示词里摘掉。
+_FIX_REF_MARK_RE = re.compile(
+    r"(?P<tag><Picture\s+(?P<en>\d{1,2})>|@图\s*(?P<zh>\d{1,2}))"
+    r"\s*[（(【\[〈<〔]\s*(?:局部)?(?:精修|精调|修复|fix|FIX)\s*[）)】\]〉>〕]",
+    re.IGNORECASE,
+)
+
+
+def _ff_split_fix_ref_tags(prompt):
+    """摘出脚本里的「<Picture N>（精修）」/「@图N（精修）」标记，返回 (去掉标记的提示词, 槽号升序列表)。
+
+    只摘括号标记本身（`@图N` / `<Picture N>` 原样保留）—— 主采样和文本编码仍要知道
+    "这里用的是第 N 张图"。两种写法都认：分镜看板内部用 `<Picture N>`，用户手写常用 `@图N`。
+    """
+    if not prompt:
+        return prompt, []
+    slots = []
+
+    def _repl(m):
+        try:
+            slots.append(int(m.group("en") or m.group("zh")))
+        except Exception:
+            pass
+        # v2.273: 只去掉「（精修）」这类指令括号，图号标签原样留在提示词里
+        return m.group("tag")
+
+    clean = _FIX_REF_MARK_RE.sub(_repl, str(prompt))
+    if not slots:
+        return prompt, []
+    clean = re.sub(r"[（(]\s*[）)]", "", clean)
+    clean = re.sub(r"[ \t]{2,}", " ", clean)
+    return clean, sorted(set(slots))
 
 
 def _remap_picture_tags(prompt: str, active_picture_slots):
@@ -10366,12 +10405,46 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 # 比"token<=健康区"可靠。一旦判定整帧必 OOM, 不再被 AUTOTILE_FALLBACK env 或
                 # 前端 spatial_tile 开关堵死, 直接纳入空间分块兜底(6 块/overlap128, 保原倍率)。
                 # 逃生门: BSAI_H3_REFINE_WHOLEFRAME_HARD=1 强制整帧(用户自负 OOM)。
+                # v2.282 (2026-12-26 真机事故 085 档61 二次复现): dynamic 豁免在超大 tokens 上
+                # 直接失效 —— 873,120 tokens 整帧前向实测 allocated 20.44GB + 申请 8.42GB → OOM
+                # → v1.92 全卸重驻留 → 3 块分块重跑(白等 25 分钟, 还多一次全卸重载)。
+                # 做法: dynamic 豁免只在「整帧 tokens 未超物理安全线」时成立; 超线直接按
+                # act199 口径翻块(保住原倍率), 不让整帧前向白撞一次 OOM。
+                _dyn_cap = 700000
+                try:
+                    _dyn_cap_env = int(os.environ.get("BSAI_H3_REFINE_DYN_MAX_TOKENS", "") or 0)
+                    if _dyn_cap_env > 0:
+                        _dyn_cap = _dyn_cap_env
+                except Exception:
+                    pass
+                # v2.286 (2026-12-27, 085 档61 第四次复现): 旧判据只看 tokens(70 万),
+                # 587,520 落在线下 → dynamic 豁免保留 → 整帧 587K 在 24GB 上必炸。而且
+                # 这次不是立刻炸: 首步在 "Model Initializing" 卡满 12 分 25 秒才 OOM,
+                # 白等一轮后又走全卸重载 + 兜底重跑。
+                # 真正的约束是**激活足迹**而非 tokens 上限: 两次实测同量级 ——
+                #   18.65GB 已分配 + 申请 5.46GB;22.43 + 2.08 → 587,520 tokens ≈ 9.4GB 激活。
+                # 改为按激活需求判: 只有 head(可用余量) 装得下激活才允许 dynamic 整帧豁免,
+                # 装不下就直接翻块(保原倍率), 不让整帧白撞 OOM、也不卡 12 分钟。
+                # 标定 16KB/token: 32GB 卡(5090) head≈10GB 仍走整帧, 与既有干净出片一致。
+                _act_need286 = max(1.5, float(locals().get("_tok_est199", 0) or 0) / 587520.0 * 9.4)
+                _dyn_over_cap = bool(
+                    _is_dyn199 and (
+                        (_dyn_cap > 0 and int(locals().get("_tok_est199", 0) or 0) > _dyn_cap)
+                        or float(locals().get("_head199", 99.0)) < _act_need286
+                    )
+                )
                 _oom_guard199 = (bool(_act199) and not locals().get("_hard199", False)
-                                 and not _is_dyn199)
-                if _act199 and _is_dyn199:
+                                 and (not _is_dyn199 or _dyn_over_cap))
+                if _act199 and _is_dyn199 and not _dyn_over_cap:
                     print(f"[H3 Extender] v14.59x-dyn dynamic 模型豁免空间翻块: "
                           f"ModelPatcherDynamic 走 staged 逐层流式(权重不整块常驻), "
                           f"整帧前向交 DynamicVRAM 调度, 不翻 6 块; 真 OOM 由 v1.92 fallback 兜底", flush=True)
+                elif _dyn_over_cap:
+                    print(f"[H3 Extender] v2.286 撤销 dynamic 整帧豁免: 整帧 tokens="
+                          f"{locals().get('_tok_est199', 0):,} 需激活 ≈{_act_need286:.1f}GB, "
+                          f"可用余量 head={float(locals().get('_head199', 99.0)):.2f}GB "
+                          f"(tokens 安全线 {_dyn_cap:,}) → 直接翻块保住原倍率 x{_orig_f}, "
+                          f"不再白撞 OOM / 不卡 Model Initializing", flush=True)
                 if (not tiled_refine) and (not _prog_enabled) and (
                         _wf_fallback or (_sp_tile_on and not _wf_budget) or _oom_guard199):
                     _ws_tiled_tbl = {1.0: 0.8, 1.5: 0.9, 2.0: 1.1}
@@ -10382,8 +10455,22 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                         tiled_refine = True
                         _auto_tiled = True
                         _chosen2 = _orig_f
-                        tile_count = 6
-                        tile_overlap = 128
+                        # v2.287 (2026-12-27): 1088p 档的块粒度按 tokens 定。实机 15:00
+                        # 6 块/128px 重叠: 单块 176,256 tokens = 53,140 注意力 tokens,
+                        # 单块 592s, 6 块 ≈ 1 小时/步 —— 24GB 上不可用。
+                        # 大 tokens 直接切 12 块 / 64px 重叠(单块约 88K tokens),
+                        # 注意力按 tokens 平方级下降; 小 tokens 维持 6 块/128px 的接缝质量。
+                        _tok287 = int(locals().get("_tok_est199", 0) or 0)
+                        if _tok287 >= 400000 and min(_gpu_free_gb2, _gpu_total_gb2) < 28.0:
+                            tile_count = 12
+                            tile_overlap = 64
+                            print(f"[H3 Extender] v2.287 1088p 细粒度分块: tokens={_tok287:,} "
+                                  f"tile_count 6->12, overlap 128->64px (单块约 "
+                                  f"{int(_tok287 / 12):,} tokens); 24GB 上 6 块单块 592s 不可用",
+                                  flush=True)
+                        else:
+                            tile_count = 6
+                            tile_overlap = 128
                         print(f"[H3 Extender] v14.157 全帧二采 x{_orig_f} 显存不足, "
                               f"自动启用分块二采(tile_count={tile_count}/overlap={tile_overlap})保住原倍率, "
                               f"成片不再缩水到 x{_chosen2}"
@@ -11325,7 +11412,31 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                     model = _ff_apply_refine_detail_lora(model, tag="6+2二采")
                 else:
                     print("[H3 Extender] 首段跳过续接细节 LoRA (chain-only, clip=0)", flush=True)
-            _refine_model = model  # v14.142: 二采用模型（DynamicVRAM 时替换为 non-dynamic delegate）
+            # v2.288 (2026-12-27, 085 档61 实机取证): 档61 把同一颗 TaoMate-RefVSR
+            # 细节 LoRA 也叠到**整帧二采**上。原来只挂在地段内区域重绘的小窗口里,
+            # 掩膜外的皮肤/发丝/边缘仍停在「潜空间放大 + 2 步低噪」的固有软度 ——
+            # 这一轮成片 5s 帧的高频能量只有纯插值的 1.55x(2s/8s 帧 1.9~2.2x),
+            # 肉眼就是蜡质脸。挂到二采等于给全画幅补微纹理, 不改任何采样参数
+            # (步数/采样器/denoise/画布一律沿用面板)。强度由插件口径
+            # BSAI_REFVSR_FIX_LORA_REFINE 提供(默认 0.7, 0=关)。
+            # 注意: **不覆盖 `model`** —— 段尾「局部修复」会用 `model` 再挂一次
+            # RefVSR LoRA(强度 1.0)做主体窗口重绘, 若这里覆盖成 0.7 版本就会叠成
+            # 1.7。这里只产出二采专用的 LoRA 副本, `model` 保持原样。
+            _rfx288_lora_model = None
+            try:
+                _rfx288_cfg = globals().get("_FF_REFVSR_FIX_CFG")
+                if isinstance(_rfx288_cfg, dict):
+                    try:
+                        from . import bsai_h3_refvsr_fix as _rfx288m
+                    except Exception:
+                        import bsai_h3_refvsr_fix as _rfx288m  # type: ignore
+                    _rfx288_lora_model, _rfx288_note = _rfx288m.apply_refine_lora(model, _rfx288_cfg)
+                    print("[H3 Extender] v2.288 档61 整帧二采 RefVSR 细节 LoRA: "
+                          + (_rfx288_note or "未叠加(强度0或权重缺失)"), flush=True)
+            except Exception as _e288:
+                print(f"[H3 Extender] v2.288 整帧二采 RefVSR LoRA 跳过: "
+                      f"{type(_e288).__name__}: {_e288}", flush=True)
+            _refine_model = _rfx288_lora_model if _rfx288_lora_model is not None else model  # v2.288: 二采用细节 LoRA 副本
             _ext_resv_orig = None  # v14.142: delegate 路径进入前的 EXTRA_RESERVED_VRAM 原值
             # v14.587b: 二采起步前模型清单快照(只读) —— 区分 DiT 高驻留 vs TE/双 VAE 残留。
             try:
@@ -11425,6 +11536,19 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 _r_ws_dyn = _ws_tbl.get(round(_r_factor, 1), 2.6)
                                 _r_resv_dyn = _model_gb2 - (_gpu_total_gb2 - _r_ws_dyn - 3.0 - 1.5)
                                 _r_resv_dyn = max(3.0, min(8.0, _r_resv_dyn))
+                                # v2.273 (2026-12-26): 整帧 delegate 的 reserve 下限抬到 6.5GB。
+                                # 本分支的执行体是 load_models_gpu 的**部分驻留**(reserve 预算内驻留
+                                # + 尾部 offload), 不是"全量硬塞"; 但旧公式在整帧档往往只算出
+                                # 3.0GB, 装不下 LoRA 常驻 ~3.5GB + 采样激活 ~1.5GB。原门控是按
+                                # "全量驻留"算余量的, 于是 24GB 卡上永远判不足, 每段都退回
+                                # DynamicVRAM 逐层流式二采(12-26 实跑: free 20.8GB / delegate 19.5GB
+                                # → 判余量 1.3GB 不足, 二采 0 驻留, KJNodes head 分组与 sol_attn
+                                # 稀疏全部落空)。抬到 6.5GB(LoRA 3.5 + 激活 1.5 + 安全 1.5, 与旧
+                                # 全量门控同一口径)后, 同一条显存账变成"驻留 ~14GB + 换页 ~5.5GB",
+                                # 部分驻留才有意义。分块档沿用下方 5.0~5.5 的 per-tile 预算,
+                                # 不受此行影响。
+                                if not tiled_refine:
+                                    _r_resv_dyn = max(_r_resv_dyn, 6.5)
                                 if tiled_refine:
                                     # v14.408: 分块 delegate 下限对齐非 dynamic 分支(8495/8505)
                                     # 的 5.0~5.5GB。旧 7.5GB 把 resident 压到 13.7GB / offload
@@ -11544,19 +11668,84 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                 # 余量不足时不硬驻留, 保持 _refine_model=model 走 DynamicVRAM 流式
                                 # (一采同路径可跑, LoRA 随层换页非常驻), 宁可慢也要跑通。
                                 _delegate_ok = True
+                                _resv_need_dyn = float(_r_resv_dyn)
+                                _cap_dyn = 0.0
                                 globals()["_BSAI_V14545_DELEGATE_RESIDENT"] = False
                                 try:
                                     _free_pre_dyn = _torch3.cuda.mem_get_info()[0] / 1024 ** 3
                                     _delegate_total_gb = _r_delegate_dyn.model_size() / 1024 ** 3
-                                    # 驻留最坏占全量; 留 LoRA 常驻 ~3.5GB + activation/workspace
-                                    # ~1.5GB + 安全余量 ~1.5GB。
-                                    if _free_pre_dyn - _delegate_total_gb < 6.5:
+                                    # 余量口径: LoRA 常驻 ~3.5GB + activation/workspace ~1.5GB
+                                    # + 安全余量 ~1.5GB = 6.5GB。
+                                    _resv_need_dyn = max(float(_r_resv_dyn), 6.5)
+                                    # v2.283 (2026-12-27, 085 期档61 第三次复现): 整帧二采的
+                                    # 激活足迹随 tokens 线性增长, 固定 6.5GB 口径只覆盖到
+                                    # ~250K tokens。实测 587,520 tokens: allocated 18.65GB
+                                    # (驻留 14.7 + 已用激活 3.95) 再申请 5.46GB → 24.11 >
+                                    # 23.86, 只差 0.25GB 就整帧 OOM, 随后 v2.280 兜底掉 2 块
+                                    # 分块白跑一轮。按 tokens 抬 reserve: 目标驻留 12.76GB
+                                    # (加载器实测 overshoot ~0.5GB → 13.2) + 激活 9.4GB +
+                                    # 余量 1.2GB ≈ 22.6GB 可通过; 不能抬到 9.4GB —— 那样
+                                    # 驻留比例 11.36/19.53=58% 跌破下方 60% 门控, 反被拒成
+                                    # 0 驻留流式(实测 637s/it)。故封顶 8.0GB。
+                                    _tok_rsv283 = int(locals().get("_tok_est199", 0) or 0)
+                                    # v2.287 (2026-12-27): 分块二采也要抬 reserve。实机 15:10
+                                    # 分块时 reserve 仍是 6.5GB → 驻留 14.7GB → 块起算 free 只剩
+                                    # 3.9GB, 单块 53,140 注意力 tokens 全程擦线。分块本来就把
+                                    # 激活切小了, 应该把显存让给激活: 预留 7.42GB(驻留 61%)
+                                    # 既给块内留 ~7GB, 又不跌破 60% 驻留门控(跌破会退化成
+                                    # 0 驻留流式, 实测 637s/it)。
+                                    if tiled_refine and _tok_rsv283 >= 400000:
+                                        _r287t = min(7.8, float(_delegate_total_gb or 19.53) * 0.38)
+                                        if _r287t > _resv_need_dyn:
+                                            print(f"[H3 Extender] v2.287 分块二采 reserve "
+                                                  f"{_resv_need_dyn:.1f}GB -> {_r287t:.1f}GB "
+                                                  f"(驻留约 {(_delegate_total_gb - _r287t):.1f}GB, "
+                                                  f"块内激活留 ~{_free_pre_dyn - (_delegate_total_gb - _r287t):.1f}GB)",
+                                                  flush=True)
+                                            _resv_need_dyn = _r287t
+                                    if (not tiled_refine) and _tok_rsv283 >= 400000:
+                                        _r283 = 6.5 + min(1.5, (_tok_rsv283 - 400000) / 187520.0 * 1.5)
+                                        if _r283 > _resv_need_dyn:
+                                            print(f"[H3 Extender] v2.283 整帧 tokens={_tok_rsv283:,} "
+                                                  f"→ 二采 delegate reserve {_resv_need_dyn:.1f}GB -> {_r283:.1f}GB "
+                                                  f"(激活足迹随 tokens 抬升, 防整帧擦线 OOM)", flush=True)
+                                            _resv_need_dyn = _r283
+                                    # v2.273: 可调口子(不改档位参数, 只改驻留预算)。
+                                    #   BSAI_H3_REFINE_DELEGATE_RESERVE=<GB> 显式指定二采 delegate
+                                    #   的预留余量; 不设/auto 时用上面的 6.5GB 口径。
+                                    try:
+                                        _env_resv_dyn = str(os.environ.get(
+                                            "BSAI_H3_REFINE_DELEGATE_RESERVE", "")).strip().lower()
+                                        if _env_resv_dyn not in ("", "auto", "none"):
+                                            _resv_need_dyn = max(3.0, min(10.0, float(_env_resv_dyn)))
+                                    except Exception:
+                                        pass
+                                    # v2.273 (2026-12-26): 门控从"全量驻留"改成"部分驻留"。
+                                    # 旧判定 free - 全量 < 6.5 等于要求显存能整块塞下 19.5GB
+                                    # 基座, 24GB 卡只要还挂着 VAE/TE/其他就永远不通过 —— 但下面
+                                    # 真正执行的是 load_models_gpu 的 reserve 预算部分驻留, 只
+                                    # 驻留 free - reserve, 尾部 offload 换页。改为按 reserve
+                                    # 预算算可驻留量: cap = free - 6.5, 只要 cap 够 8GB 且
+                                    # 覆盖基座 60% 以上, 就让 delegate 接管(部分驻留 + 换页),
+                                    # 比 0 驻留全流式换页至少省掉 cap/total 的权重搬运。
+                                    # 门槛取 8GB / 60%: 再低就退化成"每层都换页", 不如保持
+                                    # DynamicVRAM 流式, 所以那时仍按老路子回退。
+                                    _cap_dyn = _free_pre_dyn - _resv_need_dyn
+                                    _cap_ratio = (_cap_dyn / _delegate_total_gb) if _delegate_total_gb > 0 else 1.0
+                                    if _cap_dyn < 8.0 or _cap_ratio < 0.6:
                                         _delegate_ok = False
-                                        print(f"[H3 Extender] v14.543 显存不足: free={_free_pre_dyn:.1f}GB "
-                                              f"delegate全量={_delegate_total_gb:.1f}GB, 驻留后余量<6.5GB"
-                                              f"(LoRA+activation), 回退 DynamicVRAM 流式二采(不硬驻留防OOM)"
+                                        print(f"[H3 Extender] v2.273 显存不足: free={_free_pre_dyn:.1f}GB "
+                                              f"delegate全量={_delegate_total_gb:.1f}GB, 预留 {_resv_need_dyn:.1f}GB"
+                                              f"(LoRA+activation) 后可驻留仅 {_cap_dyn:.1f}GB"
+                                              f"({_cap_ratio * 100:.0f}%), 回退 DynamicVRAM 流式二采(不硬驻留防OOM)"
                                               f" —— 注意: 刚才那两条 delegate 补丁/Sol-Attn 键本次【不生效】, "
                                               f"实际注意力路径由 DynamicVRAM 流式下的 model 决定")
+                                    else:
+                                        print(f"[H3 Extender] v2.273 二采 delegate 改走部分驻留: "
+                                              f"free={_free_pre_dyn:.1f}GB 预留={_resv_need_dyn:.1f}GB "
+                                              f"→ 预计驻留 {_cap_dyn:.1f}GB / 全量 {_delegate_total_gb:.1f}GB "
+                                              f"({_cap_ratio * 100:.0f}%), 尾部 {max(0.0, _delegate_total_gb - _cap_dyn):.1f}GB "
+                                              f"offload 换页; KJNodes head 分组 + sol_attn 稀疏在驻留块上生效")
                                 except Exception:
                                     _delegate_ok = True
                                 if _delegate_ok:
@@ -11564,20 +11753,28 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                         _ext_resv_orig = _mm3.EXTRA_RESERVED_VRAM
                                     except Exception:
                                         _ext_resv_orig = None
-                                    _mm3.EXTRA_RESERVED_VRAM = int(_r_resv_dyn * 1024 ** 3)
+                                    _mm3.EXTRA_RESERVED_VRAM = int(_resv_need_dyn * 1024 ** 3)
                                     _mm3.load_models_gpu([_r_delegate_dyn])
                                     _torch3.cuda.synchronize()
                                     try:
                                         _res2d = _r_delegate_dyn.loaded_size() / 1024 ** 3
                                         print(f"[H3 Extender] v14.145 DynamicVRAM 二采改用 non-dynamic delegate 驻留(KJNodes补丁重建): "
                                               f"resident={_res2d:.1f}GB / total={_r_delegate_dyn.model_size()/1024**3:.1f}GB "
-                                              f"reserve={_r_resv_dyn:.1f}GB")
+                                              f"reserve={_resv_need_dyn:.1f}GB")
+                                        # v2.273: 部分驻留的实测对账。cap 只是预算上限, 实际驻留
+                                        # 由 ComfyUI 加载器决定; 超出 cap 只播报不回收 —— 量化
+                                        # 权重走 partially_unload 会原生 access violation, 不能碰。
+                                        if _cap_dyn > 0 and _res2d > _cap_dyn + 0.3:
+                                            print(f"[H3 Extender] v2.273 注意: 实测驻留 {_res2d:.1f}GB "
+                                                  f"超出预算 cap {_cap_dyn:.1f}GB, LoRA/激活余量被压缩; "
+                                                  f"本次照常出片, 若二采 OOM 请把 BSAI_H3_REFINE_DELEGATE_RESERVE 抬到 "
+                                                  f"{min(8.0, _resv_need_dyn + 1.5):.1f}GB 以上")
                                     except Exception:
                                         pass
                                     _refine_model = _r_delegate_dyn
                                     globals()["_BSAI_V14545_DELEGATE_RESIDENT"] = True
                             except Exception as _de142:
-                                _refine_model = model
+                                _refine_model = (_rfx288_lora_model if _rfx288_lora_model is not None else model)  # v2.288 兜底也保留细节 LoRA
                                 print(f"[H3 Extender] v14.145 non-dynamic delegate 创建失败, 回退 DynamicVRAM 流式: {_de142}")
                             if _refine_model is model:
                                 print(f"[H3 Extender] DynamicVRAM 模式: 跳过手动重驻留, 交 DynamicVRAM staged 调度")
@@ -12176,7 +12373,33 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             # 二采整帧一次前向(最快, 无块间权重换页); OOM 仍由 v1.92 fallback 兜底。
             _wf = bool(locals().get("_refine_wholeframe", False)) or \
                 str(os.environ.get("BSAI_H3_REFINE_WHOLEFRAME", "")).lower() in ("1", "true", "yes")
-            if _sp_tile_on and _r_call_tok > _r_gate_limit and _r_restore_tiles is None and refine_mem_mode != "global" and not _wf:
+            # v2.281 (2026-12-26 真机事故): global(整帧) 二采也有物理极限。
+            # 085 档61 现场: 107 帧 × 68×120 = 873,120 tokens, mem=global →
+            # 二采 OOM(allocated 20.48GB, 还要 8.42GB) → 掉 v1.92 兜底 → 一采尺寸
+            # 重跑 → 出片只有 960x544 再 bicubic 拉到 1920x1088 = 用户看到的"全片糊/马赛克"。
+            # 做法: global 模式设一条安全线(默认 70 万 tokens), 超了就自动改分块二采,
+            # 保住 2x 放大几何(290s/步 级), 而不是让整片降级成拉糊的一采画面。
+            _global_tok_cap = 700000
+            try:
+                _gtc_env = int(os.environ.get("BSAI_H3_REFINE_GLOBAL_MAX_TOKENS", "") or 0)
+                if _gtc_env > 0:
+                    _global_tok_cap = _gtc_env
+            except Exception:
+                pass
+            _global_over_cap = (str(refine_mem_mode).strip().lower().startswith("global")
+                                and _r_call_tok > _global_tok_cap and not _wf)
+            # v2.282: 这行**每次二采都打**, 便于事后确认到底是"整帧直跑"还是"超线改分块"。
+            try:
+                print(f"[H3 Extender] v2.282 二采 tokens 安全线: mem={refine_mem_mode!r} "
+                      f"tokens={_r_call_tok:,} cap={_global_tok_cap:,} wholeframe={_wf} -> "
+                      f"{'超线, 改分块' if _global_over_cap else '整帧直跑'}", flush=True)
+            except Exception:
+                pass
+            # 注意: global 超线这条不依赖面板「空间分块」开关(_sp_tile_on) —— 真机 085 现场
+            # 面板 tiled_refine=False/_sp_tile_on=False/tile_count=1, 若要求 _sp_tile_on 就永远不触发。
+            _auto_tile_need = ((_sp_tile_on and _r_call_tok > _r_gate_limit and refine_mem_mode != "global")
+                               or _global_over_cap)
+            if _auto_tile_need and _r_restore_tiles is None and not _wf:
                 try:
                     import os as _os_t3, importlib.util as _ilu_t3
                     _tiles_path3 = _os_t3.path.join(_os_t3.path.dirname(_os_t3.path.abspath(__file__)), "bsai_h3_spatial_tiles.py")
@@ -13115,7 +13338,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                         _r_latent = None
                         _r_sigmas = None
                         _r_step_cb = None
-                        _refine_model = model
+                        _refine_model = (_rfx288_lora_model if _rfx288_lora_model is not None else model)  # v2.288 兜底也保留细节 LoRA
                         _r_delegate_dyn = None
                         # v14.243 (2026-10-28): 清除原 dynamic model 对 delegate 的
                         # 缓存引用 —— get_non_dynamic_delegate() 会把 delegate 的
@@ -13256,21 +13479,47 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             #   3. 仅当模型已被全卸(<2GB)或分块包装失败时, 才用原始尺寸
             #      (x1.0) 兜底, 绝不再回退到一采无增强结果.
             _fb_use_tiles = False
+            # v2.280 (2026-12-26): OOM 兜底**优先分块重跑放大版**，绝不轻易退回一采尺寸。
+            # 真机事故(085 档61, 107 帧 @873K tokens, mem=global): 二采 OOM 后因为
+            # `_sp_tile_on=False` 直接走 `_fb_samples`(34x60) 重跑 → 最终 latent 只有
+            # 一采几何 → 解码 960x544 再 bicubic 拉到 1920x1088 = 用户看到的"全片糊/马赛克"。
+            # 只要「实际做过 2x 放大」，兜底就必须用分块方式保住放大版几何(68x120)。
+            _fb_upscaled = False
+            if _samples_pre_upscale is not None:
+                try:
+                    _fb_mem_a, _ = _ff_extract_members(samples)
+                    _fb_mem_b, _ = _ff_extract_members(_samples_pre_upscale)
+                    _fb_upscaled = (tuple(_fb_mem_a[0].shape[-2:]) != tuple(_fb_mem_b[0].shape[-2:]))
+                except Exception:
+                    _fb_upscaled = False
             try:
                 # v1.93 fix: 总是包装 tiles 重跑放大版 samples(120x68)。
                 # 旧逻辑 if not (tile_count>1) 导致 tile_count>1 时跳过包装 ->
                 # 退回 _fb_samples(60x34) 重跑 -> 二采马赛克 + bicubic 拉伸。
-                if _sp_tile_on or locals().get("_oom_guard199", False):  # v1.93: always tile-wrap the upscaled samples (2026-11-23: 空间分块总开关关时跳过, 走原始尺寸兜底); v14.59x-fix: act199 整帧必OOM信号同样允许分块包装兜底
+                if _sp_tile_on or locals().get("_oom_guard199", False) or _fb_upscaled:  # v1.93 + v2.280: 放大过就必走分块兜底; v14.59x-fix: act199 整帧必OOM信号同样允许分块包装兜底
+                    if not (_sp_tile_on or locals().get("_oom_guard199", False)):
+                        print("[H3 Extender] v2.280 OOM 兜底: 本段做过 2x 放大但面板是 global 模式, "
+                              "临时改走分块重绘以保住放大几何(否则会退回一采尺寸 → 出片 bicubic 拉糊)",
+                              flush=True)
                     import os as _os_t2, importlib.util as _ilu_t2
                     _tiles_path2 = _os_t2.path.join(_os_t2.path.dirname(_os_t2.path.abspath(__file__)), "bsai_h3_spatial_tiles.py")
                     _tiles_spec2 = _ilu_t2.spec_from_file_location("bsai_h3_spatial_tiles", _tiles_path2)
                     _tiles_mod2 = _ilu_t2.module_from_spec(_tiles_spec2)
                     _tiles_spec2.loader.exec_module(_tiles_mod2)
                     _r_tiles_n164b = _ff_auto_refine_tile_count(samples, tile_count if tile_count else 4, tile_overlap)
-                    _r_restore_tiles = _tiles_mod2.wrap_sampler_spatial_tiles(
-                        _r_sampler, n_tiles=_r_tiles_n164b, overlap_pixels=int(tile_overlap))
+                    # v2.285 (2026-12-27 真机 085 档61): 旧代码在这里把分块包装器装到
+                    # `_r_sampler` 上, 但下面 13504 行兜底又 `sampler_object()` 新建了
+                    # `_r2_sampler` 并实际用它采样 —— 包装器挂在一个从不执行的采样器上,
+                    # "v1.92 降级分块重跑" 变成纯日志, 事实仍是整帧 587,520 tokens 靠
+                    # 权重换页硬跑(110s/步, host commit 191GB) → 输出 latent 逐 token
+                    # 崩坏(成片满屏 32px 色块/颗粒, 真机 v14.417 计数=0 实证)。
+                    # 现在只记下块数, 等 `_r2_sampler` 建好再装包装器(见 13504 之后)。
+                    # 块数下限 4: 2 块每块仍有 313K tokens, 4 块约 176K/块(= 局部修复
+                    # 窗口预算同一量级, 实测跑得动)。
+                    _fb_tile_n = max(4, int(_r_tiles_n164b))
+                    _r_restore_tiles = None
                     _fb_use_tiles = True
-                    print(f"[H3 Extender] v1.92 fallback: 降级分块重跑放大版 n_tiles={_r_tiles_n164b} (v14.164 健康区自适应, v1.93 fix: 保留 120x68 不退回 60x34)")
+                    print(f"[H3 Extender] v1.92 fallback: 降级分块重跑放大版 n_tiles={_fb_tile_n} (v14.164 健康区自适应, v1.93 fix: 保留 120x68 不退回 60x34; v2.285: 包装器改挂到实际使用的 _r2_sampler)")
             except Exception as _te2:
                 _fb_use_tiles = False
                 print(f"[H3 Extender] v1.92 fallback 分块包装失败, 用原始尺寸兜底: {_te2}")
@@ -13331,6 +13580,20 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             _r2_noise = comfy.sample.prepare_noise(_fb_use, int(seed) + 1, None)
             _r2_latent = _ff_const_add_noise(_refine_model, _r2_noise, _r2_sigmas, {"samples": _fb_use}, _r_audio)
             _r2_sampler = comfy.samplers.sampler_object(str(sampler_name))
+            # v2.285 (2026-12-27): 分块包装器必须挂在**真正执行**的采样器上。
+            # 旧代码装在上面的 `_r_sampler`, 而这段新建的 `_r2_sampler` 才是实际用的,
+            # 于是分块从未生效(v14.417 计数 0)、整帧硬跑导致 32px 色块/颗粒出片。
+            if _fb_use_tiles:
+                try:
+                    _r_restore_tiles = _tiles_mod2.wrap_sampler_spatial_tiles(
+                        _r2_sampler, n_tiles=int(_fb_tile_n), overlap_pixels=int(tile_overlap))
+                    print(f"[H3 Extender] v2.285 分块包装器已挂到 _r2_sampler: "
+                          f"n_tiles={int(_fb_tile_n)} overlap={int(tile_overlap)}px "
+                          f"(生效标志=后续每个模型评估都会打出 v14.417 分块二采行)", flush=True)
+                except Exception as _tw285:
+                    _r_restore_tiles = None
+                    _fb_use_tiles = False
+                    print(f"[H3 Extender] v2.285 分块包装器挂载失败, 退回原始尺寸兜底: {_tw285}", flush=True)
             _r2_guider = _BasicGuider(_refine_model)
             _r2_guider.set_conds(conditioning)
             import comfy.sampler_helpers as _sh_fb
@@ -13412,7 +13675,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 _r_step_cb = None
                 _r_delegate_dyn = None
                 try:
-                    _refine_model = model
+                    _refine_model = (_rfx288_lora_model if _rfx288_lora_model is not None else model)  # v2.288 兜底也保留细节 LoRA
                 except Exception:
                     pass
         except Exception as _re:
@@ -13444,7 +13707,7 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 _r_step_cb = None
                 _r_delegate_dyn = None
                 try:
-                    _refine_model = model
+                    _refine_model = (_rfx288_lora_model if _rfx288_lora_model is not None else model)  # v2.288 兜底也保留细节 LoRA
                 except Exception:
                     pass
                 try:
@@ -13735,6 +13998,45 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             print(f"[H3 Extender] v2.219 clip{int(clip_index) + 1} 时序修复异常, "
                   f"本段按原 latent 出片: {type(_tup_err).__name__}: {_tup_err}", flush=True)
             _temporal_hold_map = None
+
+    # ===== v2.270 (2026-12-26): 「BSAI-TaoMate局部修复」段内就地局部细节修复 =====
+    # 位置: 放在时序修复之后、v1.74b 链几何对齐之前。本档**不改 latent 几何**
+    # (只把主体窗口内的值低噪重绘后贴回原位), 所以这一步对链完全无副作用:
+    # 修完的 latent 直接进链/落盘/解码, 不需要成片后再整片过一遍。
+    # 掩膜外 denoise_mask=0 —— 一个数都不动, 构图/背景/段间接缝与不修时逐位相同。
+    _rfx_cfg = globals().get("_FF_REFVSR_FIX_CFG")
+    if _rfx_cfg:
+        _rfx_seg_cap = int(_rfx_cfg.get("max_segments") or 0)
+        if _rfx_seg_cap > 0 and int(clip_index) >= _rfx_seg_cap:
+            print(f"[H3 RefVSR-FIX] clip{int(clip_index) + 1} 超出 max_segments="
+                  f"{_rfx_seg_cap}(试片口径), 本段不修", flush=True)
+        else:
+            try:
+                try:
+                    from . import bsai_h3_refvsr_fix as _rfx_mod
+                except Exception:
+                    import bsai_h3_refvsr_fix as _rfx_mod  # type: ignore
+                _rfx_res = _rfx_mod.apply(
+                    samples=samples,
+                    conditioning=conditioning,
+                    model=model,
+                    vae=vae,
+                    seed=int(seed) + 131,
+                    tag=f"clip{int(clip_index) + 1}",
+                    cfg=_rfx_cfg,
+                    # 一镜到底段头锁行是段间接缝锚点, 一律不参与重绘
+                    protect_rows=int(_FF_SEAM_CACHE.get("head_lock_rows") or 0),
+                )
+                if _rfx_res and _rfx_res.get("samples") is not None:
+                    samples = _rfx_res["samples"]
+                    print(f"[H3 Extender] v2.270 clip{int(clip_index) + 1} 局部细节修复完成: "
+                          f"{_rfx_mod.summary_text(_rfx_res.get('report'))}", flush=True)
+                else:
+                    print(f"[H3 Extender] v2.270 clip{int(clip_index) + 1} 本段未做局部修复, "
+                          f"按原 latent 出片(原因见上方 RefVSR-FIX 日志)", flush=True)
+            except Exception as _rfx_err:
+                print(f"[H3 Extender] v2.270 clip{int(clip_index) + 1} 局部修复异常, "
+                      f"按原 latent 出片: {type(_rfx_err).__name__}: {_rfx_err}", flush=True)
 
     # v1.74b (2026-09-15 fix #10): 链几何对齐 —— 若链上已有段且本次 latent 几何不同
     # (per-clip 降级被拦截后仍可能 OOM fallback 到一采尺寸 / 异常路径),
@@ -17375,7 +17677,14 @@ _RENDER_PIPELINE_EN2ZH = {
     # 精确的原始 24fps 帧序列。采样步数/调度器/采样器完全沿用用户手动参数，
     # 本档不内置固定配方（只追加时序 pass-2 的 2 步蒸馏与 2.0x 空间放大）。
     "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)":
-        "BSAI 时序4x放大 (0.5MP→2.0x 消拖影)"}
+        "BSAI 时序4x放大 (0.5MP→2.0x 消拖影)",
+    # v2.270 (2026-12-26): 「BSAI-TaoMate-RefVSR-FIX 局部修复」档 ——
+    # B站教程 BV1kNS3zGEjq + 作者工作流 (ComfyUI-Arbor Arbor_H3RegionRedraw)。
+    # 段内就地修: 解码本段 latent → SAM3 文本跟踪主体(默认 product) → 只在该
+    # 掩膜内做 H3 低噪重绘(σ0.5/0.324/0, euler, RefVSR LoRA 1.0) → 写回 latent。
+    # 掩膜外一个数都不动, 构图/背景/接缝全原样; 步数/采样器仍按用户手动面板。
+    "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)":
+        "BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘)"}
 
 # ============================================================
 # v14.408: 「1采管线」+「2采管线」双下拉 —— 与 render_pipeline 同一套
@@ -17894,10 +18203,10 @@ class BSAIH3FilmFactory:
         # 注意: 必须排在 optional 全部 widget 的最末尾 (index 65 = 老工作流空槽,
         # 现有 66 键工作流 w65=''), 追加在 tts_model 端口之后不挤占任何既有 index。
         optional["render_pipeline"] = (
-            ["Sol-H3 Self-Lift Dual-Pass (default)", "MV Dual-Pass (Film Factory v3.2 original)", "Live Dub HD (audio 12+ steps)", "FastH3-Trim", "FastH3 4-step VSA", "Turbo-v4", "DMAD 4-step", "Action Combo", "4K Direct Secret Sauce", "FastH3 Omni 8-step Single-Pass", "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2 8-step", "Live Commerce 01 Text Dubbing (no audio inputs)", "Live Commerce 02 ref_audio Voice Reference", "Live Commerce 03 lip_voice Lip-Sync", "Live Commerce (fully automatic)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "Transparent Video Single-Pass Keying (H3 Transparent)", "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "Dual-Pass 2K (official condition upscale)", "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2-step Turbo Draft (single-pass)", "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Video Remix (no-LoRA character swap + motion transfer)", "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4-step DWD (direct pixels)", "BSAI level_match", "LongVideo Inherit Chain (latent carry 22f)", "LongVideo Visual Cut (0f, chain reset)", "LongVideo Guide 22 (camera change)", "LongVideo Hard AV 39 (locked A/V seam)", "LongVideo Soft AV 39 (video exact, audio feather)", "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)"],
+            ["Sol-H3 Self-Lift Dual-Pass (default)", "MV Dual-Pass (Film Factory v3.2 original)", "Live Dub HD (audio 12+ steps)", "FastH3-Trim", "FastH3 4-step VSA", "Turbo-v4", "DMAD 4-step", "Action Combo", "4K Direct Secret Sauce", "FastH3 Omni 8-step Single-Pass", "Dual-Pass 2K (HyperVAE 2x decode)", "QAD-v2 8-step", "Live Commerce 01 Text Dubbing (no audio inputs)", "Live Commerce 02 ref_audio Voice Reference", "Live Commerce 03 lip_voice Lip-Sync", "Live Commerce (fully automatic)", "FastH3 Omni x SelfLift Upscale", "H25 Hybrid 8-step Multi-Ref Single-Pass", "4K Regenerate OpenH3Regenerate2K (768P draft to 2560)", "PRISM 10-step Motion Single-Pass (Singularity v2 x 10Eros-Max)", "Transparent Video Single-Pass Keying (H3 Transparent)", "4-in-1 Ultimate Speedup (DMAD 8-step + SelfLift 6+2 + half-res refs + SegAttention)", "SolarRenderer Structure Control (control LoRA + 4-step LoRA)", "Director Turbo Dual-Pass (MiniMaxH3 Director port)", "Dual-Pass 2K (official condition upscale)", "PDMD 4-step SelfLift Dual-Pass (4+2)", "PDMD 2-step Turbo Draft (single-pass)", "PTD 4-step Ref2VA Single-Pass (reference accel)", "ACC 8-step SelfLift Dual-Pass (8+4)", "PIKA H3 Flex 6+2 SelfLift Dual-Pass (Ref2VA face-lock)", "PIKA H3 Flex 8+2 SelfLift Dual-Pass (Ref2VA face-lock)", "TaoMate HD 3-Step Progressive Lift Dual-Pass (2+1, 1080p direct)", "TaoMate HD 8+4 Progressive Lift Dual-Pass (8+4, 1080p direct)", "Singularity V2 + Pika H3 8-step High-Motion (Director/SelfLift/Context)", "Video Recast (H3 V2V character swap)", "HyperFlow H3 Flash 14B Single-Pass (4/6/8-step GGUF)", "Video Remix (no-LoRA character swap + motion transfer)", "Viggle Remake Video Edit (6-step swap/edit LoRA, FL2VA)", "Viggle Remake Video Edit + FaceSwap (6-step swap/edit LoRA + 128 face swap)", "BSAI 6+2 High/Low-Noise Split Sampling (beta 8-step split at 6, 3D latent upscale)", "Rhythm Music", "BSAI Ultra-Fast 1st Pass (6+2 split at 6, 0.5MP draft -> 3D latent x2 -> 1080p)", "BSAI Standard 2nd Pass (lms low-sigma 2-step)", "BSAI Turbo 2nd Pass (euler beta 4-step denoise 0.55)", "BSAI SelfLift 2nd Pass (lcm + refiner 0.7, global memory)", "BSAI Tiled 2nd Pass (n_tiles 2, pad 128, batch 4)", "BSAI Turbo v2.0 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift v2.0 2nd Pass (euler + refiner 0.7, 2+2)", "BSAI HD 2nd Pass (euler beta 3-step 0.55)", "BSAI SelfLift 3+1 2nd Pass (progressive euler)", "BSAI Tela 3-step Dual-Pass (Tela engine)", "pi-H3 1.5 4-step (adapter, standard VAE)", "pi-H3 1.5 4-step DWD (direct pixels)", "BSAI level_match", "LongVideo Inherit Chain (latent carry 22f)", "LongVideo Visual Cut (0f, chain reset)", "LongVideo Guide 22 (camera change)", "LongVideo Hard AV 39 (locked A/V seam)", "LongVideo Soft AV 39 (video exact, audio feather)", "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)", "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)"],
             {
                 "default": "Sol-H3 Self-Lift Dual-Pass (default)",
-                "tooltip": "v14.184 render pipeline (all model recipes are selected here; Speed keeps only the 7 basic tiers): (1) Sol-H3 Self-Lift Dual-Pass (default, HD refine); (2) Live Dub HD = live-commerce ref_audio dubbing: 12 first-pass steps + 4 refine steps + audio redraw 0.7 (needs a non-8-step distilled model such as minimax_h3_ref2va_int8_convrot); (3) FastH3-Trim = nvfp4 pruned model, 8+4 dual-pass; (4) FastH3 4-step VSA = 4-step distillation + VSA LoRA, 4+2; (5) Turbo-v4 = Turbo LoRA v4 step600 EMA, 6+4 (shift 12/3); (6) DMAD 4-step = DMAD 4-step distillation LoRA, 8+2 (v14.386: was 4+2; forced lcm, shift 12/2); (7) Action Combo = 8+4 (euler; action/DMAD LoRAs injected by H3LoraStack); (8) 4K Direct Secret Sauce = self-lift progressive sampling (6-step low-res pass + boost x2 / 3-step detail pass + DLSS5 4K pixel upscale); (9) FastH3 Omni 8-step Single-Pass = skip refine, 8-step distilled first pass (guidance 1.0, shift 12/3; Loader must use fasth3_omniref_8step_pruned_int8_convrot + BlockSparseAttention VSA keep_percent=10); (10) Dual-Pass 2K (HyperVAE 2x decode) = 8+4, latent factor 1.0 (~4x faster refine) + HyperVAE 2x decoded pixels for direct 2K (weights auto-detected from models/vae as hyper*2x*.safetensors); (11) QAD-v2 8-step = quantization-aware distillation NVFP4 set (118GB -> 30GB), 8-step single pass (shift 10/3), refine skipped, Loader switches to the full QAD-v2 NVFP4 set; (12-14) Live Commerce voice modes (v14.220): 01 Text Dubbing = no audio ports connected, the model reads the storyboard lines in its default voice; 02 ref_audio Voice Reference = voice follows ref_audio; 03 lip_voice Lip-Sync = the model generates no audio, sound comes entirely from lip_voice driving @img1 lip-sync; all three share the 12+4 recipe and auto-ignore miswired audio ports; (15) Live Commerce (fully automatic) = one-click tier, every parameter is taken over (12+4, denoise 0.55, 3D latent upscaler x2.0, audio redraw 0.7, shift 12/3, TST 0.2, tiled 4x128, audio_context_length=0, motion context off from clip2); (16) FastH3 Omni x SelfLift Upscale = Omni 8-step distill + SelfLift progressive upscale (4-step ~0.4x skeleton -> 3D latent upscale -> 4-step hi-res refine, 8 NFE); (17) H25 Hybrid 8-step Multi-Ref Single-Pass = FL2VA base + Ref2VA overlay (Block Range Additive 25-49) + LightX2V 8-step FL2V accel LoRA, 8-step single-pass (euler+simple, shift 12/3); (18) 4K Regenerate OpenH3Regenerate2K = 768P draft -> 3-step regenerate -> 2560x1440 (merged LoRA: OpenH3 Refiner 0.7 + fl2v turbo 1.0 + lms sharp 1.0; license excludes EU/UK/KR/US); (19) PRISM 10-step Motion Single-Pass = Singularity v2 x 10Eros-Max merged model, euler+simple 10 steps, no LoRA; (20) Transparent Video Single-Pass Keying = generate on a flat solid backdrop (green/blue/pure black), 10-step single-pass, refine skipped so the backdrop stays uniform for clean keying; pair with BSAI_H3_TransparentKey + BSAI_H3_SaveTransparentVideo; (21) 4-in-1 Ultimate Speedup = DMAD 4-step LoRA + SegAttention 2.2.0 + half-res reference input + SelfLift dual-pass (6+2, latent x2.0); (22) SolarRenderer Structure Control = control LoRA reads a structure video frame-by-frame (3D greybox/normal/pose/depth, a video ControlNet) + 4-step LoRA, 4+4 = 8 NFE, ref_image_size forced max; (23) Director Turbo Dual-Pass = MiniMaxH3 Director port: 8-step low-res first pass + 4-step refine (latent x2.0, denoise 0.45), the second pass follows a Director control video instead of ref2va refs; (24) Dual-Pass 2K (official condition upscale) = latent 2x via the official MiniMaxH3LatentUpscaleCombined path with ref2va condition latents upscaled in sync, native VAE outputs 2K directly (8+4, denoise 0.45, euler, shift 12/3); (25) PDMD 4-step SelfLift Dual-Pass = PDMD 4-step distillation LoRA, 4+2 = 6 NFE (shift 12/3); (26) PDMD 2-step Turbo Draft = 2 NFE single-pass for rapid drafting only, not for final footage; (27) PTD 4-step Ref2VA Single-Pass = per-hop Ref2VA acceleration LoRA, requires a Ref2VA base model; (28) PIKA H3 Flex 6+2 SelfLift Dual-Pass (v14.310, Bilibili BV1Dy4u67EJo / Pika-Labs Pika-H3-Flex adapters, 6-step distilled, strength 1.0, no second accel LoRA stacked) = 6-step single pass with lcm + ManualSigmas fixed knots 1000/750/500/250/100/40 (official distilled schedule, NOT simple linspace), shift 12/3, cfg 1.0; refine SKIPPED because per-step SelfLift on a 587k-token 10s clip costs 287s/step = 6 NFE direct to 960x544 latent, H3 VAE decodes natively to 1920x1088; keep the hybrid b25-49 base (chained hops need the FL2VA last-frame handoff - a pure ref2va base makes hop-2+ render the reference sheet); Ref2VA @image refs lock the face; pair with SegAttention / Sol-Attn / Sol VAE for the full speed stack; (29) TaoMate HD 3-Step Progressive Lift Dual-Pass (v14.303, Bilibili BV1Ui4G6nEXs, slmonker/TaoMate-HD-preview-comfy 3-step distilled progressive-lift LoRA, strength 1.0, no second accel LoRA) = 2-step low-res first pass on a 0.625x canvas (1200x680 for 1080p) + bislerp coupled lift (latent x1.6, no upscaler model) + 1-step hi-res refine = 3 NFE direct to 1920x1088 1080p; cfg 1.0 distilled contract, euler+simple, shift 12/3; (30) TaoMate HD 8+4 Progressive Lift Dual-Pass (v14.323) = the same TaoMate HD recipe as (29) with 8 first-pass steps + 4 refine steps (denoise 0.45, latent x2.0, 3D latent upscaler, tiled 16x128) = 12 NFE; same LoRA contract (strength 1.0, never stack a second accel LoRA); (31) Singularity V2 + Pika H3 8-step High-Motion (v14.322, Bilibili BV1y8446DExi) = Singularity v2 base + 8-step turbo LoRA (pika_h3_flex_turbo_8step_hd_ref2va, official contract: 8 steps/CFG 1.0/euler-simple/shift 12/3, Flex style 0.6 baked; or LightX2V 8-step 768p) + 8-step first pass + SelfLift progressive 3-step refine (denoise 0.40, latent x2.0, 3D upscaler, tiled 4x128) = 11 NFE; two-stage LoRA discipline: stage-1 carries one high-motion LoRA (Motion_Repair_V2 / H3_Fight_Flow_V1 / H3_Combat_V2, pick ONE, never stack all), stage-2 keeps it at 0.3-0.4; audio stays locked in refine (8 first-pass steps clear the ~6-step H3 audio floor); pair with one_shot_mode=on + motion context for 27s/30s chained long takes, optional +6-step audio LoRA off by default. (32) Video Recast (H3 V2V character swap, v14.335) = video character replacement: the asset-library video @vidN becomes the V2V source (picture AND soundtrack) while @imgN reference pictures define the new identity; the backend auto-splits the source into <=15s segments (the MiniMax H3 Recast per-shot contract: a 45s video becomes 3 clips), encodes each segment into the H3 AV latent (video = source frames, audio = source soundtrack locked with noise_mask 0), and runs an 8-step euler/simple first pass at denoise 0.65 so the original camera/motion/composition survive and only the person is swapped; refine skipped, motion context chaining disabled between recast clips; mount minimax_h3_*character_swap_v1.5.safetensors in the LoRA stack at 0.6-0.8 for the strongest identity transfer. (34) Video Remix (no-LoRA character swap + motion transfer, v14.341, Bilibili BV1HBWJ6HEkg) = character replacement + motion transfer: the asset-library @vidN source video supplies the action, camera and soundtrack while @imgN reference pictures supply the identity; NO swap LoRA (community test: it pulls the face toward a western look and breaks colour match), only an acceleration LoRA may stay mounted. The backend splits the source into 226-frame (5+17k, ~9.42s) segments with a locked 22-frame overlap (segment k starts at 204*k/24 s, so its head IS the previous segment tail -> continuous action and light), runs a 4-step high-noise first pass plus a 5-step low-noise refine pass on a 1.5x latent (9 NFE total, euler/simple, shift 12/3, denoise 0.62); the whole frame stays redrawable so the prompt decides character replacement (background written from the source shot) versus motion transfer (one brand-new scene only), and the source soundtrack is locked into the audio rows (BSAI_H3_REMIX_LOCK_AUDIO=0 lets the model regenerate audio). (35) ACC 8-step SelfLift Dual-Pass (8+4, v14.387) = the BSAI H3 acceleration adapters under models/loras/H3/H3-ACC (folder localized on disk as H3加速): MiniMax-H3-Ref2VA-Acc-8Step_comfyui_pdd-T8 (reference-image to AV) and MiniMax-H3-FL2VA-Acc-8Step_comfy (first/last-frame and text); LoRA strength 1.0, euler+simple, shift 12/3, CFG 1.0, and never stack a second acceleration LoRA (both adapters are already 8-step distilled and would fight over the same low-rank subspace); 8 first-pass steps + 4 refine steps, where the refine is pure super-resolution since v14.384 (the 4 steps only really run when BSAI_H3_REFINE_REDRAW=1); the Ref2VA adapter needs a Ref2VA or hybrid b25-49 base model (chained one-shot hops rely on the FL2VA last-frame handoff), so use the FL2VA adapter on a pure FL2VA base. (40) BSAI 6+2 High/Low-Noise Split Sampling (v14.401, parameters taken verbatim from the reference workflow beat-cut dance MV workflow JSON) = ONE 8-step beta schedule (denoise 1) split by SplitSigmas at step 6: the first pass runs the 6-step high-noise half and stops at the split sigma, the 3D latent upscaler (minimax_h3_latent_upscaler_3d_fp16, align 32) enlarges the latent (upscaling does not count as a step), then the second pass runs the 2-step low-noise tail from the split sigma; total 8 NFE, euler on both passes with BasicGuider CFG 1.0 and shift 12/3; both halves come from the SAME 8-step curve, so this is a true continuation rather than the usual 'full first pass + re-noised refine', and the 0.45-0.55 denoise clamp plus the structure-similarity gate do not apply to this tier (its first pass legitimately stops at a half-noisy sigma). Mount a DMAD v4 step600-class acceleration LoRA (~0.8) on a hybrid b25-49 base like the reference workflow. (n) BSAI H3 Temporal Upscaler 4x (v2.219, Bilibili BV1WtmozTEMp) = MiniMax H3's 3D VAE compresses time 4x, so fast limbs/blades/flips/camera whips get averaged into smear and ghosting; this tier lets the latent be expanded along its TEMPORAL axis (up to 4x on high-motion blocks) by the MiniMax-H3-Temporal-Latent-Upscaler pack (De-Smear V2 DeGhostTemporalBridge weights), repaints ONLY the high-motion windows (Crop Motion Window -> distilled_2step [0.80, 0.42, 0.0] -> Merge Motion Window), then applies a scalar 2.0x spatial upscale (TaoMate-RefVSR) and finally selects frames back onto the exact original 24fps clock via the hold_map, so duration and frame count are unchanged. Fix runs per segment right after that segment finishes sampling; the first-pass canvas is 0.5MP (960x544 at 16:9, area target that keeps your aspect) so 2.0x lands exactly on 1920x1088. Steps/sampler/scheduler are whatever you set manually (this tier has no built-in recipe); static blocks pass through at 1x with 0 extra NFE.",
+                "tooltip": "v14.184 render pipeline (all model recipes are selected here; Speed keeps only the 7 basic tiers): (1) Sol-H3 Self-Lift Dual-Pass (default, HD refine); (2) Live Dub HD = live-commerce ref_audio dubbing: 12 first-pass steps + 4 refine steps + audio redraw 0.7 (needs a non-8-step distilled model such as minimax_h3_ref2va_int8_convrot); (3) FastH3-Trim = nvfp4 pruned model, 8+4 dual-pass; (4) FastH3 4-step VSA = 4-step distillation + VSA LoRA, 4+2; (5) Turbo-v4 = Turbo LoRA v4 step600 EMA, 6+4 (shift 12/3); (6) DMAD 4-step = DMAD 4-step distillation LoRA, 8+2 (v14.386: was 4+2; forced lcm, shift 12/2); (7) Action Combo = 8+4 (euler; action/DMAD LoRAs injected by H3LoraStack); (8) 4K Direct Secret Sauce = self-lift progressive sampling (6-step low-res pass + boost x2 / 3-step detail pass + DLSS5 4K pixel upscale); (9) FastH3 Omni 8-step Single-Pass = skip refine, 8-step distilled first pass (guidance 1.0, shift 12/3; Loader must use fasth3_omniref_8step_pruned_int8_convrot + BlockSparseAttention VSA keep_percent=10); (10) Dual-Pass 2K (HyperVAE 2x decode) = 8+4, latent factor 1.0 (~4x faster refine) + HyperVAE 2x decoded pixels for direct 2K (weights auto-detected from models/vae as hyper*2x*.safetensors); (11) QAD-v2 8-step = quantization-aware distillation NVFP4 set (118GB -> 30GB), 8-step single pass (shift 10/3), refine skipped, Loader switches to the full QAD-v2 NVFP4 set; (12-14) Live Commerce voice modes (v14.220): 01 Text Dubbing = no audio ports connected, the model reads the storyboard lines in its default voice; 02 ref_audio Voice Reference = voice follows ref_audio; 03 lip_voice Lip-Sync = the model generates no audio, sound comes entirely from lip_voice driving @img1 lip-sync; all three share the 12+4 recipe and auto-ignore miswired audio ports; (15) Live Commerce (fully automatic) = one-click tier, every parameter is taken over (12+4, denoise 0.55, 3D latent upscaler x2.0, audio redraw 0.7, shift 12/3, TST 0.2, tiled 4x128, audio_context_length=0, motion context off from clip2); (16) FastH3 Omni x SelfLift Upscale = Omni 8-step distill + SelfLift progressive upscale (4-step ~0.4x skeleton -> 3D latent upscale -> 4-step hi-res refine, 8 NFE); (17) H25 Hybrid 8-step Multi-Ref Single-Pass = FL2VA base + Ref2VA overlay (Block Range Additive 25-49) + LightX2V 8-step FL2V accel LoRA, 8-step single-pass (euler+simple, shift 12/3); (18) 4K Regenerate OpenH3Regenerate2K = 768P draft -> 3-step regenerate -> 2560x1440 (merged LoRA: OpenH3 Refiner 0.7 + fl2v turbo 1.0 + lms sharp 1.0; license excludes EU/UK/KR/US); (19) PRISM 10-step Motion Single-Pass = Singularity v2 x 10Eros-Max merged model, euler+simple 10 steps, no LoRA; (20) Transparent Video Single-Pass Keying = generate on a flat solid backdrop (green/blue/pure black), 10-step single-pass, refine skipped so the backdrop stays uniform for clean keying; pair with BSAI_H3_TransparentKey + BSAI_H3_SaveTransparentVideo; (21) 4-in-1 Ultimate Speedup = DMAD 4-step LoRA + SegAttention 2.2.0 + half-res reference input + SelfLift dual-pass (6+2, latent x2.0); (22) SolarRenderer Structure Control = control LoRA reads a structure video frame-by-frame (3D greybox/normal/pose/depth, a video ControlNet) + 4-step LoRA, 4+4 = 8 NFE, ref_image_size forced max; (23) Director Turbo Dual-Pass = MiniMaxH3 Director port: 8-step low-res first pass + 4-step refine (latent x2.0, denoise 0.45), the second pass follows a Director control video instead of ref2va refs; (24) Dual-Pass 2K (official condition upscale) = latent 2x via the official MiniMaxH3LatentUpscaleCombined path with ref2va condition latents upscaled in sync, native VAE outputs 2K directly (8+4, denoise 0.45, euler, shift 12/3); (25) PDMD 4-step SelfLift Dual-Pass = PDMD 4-step distillation LoRA, 4+2 = 6 NFE (shift 12/3); (26) PDMD 2-step Turbo Draft = 2 NFE single-pass for rapid drafting only, not for final footage; (27) PTD 4-step Ref2VA Single-Pass = per-hop Ref2VA acceleration LoRA, requires a Ref2VA base model; (28) PIKA H3 Flex 6+2 SelfLift Dual-Pass (v14.310, Bilibili BV1Dy4u67EJo / Pika-Labs Pika-H3-Flex adapters, 6-step distilled, strength 1.0, no second accel LoRA stacked) = 6-step single pass with lcm + ManualSigmas fixed knots 1000/750/500/250/100/40 (official distilled schedule, NOT simple linspace), shift 12/3, cfg 1.0; refine SKIPPED because per-step SelfLift on a 587k-token 10s clip costs 287s/step = 6 NFE direct to 960x544 latent, H3 VAE decodes natively to 1920x1088; keep the hybrid b25-49 base (chained hops need the FL2VA last-frame handoff - a pure ref2va base makes hop-2+ render the reference sheet); Ref2VA @image refs lock the face; pair with SegAttention / Sol-Attn / Sol VAE for the full speed stack; (29) TaoMate HD 3-Step Progressive Lift Dual-Pass (v14.303, Bilibili BV1Ui4G6nEXs, slmonker/TaoMate-HD-preview-comfy 3-step distilled progressive-lift LoRA, strength 1.0, no second accel LoRA) = 2-step low-res first pass on a 0.625x canvas (1200x680 for 1080p) + bislerp coupled lift (latent x1.6, no upscaler model) + 1-step hi-res refine = 3 NFE direct to 1920x1088 1080p; cfg 1.0 distilled contract, euler+simple, shift 12/3; (30) TaoMate HD 8+4 Progressive Lift Dual-Pass (v14.323) = the same TaoMate HD recipe as (29) with 8 first-pass steps + 4 refine steps (denoise 0.45, latent x2.0, 3D latent upscaler, tiled 16x128) = 12 NFE; same LoRA contract (strength 1.0, never stack a second accel LoRA); (31) Singularity V2 + Pika H3 8-step High-Motion (v14.322, Bilibili BV1y8446DExi) = Singularity v2 base + 8-step turbo LoRA (pika_h3_flex_turbo_8step_hd_ref2va, official contract: 8 steps/CFG 1.0/euler-simple/shift 12/3, Flex style 0.6 baked; or LightX2V 8-step 768p) + 8-step first pass + SelfLift progressive 3-step refine (denoise 0.40, latent x2.0, 3D upscaler, tiled 4x128) = 11 NFE; two-stage LoRA discipline: stage-1 carries one high-motion LoRA (Motion_Repair_V2 / H3_Fight_Flow_V1 / H3_Combat_V2, pick ONE, never stack all), stage-2 keeps it at 0.3-0.4; audio stays locked in refine (8 first-pass steps clear the ~6-step H3 audio floor); pair with one_shot_mode=on + motion context for 27s/30s chained long takes, optional +6-step audio LoRA off by default. (32) Video Recast (H3 V2V character swap, v14.335) = video character replacement: the asset-library video @vidN becomes the V2V source (picture AND soundtrack) while @imgN reference pictures define the new identity; the backend auto-splits the source into <=15s segments (the MiniMax H3 Recast per-shot contract: a 45s video becomes 3 clips), encodes each segment into the H3 AV latent (video = source frames, audio = source soundtrack locked with noise_mask 0), and runs an 8-step euler/simple first pass at denoise 0.65 so the original camera/motion/composition survive and only the person is swapped; refine skipped, motion context chaining disabled between recast clips; mount minimax_h3_*character_swap_v1.5.safetensors in the LoRA stack at 0.6-0.8 for the strongest identity transfer. (34) Video Remix (no-LoRA character swap + motion transfer, v14.341, Bilibili BV1HBWJ6HEkg) = character replacement + motion transfer: the asset-library @vidN source video supplies the action, camera and soundtrack while @imgN reference pictures supply the identity; NO swap LoRA (community test: it pulls the face toward a western look and breaks colour match), only an acceleration LoRA may stay mounted. The backend splits the source into 226-frame (5+17k, ~9.42s) segments with a locked 22-frame overlap (segment k starts at 204*k/24 s, so its head IS the previous segment tail -> continuous action and light), runs a 4-step high-noise first pass plus a 5-step low-noise refine pass on a 1.5x latent (9 NFE total, euler/simple, shift 12/3, denoise 0.62); the whole frame stays redrawable so the prompt decides character replacement (background written from the source shot) versus motion transfer (one brand-new scene only), and the source soundtrack is locked into the audio rows (BSAI_H3_REMIX_LOCK_AUDIO=0 lets the model regenerate audio). (35) ACC 8-step SelfLift Dual-Pass (8+4, v14.387) = the BSAI H3 acceleration adapters under models/loras/H3/H3-ACC (folder localized on disk as H3加速): MiniMax-H3-Ref2VA-Acc-8Step_comfyui_pdd-T8 (reference-image to AV) and MiniMax-H3-FL2VA-Acc-8Step_comfy (first/last-frame and text); LoRA strength 1.0, euler+simple, shift 12/3, CFG 1.0, and never stack a second acceleration LoRA (both adapters are already 8-step distilled and would fight over the same low-rank subspace); 8 first-pass steps + 4 refine steps, where the refine is pure super-resolution since v14.384 (the 4 steps only really run when BSAI_H3_REFINE_REDRAW=1); the Ref2VA adapter needs a Ref2VA or hybrid b25-49 base model (chained one-shot hops rely on the FL2VA last-frame handoff), so use the FL2VA adapter on a pure FL2VA base. (40) BSAI 6+2 High/Low-Noise Split Sampling (v14.401, parameters taken verbatim from the reference workflow beat-cut dance MV workflow JSON) = ONE 8-step beta schedule (denoise 1) split by SplitSigmas at step 6: the first pass runs the 6-step high-noise half and stops at the split sigma, the 3D latent upscaler (minimax_h3_latent_upscaler_3d_fp16, align 32) enlarges the latent (upscaling does not count as a step), then the second pass runs the 2-step low-noise tail from the split sigma; total 8 NFE, euler on both passes with BasicGuider CFG 1.0 and shift 12/3; both halves come from the SAME 8-step curve, so this is a true continuation rather than the usual 'full first pass + re-noised refine', and the 0.45-0.55 denoise clamp plus the structure-similarity gate do not apply to this tier (its first pass legitimately stops at a half-noisy sigma). Mount a DMAD v4 step600-class acceleration LoRA (~0.8) on a hybrid b25-49 base like the reference workflow. (n) BSAI H3 Temporal Upscaler 4x (v2.219, Bilibili BV1WtmozTEMp) = MiniMax H3's 3D VAE compresses time 4x, so fast limbs/blades/flips/camera whips get averaged into smear and ghosting; this tier lets the latent be expanded along its TEMPORAL axis (up to 4x on high-motion blocks) by the MiniMax-H3-Temporal-Latent-Upscaler pack (De-Smear V2 DeGhostTemporalBridge weights), repaints ONLY the high-motion windows (Crop Motion Window -> distilled_2step [0.80, 0.42, 0.0] -> Merge Motion Window), then applies a scalar 2.0x spatial upscale (TaoMate-RefVSR) and finally selects frames back onto the exact original 24fps clock via the hold_map, so duration and frame count are unchanged. Fix runs per segment right after that segment finishes sampling; the first-pass canvas is 0.5MP (960x544 at 16:9, area target that keeps your aspect) so 2.0x lands exactly on 1920x1088. Steps/sampler/scheduler are whatever you set manually (this tier has no built-in recipe); static blocks pass through at 1x with 0 extra NFE. (n+1) BSAI-TaoMate-RefVSR-FIX (v2.270, Bilibili BV1kNS3zGEjq, workflow G:\\Taomate局部修复) = per-segment LOCAL DETAIL FIX instead of another generation recipe: after a segment finishes sampling, its latent is decoded once, ComfyUI's native SAM3.1 multiplex tracks the subject named by a text prompt (default \"product\"), and ONLY inside that tracked mask the segment is redrawn with H3 at low noise (ManualSigmas 0.5 / 0.324324369430542 / 0.0, euler, CFG 1.0 single forward) with the TaoMate-RefVSR-1550-raw-PCA-r16 LoRA mounted at 1.0; every latent value outside the mask is preserved bit-exactly (the mask is blended in latent space: base*(1-m) + redraw*m, never handed to denoise_mask), so composition, background and inter-segment seams are untouched; the audio member is taken from the segment's original latent and a detail-strength gate skips the segment instead of pasting a smeared result (v2.271). Inline storyboard tags `@图N（精修）` pick which reference pictures feed the fix pass while the main pass keeps all refs (v2.272, one extra TE encode per tagged segment). Requires checkpoints/sam3.1_multiplex_fp16.safetensors + loras/.../TaoMate-RefVSR-1550-raw-PCA-r16.safetensors; a missing file is reported before the run starts (no silent degradation, no third-party plugin needed). First-pass canvas is 0.5MP like the temporal tier and steps/sampler/scheduler remain manual.",
             },
         )
         # v14.185 (2026-10-24): 一镜到底采样档 —— 追加在 render_pipeline 之后（optional
@@ -18606,6 +18915,9 @@ class BSAIH3FilmFactory:
         # v2.219: 时序4x档的段内修复配置每轮复位 —— 上一轮跑过时序档后, 别的档位
         # 绝不允许继续对每段做时序膨胀(否则帧数与几何全变)。
         globals()["_FF_TEMPORAL_FIX_CFG"] = None
+        # v2.270: 局部修复档的段内修复配置同样每轮复位 —— 上一轮跑过局部修复档后,
+        # 别的档位绝不允许继续对每段做 SAM3 跟踪 + 区域重绘(否则平白多一遍解码/采样)。
+        globals()["_FF_REFVSR_FIX_CFG"] = None
         # 同步复位 ram 模块句柄上的实时开关(disk 接缝校正读的是这个)。
         _mc_ram.SEAM_LEVEL_MATCH = False
         # v2.143: 档内起点 σ 豁免同样每轮复位 —— 不许被别的档位继承。
@@ -21172,6 +21484,51 @@ class BSAIH3FilmFactory:
                     +
                     f"权重 {_tup.DEFAULTS['checkpoint'].replace('minimax_h3_temporal_upscaler_4x_desmear_', '')}; "
                     "工厂二采已由时序 pass 承担(不叠加)",
+                    flush=True,
+                )
+            elif _rp_mode == "BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘)":
+                # v2.270 (2026-12-26): 第 43 档 —— B站教程 BV1kNS3zGEjq
+                # 《H3口播带货强力帮手-局部细节修复，产品细节更真实》+ 作者工作流
+                # (ComfyUI-Arbor 的 Arbor_H3RegionRedraw 单节点契约) 的工厂内嵌实现。
+                # 语义: 本档**不换生成配方** —— 一采/二采/步数/采样器/画布全部按
+                # 用户手动面板跑; 唯一增量是「每段采样完成后, 段内就地做一次局部
+                # 细节修复」(在 _sample_h3 段尾触发):
+                #   ① 把本段 latent 解码成像素(只用于跟踪, 不落盘);
+                #   ② ComfyUI 原生 SAM3.1 multiplex 按文本提示(默认 "product")
+                #      跟踪主体 → 掩膜映射到 latent 网格;
+                #   ③ 只取主体潜空间窗口, 按教程 ManualSigmas 0.5 / 0.324324 / 0.0
+                #      (2 步, euler, CFG 1.0 单前向) 低噪重绘, 采样时临时挂
+                #      TaoMate-RefVSR-1550-raw-PCA-r16 LoRA(强度 1.0);
+                #   ④ 窗口贴回 latent —— 掩膜外 denoise_mask=0, 一个数都不动,
+                #      构图/背景/段间接缝 100% 原样。
+                # 时间维不裁(只裁空间窗口): 音频成员整段锁定, AV 对齐不变。
+                # 缺件(SAM3 权重 / RefVSR LoRA)开工前直接报错, 不做静默降级。
+                try:
+                    from . import bsai_h3_refvsr_fix as _rfx
+                except Exception:
+                    import bsai_h3_refvsr_fix as _rfx  # type: ignore
+                _rfx_ok, _rfx_why = _rfx.preflight()
+                if not _rfx_ok:
+                    raise RuntimeError(
+                        "渲染管道「BSAI-TaoMate局部修复」开工前校验未通过: "
+                        + str(_rfx_why)
+                        + "。请把 SAM3.1 multiplex 权重放进 models/checkpoints/、"
+                        "TaoMate-RefVSR LoRA 放进 models/loras/(子目录不限), 再重跑"
+                        "(本档不做静默降级)。"
+                    )
+                globals()["_FF_REFVSR_FIX_CFG"] = _rfx._active_config()
+                _rfx_cfg = globals()["_FF_REFVSR_FIX_CFG"]
+                # 采样配方一概不动: 档位只负责"段内局部修"。
+                _rp_handled = True
+                print(
+                    "[H3 Extender] v2.270 档=BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘): "
+                    f"采样完全沿用用户手动参数 {int(steps)} 步 {sampler_name}/{scheduler} "
+                    f"denoise={denoise}; 段内就地修 = SAM3 跟踪 \"{_rfx_cfg['target_text']}\""
+                    f"(阈值 {_rfx_cfg['detection_threshold']}) → 主体窗口低噪重绘 "
+                    f"σ={'/'.join(f'{v:g}' for v in _rfx_cfg['sigmas'])} "
+                    f"({_rfx_cfg['sampler']}, CFG 1.0 单前向) + TaoMate-RefVSR LoRA "
+                    f"{float(_rfx_cfg['lora_strength']):.2f}; 掩膜外 latent 一律锁定; "
+                    f"开工前校验: {_rfx_why}",
                     flush=True,
                 )
             else:
@@ -25682,6 +26039,20 @@ class BSAIH3FilmFactory:
                     print(f"[H3 Extender] v14.402 Rhythm Music clip[{i + 1}]: 卡点指令已注入 "
                           f"(段内强拍/呼吸运镜, guard={_RHYTHM_CUE_GUARD})")
 
+            # v2.272: 脚本内「@图N（精修）」标记 —— 先摘标记（不进文本编码），
+            # 记下本段要参与"局部修复"的参考图槽号。
+            _rfx_marked = []
+            try:
+                _rfx_clean, _rfx_marked = _ff_split_fix_ref_tags(effective_prompt)
+                if _rfx_marked:
+                    effective_prompt = _rfx_clean
+                    print(f"[H3 Extender] v2.272 clip[{i + 1}]: 脚本精修标记 @图"
+                          + "/@图".join(str(_s) for _s in _rfx_marked)
+                          + " 已从提示词摘除(只用于局部修复参考图)", flush=True)
+            except Exception as _rfx_tag_err:
+                _rfx_marked = []
+                print(f"[H3 Extender] v2.272 clip[{i + 1}]: 精修标记解析失败(忽略): {_rfx_tag_err}")
+
             positive, latent = _make_ref2va_conditioning(
                 clip,
                 vae,
@@ -25694,6 +26065,56 @@ class BSAIH3FilmFactory:
                 active_picture_slots,
                 semantic_bridge_pack=sb_pack,
             )
+
+            # v2.272: 只让被标注的 @图N 参与本段局部修复 —— 用同一份提示词 +
+            # 这些参考图的子集，另编一份 conditioning（TE 还热着，紧接着编最省）。
+            # 主采样仍然吃全部 @图N，本步骤不改主采样条件。
+            _rfx_cfg_here = globals().get("_FF_REFVSR_FIX_CFG")
+            if isinstance(_rfx_cfg_here, dict):
+                _rfx_cfg_here["ref_conditioning"] = None
+                _rfx_cfg_here["ref_labels"] = []
+                _rfx_pick_on = int(_rfx_cfg_here.get("ref_tag_pick", 1) or 0) == 1
+                if _rfx_marked and _rfx_pick_on:
+                    try:
+                        _rfx_act = [int(_s) for _s in (active_picture_slots or [])]
+                        _rfx_keep = [k for k, _s in enumerate(_rfx_act) if _s in _rfx_marked]
+                        _rfx_miss = [_s for _s in _rfx_marked if _s not in _rfx_act]
+                        if _rfx_miss:
+                            print(f"[H3 Extender] v2.272 clip[{i + 1}]: @图"
+                                  + "/@图".join(str(_s) for _s in _rfx_miss)
+                                  + " 本段没有被引用(或该槽为空)，局部修复只用命中的那几张", flush=True)
+                        if _rfx_keep:
+                            _rfx_sub_items = [ref_items[_k] for _k in _rfx_keep]
+                            _rfx_sub_blocks = [ref_blocks[_k] for _k in _rfx_keep
+                                               if _k < len(ref_blocks)]
+                            _rfx_sub_slots = [_rfx_act[_k] for _k in _rfx_keep]
+                            _rfx_cond2, _ = _make_ref2va_conditioning(
+                                clip,
+                                vae,
+                                effective_prompt,
+                                resolved_width,
+                                resolved_height,
+                                frame_count,
+                                _rfx_sub_items,
+                                _rfx_sub_blocks,
+                                _rfx_sub_slots,
+                                semantic_bridge_pack=None,
+                            )
+                            _rfx_cfg_here["ref_conditioning"] = _rfx_cond2
+                            _rfx_cfg_here["ref_labels"] = [f"@图{_s}" for _s in _rfx_sub_slots]
+                            print(f"[H3 Extender] v2.272 clip[{i + 1}]: 局部修复参考图 = "
+                                  + "/".join(_rfx_cfg_here["ref_labels"])
+                                  + f"（{len(_rfx_sub_items)} 张，主采样仍用全部 "
+                                  f"{len(active_picture_slots or [])} 张）", flush=True)
+                        else:
+                            print(f"[H3 Extender] v2.272 clip[{i + 1}]: 标注的参考图本段都未激活，"
+                                  f"局部修复按全部参考图跑", flush=True)
+                    except Exception as _rfx_cond_err:
+                        _rfx_cfg_here["ref_conditioning"] = None
+                        _rfx_cfg_here["ref_labels"] = []
+                        print(f"[H3 Extender] v2.272 clip[{i + 1}]: 精修参考图条件构建失败"
+                              f"(回退整段条件): {type(_rfx_cond_err).__name__}: {_rfx_cond_err}",
+                              flush=True)
 
             # v14.424: 条件编码完成即释放 TE。nvfp4_awq 权重仍按 14.96GB 全量驻留,
             # v14.214 的释放点只在采样前, 长链里前一段编码完 TE 不释放、跨段常驻,

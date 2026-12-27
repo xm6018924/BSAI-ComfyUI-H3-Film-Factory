@@ -260,6 +260,58 @@
    "steps": 6
   }
  },
+ "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)": {
+  "denoise": 1.0,
+  "refine_denoise": 0.45,
+  "refine_enable": true,
+  "refine_steps": 2,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "beta",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": true,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.45,
+   "refine_enable": true,
+   "refine_steps": 2,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "beta",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
+ "BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘)": {
+  "denoise": 1.0,
+  "refine_denoise": 0.45,
+  "refine_enable": true,
+  "refine_steps": 2,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "beta",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": true,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.45,
+   "refine_enable": true,
+   "refine_steps": 2,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "beta",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
  "BSAI6+2高低噪采样": {
   "denoise": 1.0,
   "refine_denoise": 0.7207,

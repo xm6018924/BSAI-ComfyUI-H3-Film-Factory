@@ -330,3 +330,92 @@
 4. 想临时强制某个边界语义（不改档位）：`BSAI_H3_LONGVIDEO_MODE=inherit|cut|guide22|hard_av|soft_av`。
 
 **自检**：`python tools/check_long_video_boundary.py`（A 换算 / B 掩码数值 / C 接线 / D 与 084 期预设1 对齐）。
+
+---
+
+## III. 局部细节修复档（v2.270 → v2.288 · Bilibili BV1kNS3zGEjq）/ TaoMate-RefVSR-FIX region fix
+
+**档名（逐字）**：枚举值 `BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)`；内部中文 label `BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘)`；前端按钮 `TaoMate RefVSR-FIX (Region Fix)`。
+
+**定位**：**纯手动面板档 + 段内后处理**。一采/二采/步数/采样器/画布/shift 全部沿用用户面板，本档不注入任何生成配方（不强制 0.5MP、不注入倍率、不扳画布朝向）。增量只有「每段采样完成后就地修一次主体细节」。
+
+### 1. 每段做的事（`_sample_h3` 段尾钩子）
+
+| 步 | 动作 | 实现 |
+|---|---|---|
+| 1 | 解出该段视频 latent 成员 | `_ff_extract_members`（NestedTensor 拆成员，视频取其一带全部 T） |
+| 2 | latent → 帧（只解码一次） | `vae.decode`，取 RGB，`_resize_for_track` 把长边缩到 `TRACK_SIDE=720`（跟踪用，不参与出片） |
+| 3 | SAM3.1 文本提示跟踪 | `sam3.1_multiplex_fp16` 走 `load_checkpoint_guess_config` 装 MODEL+CLIP；`clip.tokenize`＋`encode_from_tokens_scheduled` 得文本 cond；`SAM3_VideoTrack(images, model, cond, 0.5, 4, 1)` → `SAM3_TrackToMask` → `[N,H,W]` |
+| 4 | 帧掩膜 → latent 掩膜 | `_latent_mask_from_frame_masks`：按 17 帧步长取代表帧 → `INTER_AREA` 缩到 latent 网格 → 外扩 `DILATE=24px`、羽化 `FEATHER=12px` |
+| 5 | 面积闸 + 窗口 | 掩膜占比 >0.55 或 <0.002 → 该段跳过（日志写原因）；`_region_window` 取包围盒 +12% padding，换算到 latent 网格并对齐偶数；**T 维绝不裁** |
+| 6 | 掩膜（v2.271 起不进 sampler） | 影像成员掩膜只在**贴回时**用于 latent 混合；不再作为 `denoise_mask` 交给 sampler（H3 AV `NestedTensor` 上该语义失效，见硬约束 5） |
+| 7 | 低噪重绘 | `BasicGuider`(CFG 1.0 单前向) + `euler` + `sigmas=(0.5, 0.324324369430542, 0.0)` 2 步 + **`prepare_noise` 真噪声**；`TaoMate-RefVSR-1550-raw-PCA-r16` 强度 1.0 挂在 `model.clone()` 上（不污染本体） |
+| 8 | 原位混合贴回 | `blend = 原 latent*(1-m) + 重绘*m`，`m=0` 处逐位取自原 latent；音频成员直接取本段原始 latent；一镜到底段头锁行强制 m=0 |
+| 9 | **整帧二采细节回补（v2.288）** | 同一颗 RefVSR LoRA 另叠一份到**二采模型副本**上（`BSAI_REFVSR_FIX_LORA_REFINE`，默认 **0.7**）；`model` 本体不被覆盖，第 7 步的重绘仍从原模型挂 1.0，避免叠成 1.7。**不改任何采样参数**（步数/采样器/denoise/画布沿用面板） |
+
+### 2. 五条硬约束（都来自实测，别改回去）
+
+1. **不许整幅 masked 重绘**：1088p 整段约 183K tokens，24GB 卡在 `free 11.66GB` 时直接 abort（v2.261 实测）。只裁空间窗口，窗口超 `max_video_tokens` 就软退出本段。
+2. **不许用空噪声**：`prepare_empty_noise` 会让 σ0.5 inpaint 退化成原图直通（看起来"跑了但没修"）。必须 `prepare_noise`。
+3. **不许裁时间维**：音频成员要与视频成员同 T，裁 T 会让 AV 对齐崩；音频成员取原 latent 是「锁原声」的唯一正确做法。
+4. **不许带着跳步缓存重绘**：LiteCa 特征缓存 / ForecastCache / EasyCache / TeaCache / CacheDiT / blockcache 都是按 timestep 复用主采样那几步的预测，本档只有 2 步、窗口内 token 内容与主采样完全不同，复用必然给出错结果（看着跑了其实没修）。`_strip_step_caches()` 在 clone 上摘三处：`wrappers`（`outer_sample`/`predict_noise`/`diffusion_model` 的 `easycache`/`forecast_cache` 键）、`transformer_options` 里的持有者、`patches_replace["dit"]` 里模块名命中的块补丁；日志按类汇总（如 `已剥离跳步缓存 60 处（liteca 59/forecast 1）`）。
+5. **不许把掩膜交给 `denoise_mask`**（v2.271，真机事故）：`KSamplerX0Inpaint` 的 `out = out*mask + latent*(1-mask)` 在 H3 的 AV `NestedTensor` 上没生效，掩膜实际等于全 1 → 整幅 latent 被按 σ0.5 部分去噪，成片整帧彩色块（"全片马赛克模糊"，见 084 clip1 `h3_clip_2456_1_1798266465.mp4`）。掩膜必须在 latent 空间手工混合，并保留细节强度闸（重绘区 std <0.35x / >2.5x 原值 → 整段跳过，宁可不出效果也不糊片）。
+
+### 3. 权重与跨机可移植
+
+| 权重 | 放在哪 | 解析方式 |
+|---|---|---|
+| `sam3.1_multiplex_fp16.safetensors`（1.63 GB） | `models/checkpoints/` | basename 精确匹配 → `sam3.1_multiplex_*` 前缀回退 |
+| `TaoMate-RefVSR-1550-raw-PCA-r16.safetensors`（148 MB） | `models/loras/`（子目录不限） | basename 精确匹配 → `TaoMate-RefVSR-1550-*` 前缀回退 |
+
+- 不写盘符、不写版本目录、不复制权重、不建目录联接、不改启动器；`extra_model_paths.yaml` 映射的 G 盘模型库同样命中。
+- 缺任一权重 → `preflight()` **开工前报错**并点明应放位置；**不静默降级**。
+- 与「时序4x 档」的 `TaoMate-RefVSR-upsampler.safetensors`（`latent_upscale_models/h3_temporal_models/`）**不是同一个文件**，互不影响。
+
+### 4. 与 Arbor_H3RegionRedraw 的关系
+
+本机未安装 `ComfyUI-Arbor`，教程里的 `Arbor_H3RegionRedraw`(images/model/clip/vae/sampler/sigmas/masks/subject_masks/subject_references/audio/audio_vae → images/original_clips/refined_clips/report) 在插件内用 `bsai_h3_refvsr_fix.apply()` 复刻同语义：**不引入第三方依赖，只升级本插件即可用**。差异两处：① 参考图不单独接，直接用该段 ref2va conditioning 里的 `@图N`；② 重绘在 latent 空间完成、不解码再编码，避免二次编码损失。
+
+### 5. 脚本内指定精修参考图（v2.272）
+
+正文里给要精修的那张加标记：`@图1左手拿起@图2（精修）展示，然后放下，右手举起@图3（精修）展示`。
+
+- 解析：`_ff_split_fix_ref_tags()` + `_FIX_REF_MARK_RE`，认 `（精修）(精修)【精修】[精修]〔精修〕<精修>`（可带"局部"/`fix`/`修复`/`精调`）。
+- **只摘括号标记，`@图N` 保留**：主采样与文本编码照常知道用的是第 N 张图。
+- 条件：命中槽号 → 取 `ref_items/ref_blocks` 子集 + 同一提示词 → 紧接着主条件再编一份 conditioning（TE 热着，最省）→ 存 `_FF_REFVSR_FIX_CFG["ref_conditioning"]`；主采样 `positive` 不动。
+- `apply()` 优先用这份子集条件重绘；日志 `局部修复参考图 = @图2/@图3（…主采样仍用本段全部参考图）`。
+- 未标注 / 标注图本段未激活 → 回退整段条件（行为同 v2.271）。开关 `BSAI_REFVSR_FIX_REF_TAGS`（默认 1）。
+- 代价：带标记的段多一次 TE encode；不带标记零开销。
+
+### 5.1 「修不修」按窗口判（v2.280）+ 二采全局安全线（v2.281）
+
+真机第二次事故（085 期档61，17.8s 段）暴露两条必须先说清的因果：
+
+1. **糊的不是本档，是二采掉兜底**：`二采 tokens=873,120` + 面板 `mem=global` → `Refine OOM`
+   → `v1.92 模型全卸重驻留重跑` → 二采退回 **一采 34×60** → decode 544×960 →
+   `输出重采样 bicubic → 1920×1088`，成片整帧 16px 块状马赛克
+   （`h3_clip_2456_1_1798274039.mp4`）。本档在那一刻因为旧「整段 token 闸」**一次都没修**。
+2. **所以判据必须换成窗口级**：正常成功时钩子拿到的是 68×120 二采 latent（107×68×120 = 873K tokens），
+   任何"整段上限"都会让本档永远跳过。
+
+- `_region_windows()`：逐帧掩膜 → `cv2.connectedComponentsWithStats` 连通域 → 各 12% padding →
+  相交合并 → latent 偶数对齐 → 按**单窗** `max_video_tokens`（默认 210000）与 `max_windows`（默认 6）
+  过滤，面积大者优先；整段超预算只打日志、不再 `return None`。
+- `apply()` 逐窗重绘、逐窗细节闸、逐窗混合贴回；`report` 增加 `windows / windows_done / windows_total`。
+- refine OOM 兜底（`extender.py`）：新增 `_fb_upscaled`（比较 `samples` 与 `_samples_pre_upscale` 的空间几何），
+  放大过的段先尝试分块重绘以**保住 68×120**，不再直接退回一采尺寸重跑。
+- `BSAI_H3_REFINE_GLOBAL_MAX_TOKENS`（默认 `700000`）：`mem=global` 的物理安全线，超线自动改分块二采并打日志；
+  设 `0` 或调大即回到纯 global。
+- `BSAI_H3_REFINE_DYN_MAX_TOKENS`（v2.282，默认 `700000`）：dynamic（`ModelPatcherDynamic`）整帧豁免的上限。
+  真机 085 二次复现：v14.199 已判定「873,120 tokens 激活余量不足 → 转 6 块」，却被
+  `v14.59x-dyn dynamic 豁免` 撤销 → 整帧照跑 → `allocated 20.44GB + 申请 8.42GB` OOM →
+  `v1.92 全卸重驻留` → 3 块重跑（白等 25 分钟）。超线即撤销豁免，直接翻块。
+- 每次二采都会打一行 `v2.282 二采 tokens 安全线: mem=… tokens=… cap=… wholeframe=… -> 超线, 改分块 / 整帧直跑`，
+  事后可直接确认走的是哪条路。
+
+### 6. 调参与自检
+
+- `plugin_env_defaults.json`：`BSAI_REFVSR_FIX_TARGET / _THRESHOLD / _MAX_OBJECTS / _DETECT_INTERVAL / _TRACK_SIDE / _DILATE / _FEATHER / _LORA_STRENGTH / _SIGMAS / _MAX_SEGMENTS / _REF_TAGS`（默认值见 README 第九节）；窗口上限 `max_windows`（代码默认 6）。
+- 二采相关：`BSAI_H3_REFINE_GLOBAL_MAX_TOKENS`（默认 700000，global 二采超线自动分块）。
+- 自检：`python tools/check_pipeline_recipes.py`（v2.270 块 17 条 + v2.271 3 条 + v2.272 5 条 + v2.280 3 条 + v2.281 2 条）、`python tools/check_quickbar_enum_sync.py`、`python tools/check_plugin_env_defaults.py`、`node --check web/extender.js`。
+- 日志前缀 `[BSAI RefVSR FIX]`，每段一行汇总（跟踪命中 / 掩膜占比 / 窗口 / tokens / LoRA / sigmas / 跳过原因）。

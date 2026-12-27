@@ -115,7 +115,7 @@ Function ScanFolder(root, firstLevelOnly)
 End Function
 
 
-' Trailing version number: "ComfyUI-BSAI_pro_v44" -> 44; unknown -> 0.
+' Trailing version number: "<ComfyUI-BSAI_pro_vXX>" -> XX; unknown -> 0.
 Function VersionOf(name)
   Dim lower, marker, m, i, ch, num
   lower = LCase(name)

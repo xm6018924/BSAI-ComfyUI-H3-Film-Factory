@@ -510,6 +510,21 @@ def _tiled_model_call(
     cfg = getattr(model_k, "inner_model", None)
     base = getattr(cfg, "inner_model", None) if cfg is not None else None
     full_shapes = getattr(base, "latent_shapes", None) if base is not None else None
+    # v2.287 (2026-12-27, 085 档61): 块形状**必须**用 base.latent_shapes —— 它与本次
+    # forward 的 x 元素数是严格对应的(实测 809,280 = 24x4x68x120 + 音频 32x2x405,
+    # 即二采预热 dummy; 真步 14,126,400 = 24x72x68x120 + 音频)。
+    # 教训: 曾把 x.unbind()/.shape 当成逐流形状去覆盖它 —— x 是扁平打包张量
+    # ((1, 14126400)), 覆盖后 unpack_latents 只解出一维视频, 走到下方 ndim!=5 分支
+    # 静默直通整帧, 587K tokens → 循环 OOM。此处只做一致性校验并出声, 不覆盖。
+    try:
+        if isinstance(x, torch.Tensor) and full_shapes:
+            _sum_sh = 1
+            _sum_sh = int(sum(int(torch.tensor(s).prod().item()) for s in full_shapes))
+            if _sum_sh != int(x.numel()):
+                print(f"[H3 Extender] v2.287 警告: latent_shapes 元素数 {_sum_sh:,} 与本次输入 "
+                      f"{int(x.numel()):,} 不一致, 分块布局可能错位(请连同本条上报)", flush=True)
+    except Exception:
+        pass
     call_kw = dict(kwargs)
     if model_options is not None:
         call_kw["model_options"] = model_options
@@ -517,6 +532,12 @@ def _tiled_model_call(
         call_kw["seed"] = seed
 
     if not full_shapes or not isinstance(x, torch.Tensor):
+        # v2.285 (2026-12-27): 静默直通会让「分块二采」变成纯日志(085 真机: 宣称
+        # 2 块, 实跑整帧 587K → 权重换页硬撑 → 出片 32px 色块)。这里必须出声,
+        # 且用 print 而不是 log.info(ComfyUI 以 --verbose WARNING 启动会过滤 info)。
+        print(f"[H3 Extender] v2.285 分块二采跳过(直通整帧): full_shapes="
+              f"{'有' if full_shapes else '无'}, x_type={type(x).__name__} —— "
+              f"整帧采样若权重装不下会退化成换页硬跑，画质不可信", flush=True)
         return _invoke_model(model_k, x, sigma, denoise_mask, call_kw)
 
     streams = list(comfy.utils.unpack_latents(x, full_shapes))
@@ -524,13 +545,24 @@ def _tiled_model_call(
     model_k._tiled_active = True
     video = streams[0]
     if not isinstance(video, torch.Tensor) or video.ndim != 5:
+        # v2.287: 这里以前是静默直通 —— 一旦布局解错就变成整帧 587K tokens 硬跑
+        # (085 真机 15:30 就踩到这个, 循环 OOM on lora qkv_proj)。必须出声。
+        print(f"[H3 Extender] v2.287 分块二采放弃(布局非 5D): video_type="
+              f"{type(video).__name__} ndim={getattr(video, 'ndim', '?')} "
+              f"shapes={list(full_shapes) if full_shapes else '无'} —— 退回整帧前向, 可能 OOM",
+              flush=True)
         model_k._tiled_active = _prev_tiled
         return _invoke_model(model_k, x, sigma, denoise_mask, call_kw)
 
     plan = getattr(model_k, "_director_spatial_plan", None)
+    # v2.287: 分块计划绑定 video 形状 —— 形状变了(如 v2.287 修正前的 T=4 错形状)必须重算,
+    # 不能沿用上一次的块边界。
+    if getattr(model_k, "_director_spatial_plan_shape", None) != tuple(video.shape):
+        plan = None
     if plan is None:
         plan = _plan_regions(tuple(video.shape), n_tiles, overlap_pixels)
         model_k._director_spatial_plan = plan
+        model_k._director_spatial_plan_shape = tuple(video.shape)
         if plan is None:
             log.info(
                 "spatial tiling skipped (axis %dx%d, n_tiles=%s)",
@@ -549,6 +581,10 @@ def _tiled_model_call(
                 [(a, b) for a, b, *_ in plan["regions"]],
             )
     if plan is None:
+        # v2.285: 同上, 计划切不出来也必须出声, 不能静默整帧。
+        print(f"[H3 Extender] v2.285 分块二采跳过(直通整帧): 切不出计划 "
+              f"axis={int(video.shape[-2])}x{int(video.shape[-1])} n_tiles={n_tiles} "
+              f"overlap={overlap_pixels}px", flush=True)
         model_k._tiled_active = _prev_tiled
         return _invoke_model(model_k, x, sigma, denoise_mask, call_kw)
 
@@ -705,6 +741,26 @@ def _tiled_model_call(
                 _ftj, _ = torch.cuda.mem_get_info()
                 log.info("v14.383 分块二采: tile %d/%d 收尾 free=%.1fGB",
                          _ti + 1, len(plan["regions"]), _ftj / 1024 ** 3)
+            except Exception:
+                pass
+            # v2.287 (2026-12-27, 085 档61 实机): 块间必须归位。15:10 那一跑每块后
+            # free 从 3.9GB 掉到 0.1GB, 于是 tile 2 起全程权重换页 —— 单块 10 分钟,
+            # 6 块就是 1 小时/步。这里主动 gc + 归还 allocator 缓存, 并把
+            # allocated/reserved 落日志, 便于区分「真持有」与「缓存没还」。
+            try:
+                import gc as _gc287
+                _gc287.collect()
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            try:
+                _fa287, _ = torch.cuda.mem_get_info()
+                log.info(
+                    "v2.287 块间归位: free=%.2fGB allocated=%.2fGB reserved=%.2fGB",
+                    _fa287 / 1024 ** 3,
+                    torch.cuda.memory_allocated() / 1024 ** 3,
+                    torch.cuda.memory_reserved() / 1024 ** 3,
+                )
             except Exception:
                 pass
 

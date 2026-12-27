@@ -1,3 +1,229 @@
+## v2.288 补丁：档61「局部修复」第一次真正跑完，并把 RefVSR 细节 LoRA 挂到整帧二采
+
+**现场（2026-12-27 15:57 真机 clip1）**：`[H3 RefVSR-FIX] clip1 SAM3 跟踪：243 帧 @ 16x720` 之后紧跟
+`v2.270 clip1 局部修复异常, 按原 latent 出片: NameError: name 'w0' is not defined`——
+**整段修复在打印「拆窗结果」那一行就崩了，一个窗口都没重绘，TaoMate-RefVSR LoRA 一次都没生效**。
+所以上一版成片本质是「普通双采 + 分块」的结果，档61 承诺的细节修复从未发生。
+
+**做法 1（真 bug）**：`bsai_h3_refvsr_fix.py` 的 `拆窗结果` 日志里解包变量写成 `(x0, w1, y0, y1)`
+并引用不存在的 `w0`，而窗口实际是 `(lx0, lx1, ly0, ly1)`。改成一致命名。
+另补一个「整模块未定义名」静态扫描（`ast` 走全模块绑定表），三个内核文件零命中——
+这类只在日志格式化时才触发的 NameError，`py_compile` 查不出来。
+
+**做法 2（画质真因）**：区域重绘只覆盖 SAM3 跟到的主体（本片 = 眼镜/蜡烛），
+皮肤、发丝、边缘仍停在「潜空间放大 + 2 步低噪」的固有软度。量化取证（交付片 1920×1088 全分辨率帧）：
+把帧 lanczos 缩回 544p 再放大回来作对照，原帧高频能量 / 纯插值 = 2s 帧 1.91x、8s 帧 2.17x，
+但 **5s 帧只有 1.55x**（就是那张蜡质脸）——细节量不稳定且整体偏低。
+新增口径 `BSAI_REFVSR_FIX_LORA_REFINE`（**默认 0.7**，0 = 关）：
+同一颗 TaoMate-RefVSR 细节 LoRA 同时叠到**整帧二采**模型上，给全画幅补微纹理。
+**不碰任何采样参数**（步数/采样器/denoise/画布一律沿用面板）；`model` 本体不被覆盖，
+段尾区域重绘仍从原模型挂 1.0 强度，避免叠成 1.7。四处 OOM 兜底重置也统一改用 LoRA 副本。
+0.7 而非 1.0：1.0 只适合掩膜内的小窗口，整帧满强度易出塑料感/过锐边。
+
+**判读**：日志出现 `v2.288 档61 整帧二采 RefVSR 细节 LoRA: TaoMate-RefVSR-…@0.70（整帧二采）`
+即生效；出现 `未叠加(强度0或权重缺失)` 说明口径被设成 0 或 LoRA 找不到。
+
+## v2.287 补丁：分块二采三处生效（单块 592s → 19~24s，成片块状/颗粒消失）
+
+**现场**：v2.285 之后分块真进入了，但 `tile 1/6 起算 free=3.9GB` → `用时 592.4s` → `收尾 free=0.1GB`，
+块间显存不归位，tile2 起全程权重换页。
+
+**三处**：① 分块路径 reserve 由固定 6.5GB 抬到 `min(7.8, model_gb*0.38)`（实测 6.5→7.4GB，驻留 13.3GB，
+块起算 free 6.2GB）；② 1088p 且 tokens≥400K、卡 <28GB 时改细粒度分块（6 块/128px → 12 块/64px，
+实机按 tokens 安全区自适应落到 9 块 / 单块 ~107.7K）；③ 每块后 `gc.collect()` + `empty_cache()` 并打印
+`v2.287 块间归位: free/allocated/reserved`。
+**结果**：真步单块 19–24s，`LiteCa: 2 of 2 steps in full 209.1s`，全流程 15:44:47 入队 → 15:59:01 出片。
+
+## v2.286 补丁：掐断整帧二采的「白等 12 分钟再 OOM」
+
+dyn 豁免判据从「tokens>700,000」改为**激活足迹**判：`_act_need286 = max(1.5, tokens/587520*9.4)`（标定 587,520
+tokens ≈ 9.4GB 激活，来自两次实测 18.65+5.46 / 22.43+2.08）。只要可用余量 `head` 不够就撤销整帧豁免直接翻块。
+口径自检：4090 24GB（head 0.87GB）→ 翻块；5090 32GB（head≈10GB）→ 仍整帧，不牺牲大卡。
+
+## v2.285 补丁：分块包装器挂到真正被使用的采样器上
+
+`extender.py` 把 `wrap_sampler_spatial_tiles(...)` 装在 `_r_sampler` 上，而 OOM 兜底又在 13504 行新建
+`_r2_sampler` 并实际用它采样 → 包装器挂在废弃对象上，「分块二采」从未执行（`v14.417` 出现 0 次即铁证），
+587,520 tokens 整帧靠权重换页硬跑，输出 latent 逐 token 崩坏（成片满屏 32px 色块）。
+现在兜底处只记块数，等 `_r2_sampler` 建好再挂；两处静默直通分支改成 `print` 出声。
+
+## v2.283 / v2.284 补丁：整帧 reserve 抬升 + 超预算窗口二分
+
+- v2.283：整帧二采 reserve 由固定 6.5GB 改为按 `_tok_est199` 抬升（≥400K tokens 时 6.5→8.0GB，封顶 8.0，
+  避免跌破 60% 驻留门控反退化为 0 驻留流式）。
+- v2.284：`_region_windows()` 新增 `_split_win` 递归二分，超预算窗口沿长边二分（重叠默认 8，软上限 `budget*1.15`），
+  不再「丢弃」。
+
+## v2.282 补丁：撤销 dynamic 整帧豁免（二次复现的 OOM 真凶）
+
+**现场（23:19–23:28 真机）**：`v14.199` 已经算出「预计 tokens=873,120，激活余量 0.84GB < 6.5GB → 转 6 块保原倍率」，
+紧接着 `v14.59x-dyn dynamic 模型豁免空间翻块` 又把这决定撤了（因为 `ModelPatcherDynamic` 走 staged 流式），
+于是整帧 873K 照跑 → `Refine OOM: allocated 20.44GB / 申请 8.42GB` → `v1.92 全卸重驻留` → 3 块重跑。
+**白等 25 分钟，还多一次模型全卸重载。**
+
+**做法**：dynamic 豁免加物理安全线 `BSAI_H3_REFINE_DYN_MAX_TOKENS`（默认 `700000`）——
+整帧 tokens 超线时撤销豁免，直接按 v14.199 口径翻块（保住原倍率），不再白撞一次 OOM。
+`_oom_guard199` 相应改为 `_act199 and not _hard199 and (not _is_dyn199 or _dyn_over_cap)`。
+
+**同时**：v2.281 的安全线判定改为每次二采都打一行
+`v2.282 二采 tokens 安全线: mem=… tokens=… cap=… wholeframe=… -> 超线, 改分块 / 整帧直跑`，
+并且 mem 判定改用 `startswith("global")`（兼容长标签 `global (全上下文省显存)`）。
+
+## v2.273 补丁：精修标记也认分镜看板写法「<Picture N>（精修）」
+
+**问题（085 期真机脚本）**：分镜看板保存时会把 `@图N` 规范成 `<Picture N>`，所以脚本正文实际是
+`柳香如<Picture 1>左手拿起<Picture 2>（精修）展示…` —— v2.272 的正则只认 `@图N（精修）`，
+于是标记漏判：既不选子集条件，「（精修）」这几个字还会被当成画面内容送进文本编码器。
+
+**做法**：`_FIX_REF_MARK_RE` 改为 `(?P<tag><Picture\s+N>|@图N) + 括号标记`，替换时**原样回填 `m.group("tag")`**，
+槽号取 `en or zh`。两种写法等价，图号标签都保留，括号标记一律摘掉。
+
+**验证**：直接拿 085 工作流里那段真实分镜正文跑解析 → `slots=[2,3]`、`精修` 已摘净、`<Picture N>` 6 个全在；
+另有 `@图N`、`【精修】`、`(局部精修)`、无标记、缺右括号 5 例；`check_pipeline_recipes.py` 断言同步改为 v2.273 两条。
+
+## v2.281 补丁：二采 global 模式加超大 tokens 安全线（修掉「全片马赛克/拉糊」）
+
+**触发（真机现场 085 期档61）**：17.8s 段（107 latent，362 帧），面板二采 `mem=global`，
+`二采 tokens=873,120` → `Refine OOM: Allocation on device 0 would exceed allowed memory`
+（allocated 20.48 GiB / 还要 8.42 GiB）→ `v1.43 fallback` → `v1.92 fallback 模型全卸重驻留重跑`
+→ 二采在 **一采几何 34×60** 上重跑 → `vae.decode 34x60` → `输出重采样 960x544 -> 1920x1088 (bicubic)`
+→ 成片 `h3_clip_2456_1_1798274039.mp4` 整帧 16px 块状马赛克（抽帧 5.0s 已验）。
+**这次模糊与局部修复档无关**：局部修复在同一轮里因为旧代码「整段 218,280 tokens > 210,000 上限」直接跳过，一次都没修。
+
+**做法**：`refine_mem_mode == "global"` 也设一条物理安全线 `BSAI_H3_REFINE_GLOBAL_MAX_TOKENS`
+（默认 `700000`）：超过就自动改成分块二采（保住 2x 放大几何），并打一行日志说明，
+不再让二采 OOM 掉进「一采尺寸 + bicubic 拉糊」兜底。设 `0` 或调大即回到纯 global。
+
+## v2.280 补丁：局部修复改「按连通域拆窗」，二采 OOM 兜底保住放大几何
+
+**背景**：正常成功时局部修复钩子拿到的是二采后的 68×120 latent —— 整段 107×68×120 = 873K tokens，
+旧的「整段 token 闸」会让它**永远跳过**（真机 218K 就已经跳了）。判"修不修"必须按窗口判，不能按整段判。
+
+**做法**：
+1. `bsai_h3_refvsr_fix.py` 新增 `_region_windows()`：掩膜逐帧 → `cv2.connectedComponentsWithStats`
+   取连通域 → 各自 12% padding → 相交合并 → 换算到 latent 网格（偶数对齐）→ 按单窗 token 预算
+   `max_video_tokens` 与 `max_windows`（新增口径，默认 `6`）过滤，面积大者优先。整段超预算只打日志、不再 return。
+2. `apply()` 改 for 循环逐窗 `_sample_region` + 逐窗细节强度闸 + 逐窗 latent 混合贴回；
+   `report` 增加 `windows / windows_done / windows_total`。
+3. `extender.py` refine OOM 兜底新增 `_fb_upscaled` 判定：只要本段做过 2x 放大，
+   兜底就先尝试分块重绘（保住 68×120），而不是直接退回一采 34×60 重跑。
+
+**桩测**：T=107 / latent 68×120 / 两团分散掩膜 + 噪点块 → 拆出 2 窗口
+（`(70,110,34,64)` 128,400 tokens；`(6,44,4,34)` 121,980 tokens），噪点块被 `min_area` 过滤，dropped=0。
+
+## v2.272 新增：脚本内「@图N（精修）」—— 指定哪张参考图参与局部修复
+
+**诉求（用户原话）**：`@图1左手拿起@图2（精修）展示，然后放下，右手举起@图3（精修）展示` —— 只精修 `@图2` 和 `@图3`。
+
+**做法（不改任何档位参数、不影响主采样）**：
+1. 新解析器 `_ff_split_fix_ref_tags()`（正则 `_FIX_REF_MARK_RE`）：认 `@图N（精修）/ (精修) / 【精修】/ [精修] / 〔精修〕/ <精修> / （局部精修）/ （fix）/ （修复）/ （精调）`。
+   **只摘括号标记，`@图N` 原样留在提示词里** —— 主采样与文本编码仍知道"这里用的是第 N 张图"。
+2. 现编第二份 conditioning：本段被标注的槽号在 `active_picture_slots` 里命中后，取 `ref_items/ref_blocks` 的子集 + 同一份提示词，在 TE 还热着的时候紧接着 `_make_ref2va_conditioning()` 再编一次，塞进 `_FF_REFVSR_FIX_CFG["ref_conditioning"]`
+   （`["ref_labels"]` 记 `@图2/@图3`）。主采样那份 `positive` 一个字节都没动。
+3. `bsai_h3_refvsr_fix.apply()` 优先用 `cfg["ref_conditioning"]` 做低噪重绘，日志打一行 `局部修复参考图 = @图2/@图3（只用心标注的参考图，主采样仍用本段全部参考图）`。
+4. 开关：`BSAI_REFVSR_FIX_REF_TAGS`（默认 `1`；设 `0` 则忽略标记、按全部参考图修）。标记对**任何档位**都会被摘掉（不是画面内容，不进文本编码）。
+5. 未标注 → 行为与 v2.271 完全一致（整段条件）。
+
+**代价（务必知情）**：每段多一次 TE encode（`clip.tokenize` + `encode_from_tokens_scheduled`），实测口径里 TE 全量约 14.9GB，所以标了标记的段会多花一次编码时间；未标注的段零额外开销。
+
+**验证**：解析桩测 6 例（全/半角、`【】`、`〔〕`、`<>`、`fix`、缺右括号容错、无标记原样返回）；`check_pipeline_recipes.py` 新增 5 条 v2.272 断言全 PASS；`check_plugin_env_defaults.py` / `check_quickbar_enum_sync.py` / `node --check` / `py_compile` 全绿。
+
+## v2.271 补丁：局部修复档改为「latent 空间掩膜混合」，修掉全片糊化/马赛克
+
+**触发（真机现场）**：084 双加速工作流切第 61 档（局部修复），clip1 243 帧 960x544，日志
+`区域重绘：窗口 60x34 @ (0,0) = 146880 tokens … 掩膜占整幅 17.1%, σ=0.5/0.324324/0`，
+成片 `h3_clip_2456_1_1798266465.mp4` **整帧彩色块状糊化、人物只剩剪影**（抽帧 1.0s / 5.0s 均如此）。
+分辨率正常（1920x1088），不是画布降档、也不是编码损失。
+
+**根因**：`denoise_mask` 在 H3 的 AV `NestedTensor` 上不可靠 —— `KSamplerX0Inpaint` 的
+`out = out*mask + latent*(1-mask)` 语义没生效，掩膜等于全 1，于是**整幅 latent 被按 σ0.5
+做了 2 步部分去噪**。部分去噪的中间态正是"彩色块"的外观，所以整片糊。
+
+**做法**：
+1. `_sample_region()` 不再把掩膜交给 sampler（参数保留、默认传 `None`）；窗口按正常
+   img2img 重画（真噪声 + ManualSigmas 0.5/0.324/0），**掩膜改在 latent 空间手工混合**：
+   `blend = 原 latent*(1-m) + 重绘*m`，`m=0` 处逐位取自原 latent。
+2. 音频成员一律取**本段原始 latent**带回（重绘只修画面，绝不动一采原声）。
+3. 新增细节强度闸 `_region_std()`：重绘区 std 落到原值的 `<0.35x` 或 `>2.5x`（典型"被洗平"
+   /"炸成色块"）就整段跳过、按原 latent 出片，宁可不出效果也不糊片。
+4. 去掉"整幅兜底"分支（它同样依赖失效的掩膜）。缓存剥离日志加按类汇总，
+   便于判读 `已剥离跳步缓存 60 处（liteca 59/forecast 1）` 是不是正常。
+
+**验证**：桩测 `mask外逐位相等=True / mask内=重绘值 / 被洗平的窗口被闸门拦下`；
+`py_compile` OK；`check_pipeline_recipes.py` 新增 3 条 v2.271 断言全 PASS（全表无 FAIL）。
+
+## v2.270 补丁：局部修复档自动剥离「跳步缓存」（LiteCa / ForecastCache / EasyCache）
+
+**触发**：084 双加速工作流（LiteCaFeatureCache + ForecastCache）里，工厂节点的 MODEL 就是被这两级缓存补丁过的；本档重绘只有 2 步、且窗口内 token 与主采样完全不同，若沿用缓存会直接拿错误预测（表现为「跑了但没修」或块状脏面）。
+
+**做法**：新增 `_strip_step_caches()`，在 clone 的 model 上摘三处 ——
+1. `wrappers`：`outer_sample` / `predict_noise` / `diffusion_model` 中键名命中 `liteca|forecast|teacache|easycache|cache_dit|blockcache` 的 wrapper（ForecastCache 的键正是 `forecast_cache`）；
+2. `model_options["transformer_options"]` 里的同名持有者；
+3. `patches_replace["dit"]` 里模块名命中的块补丁（LiteCA 走这条）。
+
+只改 clone（每层都换新 dict），主采样链路完全不受影响；识别不到就原样返回。日志追加 `已剥离跳步缓存 N 处`。
+
+**验证**：桩测（伪造 ModelPatcher，含 `forecast_cache`/`easycache` 持有者 + 三个 wrapper 键 + 一个非缓存 `sol` 键）→ 剥离 5 处、`sol` 保留、原 model 的 options/wrappers 逐项仍在；`py_compile` OK。
+## v2.273 二采 delegate 从「永远回退」改成「部分驻留生效」（不改任何档位参数）
+
+**现象（12-26 凌晨实跑日志，Sol-H3 双采默认档 × 11 段）**：每段二采都打印
+`显存不足: free=20.8GB delegate全量=19.5GB, 驻留后余量<6.5GB ... 回退 DynamicVRAM 流式二采`
+并补一句 `刚才那两条 delegate 补丁/Sol-Attn 键本次【不生效】`。也就是说 v14.543 那套
+「KJNodes head 分组低显存 + Sol-Attn 稀疏」的 delegate 加速，写进去了但每段都没跑起来，
+二采实际是 0 驻留的全流式换页。
+
+**两个错误互相咬死**
+1. **门控按「全量驻留」算账**：`free - delegate 全量 < 6.5` 才放行，等于要求 24GB 卡
+   在还挂着 VAE/TE/其他模型的情况下整块塞下 19.5GB 基座。但下方真正的执行体是
+   `load_models_gpu` 的 **reserve 预算部分驻留**（注释 v14.142 原文就是「reserve 预算内
+   驻留 + offload 尾部，换页量减 2/3」），两处口径根本不是一回事。
+2. **整帧档的 reserve 太低**：`_model_gb2 - (gpu_total - ws - 3.0 - 1.5)` 在整帧 x2.0 档只算出
+   3.0~4.5GB，装不下 LoRA 常驻 3.5GB + 采样激活 1.5GB。即使门控放行，也会重演 v14.435
+   实测的「resident 16.2GB 后 lora qkv_proj 分配失败 23.72/23.86GB」。
+
+**改法（三处，全部在 `extender.py` 的 dynamic delegate 分支内）**
+- 整帧档 reserve 下限抬到 **6.5GB**（= LoRA 3.5 + 激活 1.5 + 安全 1.5，与旧全量门控同口径）；
+  分块档继续沿用 per-tile 的 5.0~5.5GB 预算，不受影响。
+- 门控从「全量」改为「部分驻留」：`cap = free - reserve`，只要 **cap ≥ 8GB 且 ≥ 基座 60%**
+  就让 delegate 接管（驻留 cap + 尾部 offload），否则才回退 DynamicVRAM 流式。门槛取
+  8GB/60% 是因为再低就退化成「每层都换页」，不如保持流式。
+- `EXTRA_RESERVED_VRAM` 与门控使用同一个 reserve 值（原来用的是公式值，与判定值不一致）。
+  新增可调口子 `BSAI_H3_REFINE_DELEGATE_RESERVE=<GB>`（不设/auto 走 6.5GB 口径）。
+
+**安全边界**
+- **量化权重绝不碰 `partially_unload`**：delegate 底层是 int8 量化权重，
+  `comfy_kitchen` 的 QuantizedTensor 在该路径原生 access violation（Python 抓不到，直接杀进程）。
+  所以实测驻留超出 cap 时**只播报不回收**，并提示把 reserve 抬高。
+- **不动档位、不动配方**：steps / sampler / scheduler / shift / denoise / 画布朝向 / LoRA 契约
+  / 时间分块全局屏蔽（TEMPORAL_CHUNK_DISABLED）全部原样。这次只改「权重放哪、留多少余量」。
+
+**验证**：`py_compile` 过；按 12-26 实跑账面模拟 —— free 20.8 / 全量 19.5 → 旧判定余量
+1.3GB 判死，新判定 cap 14.3GB(73%) 放行、尾部 5.2GB offload；free 17.0 → cap 10.5(54%)
+回退；free 14.0 → cap 7.5(38%) 回退。**真机效果待用户起渲染验收**（本改动不启停进程）。
+
+**回退**：`set BSAI_H3_REFINE_DELEGATE_RESERVE=10` → cap 不足自动回到旧的「回退流式」行为，
+或 `git revert` 本条。
+
+## v2.270 新增渲染管道 61「BSAI-TaoMate-RefVSR-FIX 局部修复」（SAM3 跟踪 + 低噪区域重绘，BV1kNS3zGEjq）
+
+**新增能力**：电影工厂第一次具备「段内局部细节修复」——不改任何生成配方，每段采样完成后就地修主体细节。教程原链路是 `LoadVideo → SAM3_VideoTrack("product") → SAM3_TrackToMask → Arbor_H3RegionRedraw(+LoraLoaderModelOnly TaoMate-RefVSR 1.0 + ManualSigmas 0.5/0.324324369430542/0.0 + euler)`；本机未装 `ComfyUI-Arbor`，所以**不引入第三方依赖**，在插件内新增 `bsai_h3_refvsr_fix.py` 复刻同语义。
+
+**实现要点（全部经实机/桩测）**
+- **不改配方**：一采/二采/步数/采样器/画布/shift 全走用户手动面板，不强制 0.5MP、不注入倍率、不扳朝向。
+- **只裁空间窗口**：1088p 整段 183K tokens 在 24GB 上必 abort（v2.261 实测），故取掩膜包围盒 +12% padding 换算到 latent 网格（对齐偶数）再重绘；**时间维绝不裁**（音频成员必须同 T）。
+- **掩膜外逐位不变**：影像成员 `denoise_mask` = SAM3 掩膜（外扩 24px、羽化 12px）；音频成员全 0（锁一采原声，等价教程不接 audio）；一镜到底段头锁行强制 0，接缝锚点不重画。
+- **采样口径**：`BasicGuider`(CFG 1.0 单前向) + `euler` + `sigmas=(0.5, 0.324324369430542, 0.0)`；噪声必须 `prepare_noise`（`prepare_empty_noise` 会让 σ0.5 inpaint 退化成原图直通 = 看着跑了其实没修）。
+- **LoRA 不污染本体**：`TaoMate-RefVSR-1550-raw-PCA-r16` 强度 1.0 只挂在 `model.clone()` 上，仅修这一次。
+- **跨机可移植**：SAM3 与 LoRA 都按 basename 链式解析（精确 → 前缀回退），不写盘符/版本目录，不复制权重、不建联接、不改启动器；缺件由 `preflight()` 开工前报错并点明应放位置，不静默降级。
+- **失败全软退出**：解码/跟踪/面积闸/窗口/token 预算/采样任一环失败 → 该段按原 latent 出片并在日志写明原因，不中断整片。
+
+**六处同步（照维护规程）**：后端枚举末位 + `_RENDER_PIPELINE_EN2ZH` 末位 + 派发 `elif` + tooltip 追加 `(61) …` + `web/extender.js`（cycle / cycleLabels / cycleAliases×2 / OPTIONS 白名单 / tints 新色 `#ffd6a5`）+ `pipeline_tunable.json` 中英两条白名单（本档是手动面板档，不进白名单会被判「锁定」）+ `plugin_env_defaults.json` 十个口径默认值。
+
+**自检**：`check_pipeline_recipes.py`（新增 17 条 v2.270 断言，全 PASS；顺带把 v2.219 的「末位必须是时序4x」两条断言改成「同序号/存在」，因为新档已追加到末位）、`check_quickbar_enum_sync.py` → SYNC OK、`check_plugin_env_defaults.py` → 全 PASS、`py_compile` 两个 .py 全过、`node --check web/extender.js` 过。
+
+**实机证据**：`preflight()` → `SAM3=sam3.1_multiplex_fp16.safetensors (1.63GB) | LoRA=H3\TaoMate-RefVSR-1550-raw-PCA-r16.safetensors (148MB)`（均落在 G 盘模型库，经 extra_model_paths 映射）；SAM3 真实装载 11.3s（class=`SAM3`）、文本 cond `(1,32,1024)`、8 帧 512x288 跟踪 7.5s 返回 `masks=(8,288,512)`；采样桩测：per-member 噪声形状正确、sigmas `[0.5,0.324324,0.0]`、影像掩膜覆盖 0.39 / 音频 max 0.00、seed 透传、sampler=`KSAMPLER`。
+
+**权重**：`sam3.1_multiplex_fp16.safetensors`（本机已有）+ `loras/H3/TaoMate-RefVSR-1550-raw-PCA-r16.safetensors`（147.90MB，从 `G:\Taomate局部修复\loras\` 复制入 G 盘模型库，未放 C 盘）。
 ## v2.264 追加结案：24GB 上「时序4x档」的干净高清只能由双采路径给出（2026-12-26 凌晨真机结论）
 
 **实测三条（同一工作流、同一 clip1、同 960×544 口径取中位）**

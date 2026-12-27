@@ -326,10 +326,12 @@ def main():
             # 长视频 5 档追加在末尾后, 末位不再固定是 level_match(两档都算合法末位)。
             # v2.219: 时序 4x 档追加在末尾, 末位集合再扩一个。
             _tail_en = (lm_en, "LongVideo Soft AV 39 (video exact, audio feather)",
-                        "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)")
+                        "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)",
+                        "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)")
             _tail_lab = ("BSAI Level-Match (Seam Align)",
                          "LongVideo Soft AV 39 (audio feather)",
-                         "BSAI H3 Temporal 4x (de-smear, 24fps)")
+                         "BSAI H3 Temporal 4x (de-smear, 24fps)",
+                         "TaoMate RefVSR-FIX (Region Fix)")
             check("前端 cycle 末位是最新档(level_match / LongVideo 5 档) 且与后端同名",
                   bool(cyc) and cyc[-1] in _tail_en,
                   cyc[-1] if cyc else "")
@@ -392,13 +394,119 @@ def main():
           "def _append_segment(" in _mcd and "temporal_hold_map=None" in _mcd)
     check("v2.219: 成片解码各路径都做还原(>=6 处)",
           _mcd.count("_apply_temporal_hold_map(") >= 6, str(_mcd.count("_apply_temporal_hold_map(")))
-    check("v2.219: 前端 cycle 末位与后端同名", bool(cyc) and cyc[-1] == _tu_en, cyc[-1] if cyc else "")
-    check("v2.219: 前端 cycleLabels 末位同步",
-          bool(labs) and labs[-1] == "BSAI H3 Temporal 4x (de-smear, 24fps)", labs[-1] if labs else "")
+    # v2.270 起时序4x档不再是末位(后面追加了局部修复档), 改为「同后端序号」判定。
+    check("v2.219: 前端 cycle 含时序4x档", _tu_en in cyc, _tu_en if _tu_en in cyc else "")
+    check("v2.219: 前端 cycleLabels 同序号同步",
+          _tu_en in cyc and "BSAI H3 Temporal 4x (de-smear, 24fps)" in labs
+          and labs.index("BSAI H3 Temporal 4x (de-smear, 24fps)") == cyc.index(_tu_en),
+          str(labs.index("BSAI H3 Temporal 4x (de-smear, 24fps)")
+              if "BSAI H3 Temporal 4x (de-smear, 24fps)" in labs else -1))
     check("v2.219: 前端 cycleAliases / ALIAS_CANON 都带中文别名",
           js.count(f'"{_tu_zh}": "{_tu_en}"') == 2, str(js.count(_tu_zh)))
     check("v2.219: 前端 OPTIONS 白名单含新档(否则工作流静默回落)",
           js.count(f'"{_tu_en}"') >= 4, str(js.count(f'"{_tu_en}"')))
+
+    # ── v2.270 「BSAI-TaoMate局部修复」档 ────────────────────────────────
+    # Bilibili BV1kNS3zGEjq《H3口播带货强力帮手-局部细节修复，产品细节更真实》+
+    # 作者工作流 G:\Taomate局部修复\工作流\TaoMate-H3-细节修复.json
+    # (ComfyUI-Arbor 的 Arbor_H3RegionRedraw 单节点契约: SAM3 文本跟踪 → 掩膜 →
+    #  参考图 → 低噪区域重绘 → 贴回)。
+    # 本档**不换生成配方**: 一采/二采/步数/采样器/画布全部按用户手动面板跑;
+    # 唯一增量是段尾「SAM3 跟踪主体 → 主体潜空间窗口低噪重绘(σ0.5/0.324/0) +
+    # TaoMate-RefVSR LoRA」, 掩膜外 denoise_mask=0 逐位不动。
+    _rfx_en = "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)"
+    _rfx_zh = "BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘)"
+    _rfx_lab = "TaoMate RefVSR-FIX (Region Fix)"
+    _rfx_root = os.path.dirname(HERE)
+    _rfx_mod_path = os.path.join(_rfx_root, "bsai_h3_refvsr_fix.py")
+    check("v2.270: 后端枚举含局部修复档", f'"{_rfx_en}"' in src)
+    check("v2.270: 后端 EN2ZH 映射回中文内部值",
+          f'"{_rfx_en}":\n        "{_rfx_zh}"' in src)
+    check("v2.270: 派发链有该档 elif 分支", f'elif _rp_mode == "{_rfx_zh}":' in src)
+    check("v2.270: 档位下发 _FF_REFVSR_FIX_CFG 且每轮复位",
+          'globals()["_FF_REFVSR_FIX_CFG"] = _rfx._active_config()' in src
+          and 'globals()["_FF_REFVSR_FIX_CFG"] = None' in src)
+    check("v2.270: 段尾钩子调用 bsai_h3_refvsr_fix.apply( 且带 vae",
+          "_rfx_mod.apply(" in src and "vae=vae," in src)
+    check("v2.270: 桥接模块 bsai_h3_refvsr_fix.py 存在",
+          os.path.isfile(_rfx_mod_path), _rfx_mod_path)
+    _rfx_src = io.open(_rfx_mod_path, encoding="utf-8").read() if os.path.isfile(_rfx_mod_path) else ""
+    check("v2.270: 桥接模块带 preflight/apply/_track_masks/summary_text",
+          all(("def " + _n) in _rfx_src
+              for _n in ("preflight(", "apply(", "_track_masks(", "summary_text(")))
+    check("v2.270: 教程 ManualSigmas 原值入档(0.5 / 0.324324369430542 / 0.0)",
+          "0.324324369430542" in _rfx_src and '"sigmas": (0.5' in _rfx_src)
+    check("v2.270: SAM3.1 multiplex 与 RefVSR LoRA 都走链式解析(换目录不写死)",
+          "sam3.1_multiplex_fp16.safetensors" in _rfx_src
+          and "TaoMate-RefVSR-1550-raw-PCA-r16.safetensors" in _rfx_src)
+    check("v2.270: 音频成员锁定(重绘后取本段原始 latent 作为音频)",
+          "out_members = [out_video] + list(members[1:])" in _rfx_src)
+    check("v2.270: 只重绘主体窗口并原位贴回(不改 latent 几何/不断链)",
+          "def _region_window(" in _rfx_src
+          and "out_video[:, :, :, ly0:ly1, lx0:lx1] = " in _rfx_src)
+    # v2.271: 掩膜改在 latent 空间手工混合 —— H3 的 AV NestedTensor 上 denoise_mask 不可靠,
+    # 真机 clip1 (084 双加速, 243帧 960x544) 掩膜失效 → 整幅被 σ0.5 部分去噪, 出片全帧色块。
+    check("v2.271: 重绘不再把掩膜交给 denoise_mask(改 latent 混合)",
+          "def _sample_region(" in _rfx_src and "sub_samples, None," in _rfx_src)
+    check("v2.271: 掩膜混合公式(base*(1-m) + fix*m)",
+          "base_v * (1.0 - m) + fix_v * m" in _rfx_src)
+    check("v2.271: 修坏了要有细节强度闸(宁可跳过不糊片)",
+          "def _region_std(" in _rfx_src and "细节强度异常" in _rfx_src)
+    # v2.272: 脚本内「@图N（精修）」/「<Picture N>（精修）」—— 只让被标注的参考图参与本段局部修复
+    check("v2.272: 解析器认「@图N（精修）」标记",
+          "def _ff_split_fix_ref_tags(" in src and "_FIX_REF_MARK_RE" in src)
+    # v2.273: 分镜看板内部写法是 `<Picture N>`(085 期真机脚本就是这个形式),
+    # 只认 `@图N` 会让标记漏判、标记文本还会被送进文本编码器。
+    check("v2.273: 同时认「<Picture N>（精修）」写法",
+          r'<Picture\s+(?P<en>\d{1,2})>' in src and 'm.group("en") or m.group("zh")' in src)
+    check("v2.272: 标记只摘括号、图号标签原样保留进提示词",
+          'return m.group("tag")' in src)
+    check("v2.272: 精修参考图子集另编一份 conditioning",
+          '_rfx_cfg_here["ref_conditioning"] = _rfx_cond2' in src
+          and "_rfx_sub_items = [ref_items[_k] for _k in _rfx_keep]" in src)
+    check("v2.272: 局部修复优先用子集条件(主采样不动)",
+          '_pick_cond = cfg.get("ref_conditioning")' in _rfx_src)
+    check("v2.272: 开关 BSAI_REFVSR_FIX_REF_TAGS 进口径表",
+          "BSAI_REFVSR_FIX_REF_TAGS" in _rfx_src and '"ref_tag_pick": 1' in _rfx_src)
+    check("v2.270: 缺件走「开工前报错」而不是静默降级",
+          "开工前校验未通过" in src and "def preflight(" in _rfx_src)
+    # v2.280: 真机 085 事故 —— 局部修复整段 218K tokens 直接跳过(一次没修), 且
+    # 二采 OOM 掉回一采尺寸重跑导致出片 bicubic 拉糊。两处都按"窗口/几何"判, 不按整段判。
+    check("v2.280: 局部修复按连通域拆窗(整段超预算不再直接跳过)",
+          "def _region_windows(" in _rfx_src
+          and "cv2.connectedComponentsWithStats" in _rfx_src
+          and "改按连通域拆窗逐个重绘" in _rfx_src)
+    check("v2.280: 逐窗重绘 + 窗口数上限进口径",
+          'cfg.get("max_windows", 6)' in _rfx_src and '"max_windows": 6' in _rfx_src)
+    check("v2.280: 二采 OOM 兜底优先保住放大几何(不再退回一采尺寸)",
+          "_fb_upscaled" in src and "临时改走分块重绘以保住放大几何" in src)
+    # v2.281: global 整帧二采的超大 tokens 安全线 —— 超了自动改分块, 不 OOM 就不掉兜底
+    check("v2.281: global 二采超大 tokens 自动改分块(避免 OOM→拉糊)",
+          "BSAI_H3_REFINE_GLOBAL_MAX_TOKENS" in src and "_global_over_cap" in src)
+    # v2.282: 真机 085 二次复现 —— dynamic 模型豁免把 v14.199 的翻块决定撤掉, 整帧 873K 直接 OOM
+    check("v2.282: 超线时撤销 dynamic 整帧豁免(不再白撞一次 OOM)",
+          "_dyn_over_cap" in src and "撤销 dynamic 整帧豁免" in src
+          and "BSAI_H3_REFINE_DYN_MAX_TOKENS" in src)
+    check("v2.282: 二采 tokens 安全线判定每次二采都打日志",
+          "二采 tokens 安全线: mem=" in src)
+    check("v2.281: 自动改分块的触发条件不依赖面板空间分块开关",
+          "_auto_tile_need" in src
+          and "(_sp_tile_on and _r_call_tok > _r_gate_limit and refine_mem_mode != \"global\")" in src
+          and "or _global_over_cap)" in src)
+    check("v2.270: 前端 cycle 末位是新档(最新档追加在末尾)",
+          bool(cyc) and cyc[-1] == _rfx_en, cyc[-1] if cyc else "")
+    check("v2.270: 前端 cycleLabels 末位同步",
+          bool(labs) and labs[-1] == _rfx_lab, labs[-1] if labs else "")
+    check("v2.270: 前端 cycleAliases / ALIAS_CANON 都带中文别名",
+          js.count(f'"{_rfx_zh}": "{_rfx_en}"') == 2, str(js.count(_rfx_zh)))
+    check("v2.270: 前端 OPTIONS 白名单含新档(否则工作流静默回落)",
+          js.count(f'"{_rfx_en}"') >= 4, str(js.count(f'"{_rfx_en}"')))
+    try:
+        _tun270 = io.open(os.path.join(_rfx_root, "pipeline_tunable.json"), encoding="utf-8").read()
+    except Exception:
+        _tun270 = ""
+    check("v2.270: 进 tunable 白名单(面板优先: 本档不改用户采样参数)",
+          _rfx_en in _tun270 and _rfx_zh in _tun270)
 
     # ── v2.220 第 60 档「声明输出 2.0x」根治 ─────────────────────────────
     # 真机 clip1 现场: latent 已经 34x60 -> 68x120(2.0x), 解码也真的出了
