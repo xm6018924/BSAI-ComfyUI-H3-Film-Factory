@@ -433,7 +433,27 @@ _CACHE_HINT_KEYS_289 = (
     "easycache", "lazycache", "forecast_cache", "forecastcache", "liteca",
     "teacache", "cachedit", "cache_dit", "blockcache", "magcache",
 )
-_CACHE_WRAPPER_TYPES_289 = ("diffusion_model", "predict_noise", "calc_cond_batch", "apply_model")
+# v2.290 (2026-12-27 18:08 真机 TDR): 只摘「无 forward hook 的纯包装层」缓存。
+# 实测教训: 把 LiteCa 的 50 条 patches_replace["dit"] block patch 摘掉、而它注册在
+# 各 block 上的 register_forward_hook 仍在跑 → 补丁与钩子不再配套 → GPU 非法访问,
+# 驱动直接 TDR(nvlddmkm 事件 153, 进程 -1 退出、无 Python 栈)。而 17:45 那次真正的
+# 22 vs 20 崩溃来自 ForecastCache(纯 wrapper, 无 hook)。所以: 只动 wrappers, 不动
+# patches_replace; LiteCa 在 2 步二采上本来就 0 跳过(全 full), 不需要摘。
+_CACHE_STRIP_ONLY_KEYS_290 = (
+    "forecast_cache", "forecastcache", "lazycache", "easycache",
+    "teacache", "cachedit", "cache_dit", "blockcache", "magcache",
+)
+
+
+def _is_plain_cache_key_290(key) -> bool:
+    low = str(key).lower()
+    return any(h in low for h in _CACHE_STRIP_ONLY_KEYS_290)
+
+
+def _is_plain_cache_obj_290(obj) -> bool:
+    fn = getattr(obj, "func", obj)
+    tag = f"{getattr(fn, '__module__', '')} {getattr(fn, '__qualname__', '')} {fn!r}".lower()
+    return any(h in tag for h in _CACHE_STRIP_ONLY_KEYS_290)
 
 
 def _is_cache_key_289(key) -> bool:
@@ -448,39 +468,14 @@ def _is_cache_obj_289(obj) -> bool:
 
 
 def _strip_step_caches_289(model_k):
-    """摘掉本次 forward 会跑的按步缓存补丁。返回 [(容器 dict, key, 原值)] 供复位。"""
-    saved = []
-    try:
-        opts = getattr(model_k, "model_options", None)
-        if not isinstance(opts, dict):
-            return saved
-        to = opts.get("transformer_options")
-        if not isinstance(to, dict):
-            return saved
-        wrappers = to.get("wrappers")
-        if isinstance(wrappers, dict):
-            for wtype in _CACHE_WRAPPER_TYPES_289:
-                keyed = wrappers.get(wtype)
-                if not isinstance(keyed, dict):
-                    continue
-                for k in list(keyed.keys()):
-                    vals = keyed.get(k)
-                    if _is_cache_key_289(k) or (
-                        isinstance(vals, list) and any(_is_cache_obj_289(v) for v in vals)
-                    ):
-                        saved.append((keyed, k, keyed.pop(k)))
-        pr = to.get("patches_replace")
-        if isinstance(pr, dict):
-            dit = pr.get("dit")
-            if isinstance(dit, dict):
-                for k in list(dit.keys()):
-                    v = dit.get(k)
-                    if _is_cache_key_289(k) or _is_cache_obj_289(v):
-                        saved.append((dit, k, dit.pop(k)))
-    except Exception as exc:  # 摘不干净也不能拦住渲染
-        print(f"[H3 Extender] v2.289 摘除按步缓存补丁时出错(忽略): "
-              f"{type(exc).__name__}: {exc}", flush=True)
-    return saved
+    """v2.291: 退化为空操作。
+
+    历史：v2.289 在这里逐 forward 摘 wrappers，会在采样中途留下「包装器还在、
+    状态被删」的半截状态（真机 KeyError 'forecast_cache'）。现在统一由
+    `strip_step_caches_for_sample` 在建 guider 前把持有者置成「每步整算」，
+    这里不再动任何字典，只保留调用点为将来留钩子。
+    """
+    return []
 
 
 def _restore_step_caches_289(saved):
@@ -491,67 +486,166 @@ def _restore_step_caches_289(saved):
             pass
 
 
-def strip_step_caches_for_sample(model):
-    """v2.289: 采样**开始前**把按步预测缓存补丁从 model 副本上整层摘掉。
+_CACHE291_PATCHED = []
+_CACHE291_CLASS = []   # [(class, attr, 原值或None)]
+# v2.293: 分块二采要摘的「按步预测」缓存族（持有者键 + 同名包装器键都按这个匹配）
+_CACHE291_HINT_KEYS = ("forecast_cache", "forecastcache", "easycache",
+                       "lazycache", "teacache", "cache_dit", "blockcache", "magcache")
 
-    与 `_strip_step_caches_289` 的分工：那个是 tile forward 内的兜底（只摘
-    diffusion/predict/cond 层），这个在 guider 建立之前跑，把 outer_sample /
-    sampler_sample 也一并摘掉 —— LiteCa 的 `_sampler_wrapper` 一旦进入自己的
-    分段循环，半摘的补丁会让它的 holder 状态机缺观察值。
-    返回 (model, 说明)；无命中或异常时原样返回，绝不阻断渲染。
+
+def _patch_forecast_class_291():
+    """在**类**上关掉 ForecastCacheHolder 的按步预测/观察。
+
+    为什么必须打到类：真机取证显示 `forecast_forward_wrapper` 读的是
+    `transformer_options["forecast_cache"]`，而分块代理内部那份 model_options
+    与外面不是同一个字典 —— 逐个实例打会漏。类级打则任何实例都生效。
+    2 步二采上该缓存收益≈0（每步都要真算），关掉只丢预测不能丢正确性。
     """
+    if _CACHE291_CLASS:
+        return 0
+    n = 0
     try:
-        m = model.clone()
+        import comfy_extras.nodes_easycache as _ec
+    except Exception as exc:
+        print(f"[H3 Extender] v2.292 载入 easycache 失败(跳过类级关缓存): "
+              f"{type(exc).__name__}: {exc}", flush=True)
+        return 0
+    for cname in ("ForecastCacheHolder", "EasyCacheHolder", "LazyCacheHolder"):
+        cls = getattr(_ec, cname, None)
+        if not isinstance(cls, type):
+            continue
+        patched = False
+        for attr in ("observe", "is_full_step", "is_fresh"):
+            orig = cls.__dict__.get(attr)
+            if orig is None:
+                continue
+            try:
+                if attr == "observe":
+                    setattr(cls, attr, lambda self, *a, **k: None)
+                else:
+                    setattr(cls, attr, lambda self, *a, **k: True)
+                _CACHE291_CLASS.append((cls, attr, orig))
+                patched = True
+            except Exception:
+                pass
+        if patched:
+            n += 1
+    return n
+
+
+def _unpatch_forecast_class_291():
+    while _CACHE291_CLASS:
+        cls, attr, orig = _CACHE291_CLASS.pop()
+        try:
+            setattr(cls, attr, orig)
+        except Exception:
+            pass
+
+
+def _disable_step_cache_291(cache):
+    """把按步预测缓存的**实例**改成「每步整算 + 不记观察」，就地打，不换对象。
+
+    为什么必须打实例：ForecastCache 的包装器读的是 `transformer_options`
+    里的持有者；而分块代理会另建一份 model_options，换字典里的对象并不保证
+    分块内部看到的是同一个 —— 真机两轮取证（KeyError → 形状 22vs20）都指向
+    「持有的还是原始对象」。就地打实例则任何持有路径都生效。
+    """
+    if cache is None or getattr(cache, "_bsai_off_291", False):
+        return False
+    had = {k: (k in cache.__dict__, cache.__dict__.get(k))
+           for k in ("is_full_step", "is_fresh", "observe")}
+    try:
+        cache.is_full_step = lambda *a, **k: True   # 永不走预测分支
+        cache.is_fresh = lambda *a, **k: True
+        cache.observe = lambda *a, **k: None        # 不记历史 → 形状永不参与比较
     except Exception:
-        return model, ""
+        return False
+    try:
+        setattr(cache, "_bsai_off_291", True)
+    except Exception:
+        pass
+    _CACHE291_PATCHED.append((cache, had))
+    return True
+
+
+def restore_step_caches_291():
+    """把被 v2.292 就地打掉的缓存实例/类还原（二采结束后调用，让后续 clip 恢复加速）。"""
+    _unpatch_forecast_class_291()
+    n = 0
+    while _CACHE291_PATCHED:
+        cache, had = _CACHE291_PATCHED.pop()
+        for k, (existed, orig) in had.items():
+            try:
+                if existed:
+                    cache.__dict__[k] = orig
+                else:
+                    cache.__dict__.pop(k, None)
+            except Exception:
+                pass
+        try:
+            cache.__dict__.pop("_bsai_off_291", None)
+        except Exception:
+            pass
+        n += 1
+    return n
+
+
+def strip_step_caches_for_sample(model):
+    """v2.292: 分块二采期间关掉「按步预测复用」——只就地打缓存实例，不删任何补丁。
+
+    三代教训（都是真机取证）：
+      v2.289 摘 patches_replace["dit"] → LiteCa block patch 没了而 forward hook
+             还在 → GPU 非法访问 → 驱动 TDR（进程 -1，无 Python 栈）。
+      v2.290 摘 wrappers + 弹 transformer_options["forecast_cache"] →
+             包装器仍在跑 → KeyError 'forecast_cache'，二采整段回退。
+      v2.291 换字典里的持有者为浅拷贝 → 分块内部仍拿到原对象 →
+             observe 里 x2-x1 形状不符（22 vs 20），二采整段回退。
+      v2.292(本版) 直接就地打原对象的方法：is_full_step 恒 True、observe 空操作。
+             块与块之间不再有跨形状的预测/比较，LiteCa 与其它补丁一个不动。
+    返回 (model, 说明)。
+    """
     hits = []
     try:
+        cn = _patch_forecast_class_291()
+        if cn:
+            hits.append(f"类级关预测({cn} 类)")
+        m = model.clone()
         base = dict(getattr(m, "model_options", None) or {})
         options = dict(base.get("transformer_options") or {})
-        wrappers = options.get("wrappers")
+        # ① 持有者键：forecast_cache / easycache / lazycache / teacache …
+        for key in list(options.keys()):
+            low = str(key).lower()
+            if any(h in low for h in _CACHE291_HINT_KEYS) and not isinstance(options.get(key), dict):
+                if "patches" in low:
+                    continue
+                options.pop(key, None)
+                hits.append(f"state:{key}")
+        # ② 每个持有者都对应一个 sampler/predict 包装器：**必须一起摘**，
+        #    否则包装器还在而状态没了（真机 KeyError 'forecast_cache'）。
+        #    位置是 ModelPatcher 的 `m.wrappers`（wtype → {key: wrapper}），
+        #    不是 transformer_options["wrappers"] —— 后者是运行时拼接出来的。
+        wrappers = getattr(m, "wrappers", None)
         if isinstance(wrappers, dict):
             new_wrappers = {}
             for wtype, keyed in wrappers.items():
                 if isinstance(keyed, dict):
                     kept = {}
-                    for k, val in keyed.items():
-                        if _is_cache_key_289(k) or (
-                            isinstance(val, list) and any(_is_cache_obj_289(v) for v in val)
-                        ):
-                            hits.append(f"{wtype}:{k}")
+                    for wk, wv in keyed.items():
+                        if any(h in str(wk).lower() for h in _CACHE291_HINT_KEYS):
+                            hits.append(f"wrap:{wtype}:{wk}")
                         else:
-                            kept[k] = val
+                            kept[wk] = wv
                     new_wrappers[wtype] = kept
                 else:
                     new_wrappers[wtype] = keyed
-            options["wrappers"] = new_wrappers
-        pr = options.get("patches_replace")
-        if isinstance(pr, dict):
-            new_pr = dict(pr)
-            dit = pr.get("dit")
-            if isinstance(dit, dict):
-                kept = {}
-                for k, v in dit.items():
-                    if _is_cache_key_289(k) or _is_cache_obj_289(v):
-                        hits.append(f"dit:{k}")
-                    else:
-                        kept[k] = v
-                new_pr["dit"] = kept
-            options["patches_replace"] = new_pr
+            m.wrappers = new_wrappers
         base["transformer_options"] = options
         m.model_options = base
     except Exception as exc:
-        print(f"[H3 Extender] v2.289 采样前摘缓存出错(按原 model 继续): "
+        print(f"[H3 Extender] v2.293 关闭按步缓存出错(按原 model 继续): "
               f"{type(exc).__name__}: {exc}", flush=True)
         return model, ""
-    if not hits:
-        return model, ""
-    tally = {}
-    for h in hits:
-        key = "dit" if h.startswith("dit:") else h.split(":")[0]
-        tally[key] = tally.get(key, 0) + 1
-    note = f"{len(hits)} 处（" + "/".join(f"{k} {v}" for k, v in sorted(tally.items())) + "）"
-    return m, note
+    return m, ", ".join(hits)
 
 
 def _resolve_blocks(obj, depth=6):

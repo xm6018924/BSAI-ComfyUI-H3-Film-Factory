@@ -29,7 +29,7 @@ from insightface.model_zoo.inswapper import INSwapper
 from insightface.utils import face_align
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_COMFY = os.path.dirname(os.path.dirname(_HERE))  # tools -> plugin -> custom_nodes -> ComfyUI
+_COMFY = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))  # tools -> plugin -> custom_nodes -> ComfyUI
 _INSIGHT = os.path.join(_COMFY, "models", "insightface")
 FF = shutil.which("ffmpeg") or os.environ.get("FFMPEG_BIN", "")
 FPROBE = shutil.which("ffprobe") or os.environ.get("FFPROBE_BIN", "")

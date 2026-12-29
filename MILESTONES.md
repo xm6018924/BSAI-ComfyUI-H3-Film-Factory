@@ -1100,3 +1100,122 @@ Preset 61 went from "announcing the fix while silently falling back" to actually
 **口径**：分块二采期间**整层摘除**按步缓存补丁（`strip_step_caches_for_sample`，在 guider 建立前跑，
 摘 `wrappers` 全层 + `patches_replace["dit"]`，`finally` 复位），2 步二采上这些缓存本来就 1.00x。
 判读行：`v2.289 分块二采已摘除按步缓存: N 处`。
+
+> **本节口径已被 v2.293 更正（见 M11）**：摘 `patches_replace["dit"]` 在真机上会让 LiteCa 的
+> block patch 与 forward hook 失配 → GPU 非法访问 → 驱动 TDR（`process exited with code 4294967295`）。
+> 现行做法是 clone + 成对清 holder 键与 `ModelPatcher.wrappers` 同名包装器 + 类级兜底。
+
+
+---
+
+## M13 · 2026-12-29 · 口播片的字幕和音频第一次由"模型侧"定死（v2.298–v2.302 + lip_audio）
+
+**一句话 / In one line**：用户连问"没开字幕为什么画面里有字幕""音频中间胡言乱语必须根治"，
+排查证明 H3 只要在时间轴里读到「说话：某句台词」，就把这句当画面文字画出来、并按自己的
+脾气即兴补话；把台词文字整体移出分镜、改由 `lip_audio` 端口送真实音轨驱动口型后，
+字幕消失、模型自生成音频被整体丢弃，两条问题一起从模型侧关门 —— 不做后期擦字幕、不做
+后期换脸、不做静音剪贴。
+The user asked why burned-in captions appear without the subtitle feature and demanded the
+garbled audio be cured at the root. Investigation showed H3 renders any dialogue line written
+into the timeline as on-screen text and improvises extra speech on its own. Moving dialogue text
+out of the storyboard and driving lips from a real audio track via `lip_audio` removes the
+captions and discards all model-generated audio — both fixed at model level, with no
+post-hoc caption erasing, no face swapping, no muting/splicing.
+
+### 一、证据链（哪条路为什么不行）
+| 试验 | 字幕 | 台词完整度 | 判定 |
+|---|---|---|---|
+| 提示词写"不烧录任何字幕/无文字水印"两版 | 仍在（字形带错字，随时间漂移） | 完整 | 无效 |
+| 把"字幕/文字/标题/水印"字样全删 | **更密**（1.0–9.0s 连续出现） | 完整 | 无效，且说明否定词反而喂了概念 |
+| 台词抽成正文外"配音稿"清单、时间轴只写"说出第1句" | 消失 | **第一句整句丢失**（ASR 仅 1 段） | 损音频，不可用 |
+| `lip_audio` 接真实音轨 + 正文不写台词 | 消失 | 与音轨逐样本一致 | **采用** |
+
+### 二、采用方案的口径
+- 图里新增 `LoadAudio`（`drv_seedB10.wav`，32kHz stereo，裁到 10.00s）→ 节点 `lip_audio`
+  （插件 v14.270 最高优先级：口型由音轨驱动，`ref_audio`/`lip_voice`/`@audN` 全部忽略，
+  模型自生成音频丢弃，输出声音就是这条音轨）。
+- 音轨长度必须 ≤ 分镜总时长：10.14s 会触发"自动追加延续分镜"，多渲染一段。
+- 分镜正文只写"对镜头说话/微笑说话"，一个字台词都不留；插件会自动剔除"闭嘴/不出声"类
+  指令（`_strip_singing_talk_descriptions`），口型状态只由音频决定。
+
+### 三、量化（1920×1088 / 24fps / 10.13s）
+- ASR：恰好 2 段（0.44–2.74 / 7.36–9.98s），与驱动音轨同源 → 不可能再出现即兴第三句。
+- 字幕：底部带（84%–100%）1.0/2.0/2.6/6.2/8.0/9.0s 六点全空。
+- 身份余弦：41 帧 mean 0.544（min 0.171 出现在 4.5s 低头侧脸）/ 单点 mean 0.605。
+- 清晰度：人脸区域 `lap` 365.4（min 257.5），高于旧交付版 351.3 与画质基线母版 331.3；
+  整幅 `lap` 245.7（旧交付版 307.4 是含字幕文字边沿的虚高，去掉底部字幕带后为 211.2 vs 185.5）。
+
+### 四、边界与回退
+- 一顿"参考生视频"仍需把五官文字口径写进每段正文（M12 之外的另一半），否则只对齐发型服装。
+- 回退：断开 `lip_audio`、把台词写回时间轴即回到旧的"模型自配音"路径（字幕会跟着回来）。
+- 已知限制：一采抬到 0.8MP（1216×672）时导出/终清未适配 2432×1344，成片糊到 lap 28；
+  当前只支持 0.5MP → 2× 二采 → 1920×1088。
+
+## M12 · 2026-12-28 · 档61 的"整幅"第一次有锐度通路（v2.295 曲线补结点 + v2.296 整帧像素域终清）
+
+**一句话 / In one line**：M11 让掩膜落在真实画面上、v2.295 让被框住的 35% 面积长出细节之后，
+用户点出"连最基本的整体画面清晰度都不够"——因为其余 65% 面积根本没走过任何锐化通路；
+v2.296 在导出写帧前加一道整帧像素域终清（4x 超分过采样 → area 降回 1920×1088），
+不动采样参数、不动 latent 几何、只在本档生效，补上这条缺失的通路。
+M11 fixed the mask geometry and v2.295 gave the masked 35% real texture, but the other 65% of the
+frame never passed through any sharpening path at all; v2.296 adds a whole-frame pixel-domain polish
+(4x super-resolution oversample → area downsample back) right before frames are written, scope-locked
+to this tier and touching no sampling parameter or latent geometry.
+
+### 一、v2.296 终清落在哪
+- 落点：`motion_context_disk._write_image_frames()` 入口 → `_ff_polish_frames()` →
+  `bsai_h3_refvsr_fix.maybe_polish_frames()`；覆盖选中导出、逐段预览、合并导出三条写帧路径。
+- 闸门：`extender._FF_REFVSR_FIX_CFG` 指向本档才启用（其他档、其他管线完全不受影响），
+  再叠 `BSAI_REFVSR_FIX_POLISH`（默认 1）与模型链命中判断。
+- 模型链：`realesr-general-x4v3` → `4x_NMKD-Superscale-SP_178000_G` → `4x-UltraSharp` →
+  `RealESRGAN_x4plus/x2plus`；一个都没命中就跳过并打印原因（换机不阻断出片）。
+- 显存/时间：`polish_chunk=2` 帧/批，实测 1920×1088 单帧 ≈ 0.9–1.2s（243 帧 ≈ 4–5 分钟/片）。
+
+### 二、量化（终版 9s 帧，同帧 A/B）
+| 处理 | `lap_var` | 发区 `hf350` | 判读 |
+|---|---|---|---|
+| 未处理 | 0.01748 | 0.3578 | 发丝成片、拉链/耳饰/牙发虚 |
+| 4x-UltraSharp → area | 0.01247 | 0.3608 | 平滑塑料感 |
+| realesr-general-x4v3 → area | 0.01523 | 0.4199 | 拉链齿/耳饰切面/牙缝成线，平涂不颗粒 |
+| 4x_NMKD-Superscale → area | 0.01858 | 0.3836 | 最锐，发丝偏"脆"，备选 |
+
+> `lap_var` 会因 SR 压掉传感器噪声而略降，判断"是否更清晰"以 `hf350` 与裁切肉眼为准。
+
+### 三、这一层的边界（别误判）
+- 它不是"无中生有"：一采 544p 的上限仍在，终清只把已有边缘重新分配高频；想再上一档得动采样结构。
+- 它不动字幕：字幕在编码后另起一路烧录，终清只作用在视频帧上。
+- 回退：`BSAI_REFVSR_FIX_POLISH=0`；保守档 `BSAI_REFVSR_FIX_POLISH_STRENGTH=0.7`。
+
+## M11 · 2026-12-27 · 档61 的掩膜第一次落在真实画面上（v2.293 分块二采跑通 + v2.294 解码布局修正）
+
+**一句话 / In one line**：第 61 档此前所有"区域重绘"都发生在**一条 3 像素宽的竖条**上——
+H3 VideoVAE 输出的是 `[B,T,H,W,C]`，旧解码按 `[B,C,T,H,W]` 认帧轴，把 T=243 截成 3 个通道；
+修好这一层之后 SAM3 第一次锁到真人（person 29.13% + product 5.57% = 34.6%），
+配合 v2.293 让分块二采真正跑完（此前每轮都回退一采），成片才第一次具备"干净 1088p"的几何前提。
+Every region redraw so far had been happening on a 3-pixel-wide strip (the VAE returns `[B,T,H,W,C]`,
+the old decoder read `[B,C,T,H,W]` and clipped 243 frames into 3 channels). With the layout fixed and
+blockwise second-pass sampling finally running through, the masks land on real geometry for the first time.
+
+### 一、v2.294：解码布局
+- `_decode_video_frames` 5D 时先认末维（∈{1,3} = 通道在后），展开 `[B*T,H,W,C]`；4D 按末维决定是否换轴；末维 >3 才截。
+- `_resize_for_track` 同步布局自适应，统一 `[T,H,W,C]` 喂 SAM3；`_track_masks` 加同义词兜底（product→item 等）。
+- 判读行：`[decode] vae.decode -> (1, 243, 1088, 1920, 3)` → `原帧 (243, 1088, 1920, 3)，跟踪张量 (243, 416, 720, 3)`
+  → `提示 "product"（改用同义词 "item"） 覆盖 5.57%` / `提示 "person" 覆盖 29.13%` → `掩膜占整幅 34.6%`。
+  **掩膜比例应稳定在 30–40%**；出现 0.00% 或逐轮乱跳即回到这一层查。
+
+### 二、v2.293：分块二采 × 按步缓存
+- 四版对照（v2.289 摘 dit → TDR；v2.290 只摘 wrapper → KeyError；v2.291 换浅拷贝 holder → 仍拿原对象、22vs20）：
+  最终 clone + **成对**清 `transformer_options` holder 键与 `ModelPatcher.wrappers` 同名包装器 + 类级
+  `ForecastCacheHolder.observe/is_full_step/is_fresh` 兜底；`patches_replace["dit"]` 一律不碰。
+- 判读行：`v2.291 分块二采按步缓存已置为整步: 类级关预测(1 类), state:forecast_cache, wrap:outer_sample/predict_noise/diffusion_model:forecast_cache`
+  → 9 块各 19–23s → `v14.418 二采成品 latent 自检: std≈0.96` → `Refine 双采完成`。
+
+### 三、这一轮的量化（243 帧 / 1920×1088）
+- 全分辨率帧：8s 帧 `lap_var 179.2 / hf350 0.278`，2s 帧 `lap_var 258.5 / hf350 0.254`；
+- 时域接缝：逐帧差中位 6.02（0–255 灰阶），无 >8×MAD 的尖峰 → 4 个窗口之间没有闪断/接缝；
+- 画面判读：头顶发丝出现分组/分缝结构、睫毛与耳饰有真实边缘，平涂区无颗粒、无 32px 色块。
+
+### 四、怎么回退
+- 只回退解码：把 `_decode_video_frames` 换回旧版 → 掩膜立刻回到竖条几何（会退化成"看起来修了其实没修"）。
+- 只回退分块二采：`strip_step_caches_for_sample` 换回 v2.291 → 二采重新整段回退一采（软片），但不会崩卡。
+

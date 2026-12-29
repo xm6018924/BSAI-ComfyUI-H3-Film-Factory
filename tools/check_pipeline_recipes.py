@@ -434,8 +434,8 @@ def main():
     check("v2.270: 桥接模块带 preflight/apply/_track_masks/summary_text",
           all(("def " + _n) in _rfx_src
               for _n in ("preflight(", "apply(", "_track_masks(", "summary_text(")))
-    check("v2.270: 教程 ManualSigmas 原值入档(0.5 / 0.324324369430542 / 0.0)",
-          "0.324324369430542" in _rfx_src and '"sigmas": (0.5' in _rfx_src)
+    check("v2.270/v2.295: 低噪重绘曲线守教程起终点(0.5 → 0)且中间补结点(3 步)",
+          '"sigmas": (0.5' in _rfx_src and "0.0)" in _rfx_src)
     check("v2.270: SAM3.1 multiplex 与 RefVSR LoRA 都走链式解析(换目录不写死)",
           "sam3.1_multiplex_fp16.safetensors" in _rfx_src
           and "TaoMate-RefVSR-1550-raw-PCA-r16.safetensors" in _rfx_src)

@@ -349,7 +349,7 @@
 | 4 | 帧掩膜 → latent 掩膜 | `_latent_mask_from_frame_masks`：按 17 帧步长取代表帧 → `INTER_AREA` 缩到 latent 网格 → 外扩 `DILATE=24px`、羽化 `FEATHER=12px` |
 | 5 | 面积闸 + 窗口 | 掩膜占比 >0.55 或 <0.002 → 该段跳过（日志写原因）；`_region_window` 取包围盒 +12% padding，换算到 latent 网格并对齐偶数；**T 维绝不裁** |
 | 6 | 掩膜（v2.271 起不进 sampler） | 影像成员掩膜只在**贴回时**用于 latent 混合；不再作为 `denoise_mask` 交给 sampler（H3 AV `NestedTensor` 上该语义失效，见硬约束 5） |
-| 7 | 低噪重绘 | `BasicGuider`(CFG 1.0 单前向) + `euler` + `sigmas=(0.5, 0.324324369430542, 0.0)` 2 步 + **`prepare_noise` 真噪声**；`TaoMate-RefVSR-1550-raw-PCA-r16` 强度 1.0 挂在 `model.clone()` 上（不污染本体） |
+| 7 | 低噪重绘 | `BasicGuider`(CFG 1.0 单前向) + `euler` + `sigmas=(0.5, 0.34, 0.16, 0.0)` 3 步（v2.295 补结点） + **`prepare_noise` 真噪声**；`TaoMate-RefVSR-1550-raw-PCA-r16` 强度 1.0 挂在 `model.clone()` 上（不污染本体） |
 | 8 | 原位混合贴回 | `blend = 原 latent*(1-m) + 重绘*m`，`m=0` 处逐位取自原 latent；音频成员直接取本段原始 latent；一镜到底段头锁行强制 m=0 |
 | 9 | **整帧二采细节回补（v2.288）** | 同一颗 RefVSR LoRA 另叠一份到**二采模型副本**上（`BSAI_REFVSR_FIX_LORA_REFINE`，默认 **0.7**）；`model` 本体不被覆盖，第 7 步的重绘仍从原模型挂 1.0，避免叠成 1.7。**不改任何采样参数**（步数/采样器/denoise/画布沿用面板） |
 

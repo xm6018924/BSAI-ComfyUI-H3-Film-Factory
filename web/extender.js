@@ -1295,6 +1295,7 @@ const BSAI_BILINGUAL_LABELS = {
     "render_pipeline": "Render pipeline (all model recipes are selected here, v14.184): Sol-H3 Self-Lift dual-pass (default) -> FastH3-Trim (8+4) -> FastH3 4-step VSA (4+2) -> Turbo-v4 (6+4, shift 12/3) -> DMAD 4-step (4+2, lcm) -> action combo (8+4, euler) -> 4K direct secret sauce (self-lift 6+3, latent x2.0 -> DLSS5 pixel upscale to 4K) -> FastH3 Omni 8-step single-pass (skips refine; switch the loader to the Omni model + VSA) -> dual-pass 2K (8+4, latent not upscaled + HyperVAE 2x decode -> 2x pixels -> 2K, audio refine inherits w33 0.7) -> live commerce fully automatic (12+4 one-click tier: audio_context_length=0 + context off from clip2; manual parameters are ignored) -> H25 Hybrid 8-Step Multi-Ref (v14.223, BV1dygg6EE6W: H25 Hybrid = base FL2VA + overlay Ref2VA, Block Range Additive 25-49, + LightX2V 8-step FL2V accel LoRA; 8-step single-pass euler/simple shift 12/3 denoise 1.0, refine skipped; Loader=minimax_h3_hybrid_fl2va_ref2va_b25-49-int8, accel-LoRA=minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16). ACC 8-step 8+4 (v14.387): the 8-step acceleration LoRA under H3加速\ACC (Ref2VA variant MiniMax-H3-Ref2VA-Acc-8Step_comfyui_pdd-T8 / FL2VA variant MiniMax-H3-FL2VA-Acc-8Step_comfy), strength 1.0 + euler/simple + shift 12/3, 8 first-pass steps + 4 refine steps (the refine is pure super-resolution since v14.384), never stack a second acceleration LoRA.",
     "render_pipeline_enable": "Render pipeline master switch (v14.422, default OFF): OFF = all recipe tiers locked, only the manual 1st/2nd-pass parameter rows render; ON = unlocks the Pipeline quick button and every one-click recipe tier (Live Commerce / Video Recast / Viggle)",
     "manual_override_enable": "Manual override expand (v14.423, default OFF): ON = expand the full manual panel and bypass the recipe chain (expanded values win); independent of the PIPE switch. LoRA mounting / model loader / CFG / VSA-SegAttention stay external to this node",
+    "livevae_h3_enable": "BSAI liveVAE-H3 global VAE mode (v14.470, default OFF): OFF = every render pipeline keeps the VAE mounted on this node (stock H3 VAE / Sol VAE / light VAE), byte-identical to previous versions. ON = this node swaps only the H3 video VAE decode/encode for the built-in LiveVAE-H3 (MeiGen-AI LiveVAE h3 weights, causal-window streaming VAE, pure-PyTorch port, weights at models/vae/LiveVAE/h3), so all render pipeline tiers decode through LiveVAE at once; sampling / LoRA / upscale recipes are untouched. Missing weights = loud warning, keeps the original VAE and never breaks the render.",
     "subtitle_auto_sync": "口播字幕轴（见 SUB 按钮）",
     "subtitle_auto_asr": "自动提词（见 SUB AUTO 按钮）",
     "tela_lip_priority": "Tela 口型优先（默认关）",
@@ -7374,6 +7375,10 @@ abortBtn.addEventListener("click", (e) => { e.preventDefault(); sendRenderContro
         // 默认 OFF（须手动开）：OFF 时后端入口归一化压过配方档，全管线该类分块
         // 一律不发生（门控点见 extender.py _sample_h3）；手动 ON 才恢复原逻辑。
         { key: "spatial_tile_enable", en: "SpTile", desc_en: "Spatial tiling master switch (default OFF; turn ON manually). OFF = every spatial tile path is disabled: tiled_refine/tile_count ignored, and v14.157 VRAM-budget auto-enable, v14.181 token-gate auto-tiling, v14.180 fallback n_tiles=8, and v1.92 OOM-fallback tiled rerun are suppressed; the 2nd pass runs whole-frame. ON = restore all original spatial tiling logic." },
+        // v14.470 (2026-12-28): BSAI liveVAE-H3 全局 VAE 模式（布尔，默认关）。
+        // 只管编解码这一层：ON 时节点把 vae.decode/encode 换成内置 LiveVAE-H3，
+        // 全部 60+ 条渲染管线同时生效；OFF 时显式 detach 回原 VAE。无 cycle。
+        { key: "livevae_h3_enable", en: "liveVAE", desc_en: "BSAI liveVAE-H3 global VAE mode (v14.470, default OFF). OFF = the VAE mounted on this node decodes every pipeline (byte-identical to previous versions). ON = the node swaps ONLY the H3 video VAE decode/encode for the built-in LiveVAE-H3 causal-window streaming VAE (MeiGen-AI LiveVAE h3 weights at models/vae/LiveVAE/h3, pure-PyTorch port), so all render pipeline tiers decode through LiveVAE at once; sampling / LoRA / upscale recipes are untouched; missing weights logs a loud warning and keeps the original VAE." },
         // 2026-12-10 用户指令: 「时间分块」快捷按钮已下架 —— 全管线时间分块
         // 被 bsai_feature_guard.TEMPORAL_CHUNK_DISABLED 硬屏蔽, 留按钮只会误导。
         // 恢复时把下面这行注释还原即可(与 bsai_feature_guard.py 同步)。
@@ -7702,6 +7707,8 @@ function _h3qkMakeNumberBox(w, C, btn, commit, keyName) {
         upscale_mode: "upscale", upscale_fp16: "upscale",
         // 语义：语义桥 / 桥对齐
         semantic_bridge_enable: "sema", semantic_bridge_magnitude_match: "sema",
+        // v14.470: liveVAE-H3 全局 VAE 模式归入 flow（全局开关类，与 PIPE/输出同色系）
+        livevae_h3_enable: "flow",
         // 流程：输出 / 预览 / 暂停 / CLIP选择 / 一镜到底 / 渲染管道
         output_mode: "flow", output_image_audio: "flow",
         pause_enable: "flow", clip_select_enable: "flow", one_shot_mode: "flow",
@@ -9899,7 +9906,7 @@ function _h3qkMakeNumberBox(w, C, btn, commit, keyName) {
             block_cache_device: ["cpu","gpu"],
             refine_lipsync_mode: ["Lock lip-sync (recommended)","锁定保口型(推荐)","Audio redraw 0.7","音频参与重绘0.7","Full audio redraw 1.0","音频全重绘1.0"],
             upscale_mode: ["Balanced (quality+speed)","平衡(质量+速度)","Quality first","质量优先","Speed first","速度优先","Custom","自定义"],
-            upscale_engine: ["auto","dlss5","realesr","bicubic","auto_route","flashvsr","relayvsr","seedvr2","seedvr2_int8","rtx","rtx_vfx","vosr2","vosr_dlss","vosr_rtx","topaz_slp26","topaz_astra","topaz_wonder35"],
+            upscale_engine: ["auto","dlss5","realesr","bicubic","auto_route","flashvsr","relayvsr","seedvr2","seedvr2_int8","rtx","rtx_vfx","vosr2","vosr_dlss","vosr_rtx","topaz_slp26","topaz_astra","topaz_wonder35","winky_fast","winky_detailed"],
             speed_preset: ["custom","Turbo","Balanced","Fine","Turbo-VDN","Balanced-VDN","Fine-VDN"],
             env_audio_enable: ["global_inherit","on","off"],
             face_lock_mode: ["off","auto (face-lock)","refine (small-face inpaint)","fvrs (audio-guided restore)"],

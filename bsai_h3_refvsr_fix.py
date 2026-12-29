@@ -17,7 +17,9 @@ H3 低噪重绘（**不裁切**，整幅上下文仍在，画面一致性天然�
 掩膜外的 latent 一个数都不动（denoise_mask=0），因此构图/背景/接缝全部原样。
 
 与教程工作流的口径对应关系：
-  · ManualSigmas `0.5, 0.324324369430542, 0.0` → DEFAULTS["sigmas"]（2 步）
+  · ManualSigmas `0.5, 0.324324369430542, 0.0` → DEFAULTS["sigmas"] 起点与终点（v2.295 起
+    在两端之间补一个 0.16 结点变 3 步：2 步 euler 从 0.324 一步踏到 0，发丝/皮肤停在蜡质；
+    补结点后同一 LoRA 强度下高频细节明显上来，实测窗口耗时 +35%）
   · KSamplerSelect `euler`                        → DEFAULTS["sampler"]
   · LoraLoaderModelOnly 强度 `1.0`                → DEFAULTS["lora_strength"]
   · 重绘提示词（"Restore natural detail and clarity...") → DEFAULTS["redraw_prompt"]
@@ -42,6 +44,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 
 import numpy as np
 import torch
@@ -63,7 +66,7 @@ REFVSR_LORA_CHAIN = (
 
 DEFAULTS = {
     # SAM3 文本提示：口播带货 = 产品主体；也可以写成 "face" / "logo" / "口红"。
-    "target_text": "product",
+    "target_text": "product|person",
     # SAM3 检测阈值 / 最多跟踪目标数 / 检测间隔（教程工作流 0.5 / 4 / 1）
     "detection_threshold": 0.5,
     "max_objects": 4,
@@ -79,8 +82,12 @@ DEFAULTS = {
     "mask_feather_px": 12,
     # 重绘窗口在主体包围盒外再放的余量（比例）—— 给模型一点上下文，避免边沿生硬
     "window_pad_ratio": 0.12,
-    # 区域重绘曲线：教程 ManualSigmas 原值（起点 σ0.5 = 只做细节重建）
-    "sigmas": (0.5, 0.324324369430542, 0.0),
+    # 区域重绘曲线：教程 ManualSigmas 起点 0.5 / 终点 0（只做细节重建）。
+    # v2.295: 教程原值只有 0.5 → 0.324 → 0 两步，末段一步从 σ0.324 直踏 0，
+    # 真机上发丝成块、皮肤蜡质（085 实机 A/B：同 LoRA 强度下把中间结点补到 0.16
+    # 变 3 步，发丝出现分组/分缝，全帧 lap_var 8s 帧 179→189、发区 hf350 0.317→0.326，
+    # 无颗粒/无接缝、时域无尖峰；单个窗口耗时 +35%）。起点与 LoRA 强度仍守教程口径。
+    "sigmas": (0.5, 0.34, 0.16, 0.0),
     "sampler": "euler",
     # TaoMate-RefVSR LoRA（教程 LoraLoaderModelOnly 强度 1.0）
     "lora_strength": 1.0,
@@ -115,7 +122,29 @@ DEFAULTS = {
     # v2.272: 认脚本里的「@图N（精修）」标记，只让被标注的参考图参与本段局部修复
     # （1 = 开，0 = 忽略标记、全部参考图都参与）。
     "ref_tag_pick": 1,
+    # v2.296: 整帧像素域终清 —— 区域重绘只覆盖 SAM3 跟到的主体（30~40% 面积），
+    # 画面其余部分仍停在「544p→latent 放大→2 步低噪」的固有限制上；实机取证
+    # （2026-12-28，档61 3 步版）用户判定"整幅清晰度不够"。做法是在导出写帧前，
+    # 整幅 4x 过采样（超分模型）再 area 降采样回原尺寸，把高频拉起来；纯像素域
+    # 后处理，不动任何采样参数、不动 latent 几何、不动画布朝向。
+    # 1 = 开，0 = 关。
+    "polish_enable": 1,
+    # 混合强度：1.0 = 全用超分结果（最锐），<1 与原始帧线性混合（更保守）。
+    "polish_strength": 1.0,
+    # 每批处理帧数：4x 过采样单帧 1920×1088→7680×4352，批太大会顶显存。
+    "polish_chunk": 2,
 }
+
+# 终清用的超分模型链：按机上有啥命中（跨机可移植，命中不到就跳过并说明）
+POLISH_MODEL_CHAIN = (
+    "realesr-general-x4v3.pth",
+    "4x_NMKD-Superscale-SP_178000_G.pth",
+    "4x-UltraSharp.pth",
+    "RealESRGAN_x4plus.pth",
+    "RealESRGAN_x2plus.pth",
+)
+_POLISH_STATE = {"name": None, "model": None, "scale": 0, "miss": False}
+_POLISH_LOG = {"frames": 0}
 
 _SAM3_CACHE = {}
 _LORA_CACHE = {}
@@ -135,7 +164,7 @@ def _env_f(key, default, cast=float):
 def _active_config():
     """返回本轮生效口径（插件默认 + 临时 env 覆盖）。"""
     cfg = dict(DEFAULTS)
-    cfg["target_text"] = str(_env_f("BSAI_REFVSR_FIX_TARGET", cfg["target_text"], str)) or "product"
+    cfg["target_text"] = str(_env_f("BSAI_REFVSR_FIX_TARGET", cfg["target_text"], str)) or "product|person"
     cfg["detection_threshold"] = _env_f("BSAI_REFVSR_FIX_THRESHOLD", cfg["detection_threshold"])
     cfg["max_objects"] = int(_env_f("BSAI_REFVSR_FIX_MAX_OBJECTS", cfg["max_objects"], int))
     cfg["detect_interval"] = int(_env_f("BSAI_REFVSR_FIX_DETECT_INTERVAL", cfg["detect_interval"], int))
@@ -147,6 +176,18 @@ def _active_config():
     cfg["mask_feather_px"] = int(_env_f("BSAI_REFVSR_FIX_FEATHER", cfg["mask_feather_px"], int))
     cfg["max_segments"] = int(_env_f("BSAI_REFVSR_FIX_MAX_SEGMENTS", cfg["max_segments"], int))
     cfg["ref_tag_pick"] = int(_env_f("BSAI_REFVSR_FIX_REF_TAGS", cfg["ref_tag_pick"], int))
+    cfg["polish_enable"] = int(_env_f("BSAI_REFVSR_FIX_POLISH", cfg["polish_enable"], int))
+    cfg["polish_strength"] = _env_f(
+        "BSAI_REFVSR_FIX_POLISH_STRENGTH", cfg["polish_strength"])
+    cfg["polish_chunk"] = int(_env_f("BSAI_REFVSR_FIX_POLISH_CHUNK", cfg["polish_chunk"], int))
+    # v2.302: 单窗 tokens 上限 + 窗数上限也开放 env 覆盖。
+    # 24GB 卡上 DiT 整块驻留(19.5GB)时，205k tokens/窗的 activation 会把 free 压到
+    # 4GB 以内并触发分配器抖动 —— 实测窗口1 首步 2406s、第二步 26min 仍未收尾；
+    # 把单窗预算降到 ~105k 后 activation 减半，窗口数变多但每窗步时回到分钟级。
+    cfg["max_video_tokens"] = int(_env_f(
+        "BSAI_REFVSR_FIX_MAX_TOKENS", cfg["max_video_tokens"], int))
+    cfg["max_windows"] = int(_env_f(
+        "BSAI_REFVSR_FIX_MAX_WINDOWS", cfg["max_windows"], int))
     raw_sig = os.environ.get("BSAI_REFVSR_FIX_SIGMAS")
     if raw_sig and raw_sig.strip():
         try:
@@ -308,31 +349,85 @@ def _wrap_members(members, was_nested):
 
 
 def _decode_video_frames(vae, video_latent):
-    """视频 latent [B,C,T,h,w] → 像素 [T,H,W,3]（0..1, float32, CPU）。"""
+    """视频 latent [B,C,T,h,w] → 像素 [T,H,W,3]（0..1, float32, CPU）。
+
+    v2.294 真机取证（2026-12-27）：H3 VideoVAE 的 decode 实际返回
+    **[B, T, H, W, C]**（通道在最后），而旧实现按 [B,C,T,H,W] 认 `shape[1]`
+    当通道数、用 `out[:, :3]` 去截通道 —— 在 `shape[1]=T=243` 上截成 3，
+    把 243 帧砍成 3 帧，再 movedim 得到 `(243,1920,3,3)` 这种「1920 高 3 宽」
+    的畸形张量。SAM3 就在这个 3 像素宽的竖条上做文本跟踪，于是
+    「提示 person 覆盖 0.00%」、掩膜画到哪全靠运气 —— 档61 的局部重绘
+    一直是错位的。这里按真实布局解码，并保留对 [B,C,T,H,W] 的兼容。
+    """
     v = video_latent
     if v.dim() == 4:  # 老 4D 口径兜底
         v = v.unsqueeze(2)
     out = vae.decode(v.to(torch.float32))
-    if out.dim() == 5:  # [B,C,T,H,W]
-        out = out.reshape(-1, out.shape[-3], out.shape[-2], out.shape[-1])
+    try:
+        _log(f"[decode] vae.decode -> {tuple(int(s) for s in out.shape)}"
+             f"（latent {tuple(int(s) for s in v.shape)}）")
+    except Exception:
+        pass
     out = out.detach().to(torch.float32)
-    if out.shape[1] > 3:
-        out = out[:, :3]
-    return out.movedim(1, -1).clamp(0.0, 1.0).contiguous()  # [T,H,W,3]
+    if out.dim() == 5:
+        if int(out.shape[-1]) in (1, 3):
+            # 真机口径 [B,T,H,W,C]
+            b, t, h, w, c = [int(s) for s in out.shape]
+            out = out.reshape(b * t, h, w, c)
+        elif int(out.shape[1]) in (1, 3):
+            # 兼容 [B,C,T,H,W]
+            b, c, t, h, w = [int(s) for s in out.shape]
+            out = out.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c)
+        else:
+            # 未知 5D：倒数第三维当 T、最后两维当 H/W、中间一维当通道
+            b, t, h, w, c = [int(s) for s in out.shape]
+            out = out.reshape(b * t, h, w, c)
+    elif out.dim() == 4:
+        if int(out.shape[-1]) not in (1, 3):
+            out = out.movedim(1, -1)  # [T,C,H,W] -> [T,H,W,C]
+    if int(out.shape[-1]) > 3:
+        out = out[..., :3]
+    elif int(out.shape[-1]) == 1:
+        out = out.repeat(1, 1, 1, 3)
+    return out.clamp(0.0, 1.0).contiguous()  # [T,H,W,3]
+
+
+_CACHE291_HINT_KEYS_UNUSED = None  # 占位，避免与空间分块模块的常量混淆
+
+# v2.294: 单提示整段 0% 时的同义词兜底（真机 "person" 0.00% / 探针 32%）
+_PROMPT_SYNONYMS = {
+    "person": ("human", "woman", "man", "people"),
+    "people": ("person", "human"),
+    "face": ("head", "skin", "person"),
+    "woman": ("person", "girl", "lady"),
+    "girl": ("woman", "person"),
+    "product": ("bottle", "package", "item"),
+    "bottle": ("jar", "product"),
+}
 
 
 def _resize_for_track(frames, long_side):
-    """把帧序列缩到跟踪分辨率（保持比例，长边 = long_side）。"""
-    n, h, w = int(frames.shape[0]), int(frames.shape[1]), int(frames.shape[2])
+    """把帧序列缩到跟踪分辨率（保持比例，长边 = long_side）。
+
+    v2.294: 布局自适应 —— 真机出现过 [T,C,H,W] 与 [T,H,W,C] 两种口径混用，
+    旧实现固定按 [T,H,W,C] 取 h/w，遇到 [T,C,H,W] 会把 h 当成 3 通道数，
+    算出 16 像素宽的竖条，SAM3 在竖条上自然「提示 person 覆盖 0.00%」。
+    这里统一先归一成 [T,C,H,W] 再比对，最后按入参布局还原。
+    """
+    if frames.dim() != 4:
+        return frames
+    ch_last = int(frames.shape[-1]) == 3 or int(frames.shape[-1]) == 1
+    x = frames.movedim(-1, 1) if ch_last else frames  # [T,C,H,W]
+    n, c, h, w = [int(v) for v in x.shape]
     m = max(h, w)
     if m <= int(long_side) or int(long_side) <= 0:
         return frames
     scale = float(long_side) / float(m)
     th = max(16, int(round(h * scale / 16.0)) * 16)
     tw = max(16, int(round(w * scale / 16.0)) * 16)
-    x = frames.movedim(-1, 1)  # [T,C,H,W]
-    x = torch.nn.functional.interpolate(x, size=(th, tw), mode="bilinear", align_corners=False)
-    return x.movedim(1, -1).contiguous()
+    y = torch.nn.functional.interpolate(x, size=(th, tw), mode="bilinear", align_corners=False)
+    # SAM3 视频节点只吃 [T,H,W,C]，所以无论入参布局都统一还原成通道在后
+    return y.movedim(1, -1).contiguous()
 
 
 def _track_masks(frames, cfg, tag=""):
@@ -348,32 +443,52 @@ def _track_masks(frames, cfg, tag=""):
     images = _resize_for_track(frames, int(cfg["track_long_side"]))
     prompts = [p.strip() for p in str(cfg["target_text"]).split("|") if p.strip()] or ["product"]
     _log(f"{tag} SAM3 跟踪：{int(images.shape[0])} 帧 @ {int(images.shape[2])}x{int(images.shape[1])}"
+         f"（原帧 {tuple(int(v) for v in frames.shape)}，跟踪张量 {tuple(int(v) for v in images.shape)}）"
          f"，提示 \"{'|'.join(prompts)}\"，阈值 {cfg['detection_threshold']}")
     acc = None
     for prompt in prompts:
-        cond = _text_conditioning(clip, prompt)
-        out = SAM3_VideoTrack.execute(
-            images=images,
-            model=model,
-            conditioning=cond,
-            detection_threshold=float(cfg["detection_threshold"]),
-            max_objects=int(cfg["max_objects"]),
-            detect_interval=int(cfg["detect_interval"]),
-        )
-        track_data = out[0]
-        mask_out = SAM3_TrackToMask.execute(track_data=track_data, object_indices="")[0]
-        part = mask_out.detach().to(torch.float32)
-        if part.dim() == 4:
-            part = part[:, 0]
-        # 跟踪分辨率 → 原像素分辨率
-        if (int(part.shape[-2]), int(part.shape[-1])) != (int(frames.shape[1]), int(frames.shape[2])):
+        best = None
+        best_cov = -1.0
+        best_name = prompt
+        # v2.294: 单提示在真机上可能整段 0%（口径/词表差异）。命中过弱时按同义词
+        # 再试一轮，取覆盖率最大的那条 —— 不给用户加开关，也不改教程口径。
+        for name in [prompt] + [s for s in _PROMPT_SYNONYMS.get(prompt, ()) if s != prompt]:
+            cond = _text_conditioning(clip, name)
+            out = SAM3_VideoTrack.execute(
+                images=images,
+                model=model,
+                conditioning=cond,
+                detection_threshold=float(cfg["detection_threshold"]),
+                max_objects=int(cfg["max_objects"]),
+                detect_interval=int(cfg["detect_interval"]),
+            )
+            track_data = out[0]
+            mask_out = SAM3_TrackToMask.execute(track_data=track_data, object_indices="")[0]
+            part = mask_out.detach().to(torch.float32)
+            if part.dim() == 4:
+                part = part[:, 0]
+            cov = float((part > 0.5).float().mean())
+            if cov > best_cov:
+                best, best_cov, best_name = part, cov, name
+            if cov >= 0.05:
+                break
+        part = best
+        # 跟踪分辨率 → 原像素分辨率（帧布局可能是 [T,H,W,C] 或 [T,C,H,W]，
+        # 目标尺寸按布局取正确的 H/W，别再拿 shape[1] 当高）
+        tgt_h = int(frames.shape[-3] if int(frames.shape[-1]) in (1, 3) and frames.dim() == 4
+                    else frames.shape[-2])
+        tgt_w = int(frames.shape[-2] if int(frames.shape[-1]) in (1, 3) and frames.dim() == 4
+                    else frames.shape[-1])
+        if (int(part.shape[-2]), int(part.shape[-1])) != (tgt_h, tgt_w):
             part = torch.nn.functional.interpolate(
-                part.unsqueeze(1), size=(int(frames.shape[1]), int(frames.shape[2])),
+                part.unsqueeze(1), size=(tgt_h, tgt_w),
                 mode="bilinear", align_corners=False).squeeze(1)
         part = part.clamp(0.0, 1.0).cpu()
         acc = part if acc is None else torch.maximum(acc, part)
-        if len(prompts) > 1:
-            _log(f"{tag} SAM3 提示 \"{prompt}\" 覆盖 {float((part > 0.5).float().mean()):.2%}")
+        if len(prompts) > 1 or best_name != prompt:
+            _log(f"{tag} SAM3 提示 \"{prompt}\""
+                 + (f"（改用同义词 \"{best_name}\"）" if best_name != prompt else "")
+                 + f" 覆盖 {float((part > 0.5).float().mean()):.2%}")
     return acc
 
 
@@ -899,6 +1014,31 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
              f"（上限 {int(cfg['max_video_tokens'])}，超预算块已沿长边二分切开，重叠 {int(cfg.get('window_split_overlap', 16))}）")
 
     # ⑥ 拆掉跳步缓存补丁 + 挂 RefVSR LoRA（都只改 clone，不污染本体）
+    # v2.297 显存卫生：SAM3 跟踪用的整段像素帧（243 帧 1088p float32 ≈ 6.1GB）与
+    # 逐帧掩膜（≈2GB）到这里已经用完了，必须显式释放再进窗口采样 —— 真机
+    # （2026-12-28 03:05）保留它们时，24GB 卡上权重被换出，单个窗口的一步从
+    # 40s 退化到 74 分钟（同一窗口 token 数完全一样，说明不是算力问题）。
+    try:
+        del frames
+        del frame_masks
+    except Exception:
+        pass
+    try:
+        import gc as _gc
+        import comfy.model_management as _mm2
+
+        _gc.collect()
+        _mm2.soft_empty_cache()
+    except Exception:
+        pass
+    try:
+        import comfy.model_management as _mm3
+
+        _free_b = _mm3.get_free_memory()
+        _log(f"{tag} 进窗口前显存: free={float(_free_b) / 1024 ** 3:.2f}GB（已释放跟踪像素）")
+    except Exception:
+        pass
+
     try:
         model_fix = model.clone()
     except Exception:
@@ -927,6 +1067,12 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
              f"掩膜占整幅 {ratio:.1%}, σ={'/'.join(f'{v:g}' for v in cfg['sigmas'])}, "
              f"sampler={cfg['sampler']}, LoRA={lora_note or 'off'}, 贴回=latent混合"
              + (f", {cache_note}" if cache_note else ""))
+        try:
+            import comfy.model_management as _mmw
+
+            _mmw.soft_empty_cache()   # v2.297: 窗口之间回收上一块的 activation 峰值
+        except Exception:
+            pass
         try:
             fixed = _sample_region(
                 model_fix, conditioning, sub_samples, None,
@@ -1007,3 +1153,131 @@ def summary_text(report):
             f"LoRA={report.get('lora') or 'off'} "
             f"贴回={report.get('blend') or 'legacy'}"
             + (f" 细节std={_std[0]:g}→{_std[1]:g}" if len(_std) == 2 else ""))
+
+
+# ------------------------------------------------- v2.296 整帧像素域终清
+def _run_cfg_from_extender():
+    """取本档当前生效口径（extender 在分派档位时写入 `_FF_REFVSR_FIX_CFG`）。
+
+    终清发生在同一轮渲染的导出写帧阶段，此时该全局仍指向本档口径；
+    不是本档（或别的档位刚跑完）时返回 None，直接跳过。
+    """
+    for name, mod in list(sys.modules.items()):
+        if name.endswith(".extender") and hasattr(mod, "_FF_REFVSR_FIX_CFG"):
+            cfg = getattr(mod, "_FF_REFVSR_FIX_CFG", None)
+            if isinstance(cfg, dict):
+                return cfg
+    return None
+
+
+def _polish_model():
+    """按链挑一个本机存在的超分模型并加载（只加载一次）。失败返回 (None, None)。"""
+    if _POLISH_STATE["model"] is not None:
+        return _POLISH_STATE["model"], _POLISH_STATE["name"]
+    if _POLISH_STATE["miss"]:
+        return None, None
+    name, path = _match_filename("upscale_models", POLISH_MODEL_CHAIN)
+    if not name:
+        _POLISH_STATE["miss"] = True
+        _log("整帧终清：upscale_models 里没有可用超分模型，跳过终清（成片仍按原样导出）")
+        return None, None
+    try:
+        from comfy_extras.nodes_upscale_model import UpscaleModelLoader
+
+        mdl = UpscaleModelLoader().load_model(name)[0]
+    except Exception as exc:  # noqa: BLE001
+        _POLISH_STATE["miss"] = True
+        _log(f"整帧终清：加载超分模型 {name} 失败，跳过终清（{exc}）")
+        return None, None
+    _POLISH_STATE["model"] = mdl
+    _POLISH_STATE["name"] = name
+    _log(f"整帧终清：超分模型 {name} 加载完成")
+    return mdl, name
+
+
+def _polish_batch(mdl, part, strength):
+    """对一批帧做 4x 过采样 → area 降采样 → 与原帧混合，返回同形状 float 帧。"""
+    import torch
+    import comfy.utils
+    from comfy_extras.nodes_upscale_model import ImageUpscaleWithModel
+
+    upscale = ImageUpscaleWithModel()
+    base = part.detach().float().clamp(0.0, 1.0)
+    h, w = int(base.shape[1]), int(base.shape[2])
+    outs = []
+    for f in range(int(base.shape[0])):
+        img = base[f:f + 1]
+        up = upscale.upscale(mdl, img)          # 末维通道的 float 帧，活动在 GPU
+        if not torch.is_tensor(up):
+            up = up[0]                          # NodeOutput
+        up = comfy.utils.common_upscale(
+            up.movedim(-1, 1), w, h, "area", "disabled"
+        ).movedim(1, -1)
+        if strength >= 0.999:
+            outs.append(up.clamp(0.0, 1.0))
+        else:
+            outs.append((img + (up - img) * float(strength)).clamp(0.0, 1.0))
+        del up
+    if not outs:
+        return base
+    return torch.cat(outs, dim=0)
+
+
+def polish_enabled():
+    """终清是否对本轮生效：档61 在跑 + 开关打开 + 本机有模型。"""
+    cfg = _run_cfg_from_extender()
+    if not cfg:
+        return False
+    if not int(cfg.get("polish_enable", DEFAULTS["polish_enable"])):
+        return False
+    return True
+
+
+def maybe_polish_frames(images):
+    """导出写帧前的整帧终清入口（不是档61 / 关掉 / 缺模型时原样返回）。
+
+    入参可以是 [T,H,W,3] float(0~1) 或 uint8；返回同形状、同 dtype 的帧。
+    逐批处理，峰值显存按 `polish_chunk` 控制；任何异常都退回原始帧，绝不
+    因为后处理把整次渲染搞挂。
+    """
+    import torch
+
+    if images is None:
+        return images
+    if not polish_enabled():
+        return images
+    cfg = _run_cfg_from_extender() or dict(DEFAULTS)
+    mdl, name = _polish_model()
+    if mdl is None:
+        return images
+    was_u8 = images.dtype == torch.uint8
+    src = images
+    if was_u8:
+        src = images.float().div_(255.0)
+    if src.dim() != 4:
+        return images
+    n = int(src.shape[0])
+    chunk = max(1, int(cfg.get("polish_chunk", DEFAULTS["polish_chunk"])))
+    strength = float(cfg.get("polish_strength", DEFAULTS["polish_strength"]))
+    out = []
+    first = True
+    for i in range(0, n, chunk):
+        part = src[i:i + chunk]
+        try:
+            done = _polish_batch(mdl, part, strength)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"整帧终清在第 {i} 帧处失败，改用原始帧继续（{exc}）")
+            return images
+        out.append(done)
+        if first:
+            _log(
+                f"v2.296 整帧终清：模型={name} 4x 过采样→area 回 "
+                f"{int(src.shape[2])}x{int(src.shape[1])}，强度={strength:.2f}，帧数={n}"
+            )
+            first = False
+        del part
+    out = torch.cat(out, dim=0)
+    _POLISH_LOG["frames"] += n
+    if was_u8:
+        out = out.mul(255.0).add_(0.5).clamp_(0, 255).to(torch.uint8)
+    return out

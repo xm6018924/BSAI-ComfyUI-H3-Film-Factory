@@ -9,7 +9,8 @@
    （4K 插件改名/重构后能立刻发现，而不是等到出片时 AttributeError）。
 3. `_FF_U4K_PARAM_KEYS`（u4k_engine_params 允许的键）⊆ 4K 节点 INPUT_TYPES 的参数名，
    并列出「4K 有、我们没接」的键（长尾参数缺口一眼可见）。
-4. 后端 `upscale_engine` 枚举 = 17 项，且前端 web/extender.js 的 OPTIONS 白名单与之一致
+4. 后端 `upscale_engine` 枚举 = legacy 4 + 引擎集（v14.405 起含 Winky 两档），
+   且前端 web/extender.js 的 OPTIONS 白名单与之一致
    （白名单缺值 -> 载入含该值的工作流会被静默改写）。
 5. DLSS5 运行所需四件套是否就位（models/DLSS5/）。
 

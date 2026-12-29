@@ -1,4 +1,240 @@
+## v14.473 开放：RefVSR 局部修复单窗 token 预算与窗数上限 env（v2.302）
+
+**需求（2026-12-28/29）**：24GB 卡上档61 的掩膜区有 35% 左右，默认 `max_windows=6`
+会把超预算的块直接跳过 —— 日志只有一行「本次不修这些块」，成片那几块就只放大不重绘。
+
+**做法（只开环境变量口，不改任何默认值）**：
+- `BSAI_REFVSR_FIX_MAX_TOKENS`：单窗 token 上限，默认沿用 cfg 的 210000。实测压到
+  `105000` 后每窗步时回到分钟级，不再出现「首步 2406s」的分配器抖动。
+- `BSAI_REFVSR_FIX_MAX_WINDOWS`：窗数上限，默认 6；放到 `16`/`24` 才能覆盖整段。
+- 两者都只影响"修哪些窗"，不改 σ / LoRA / 贴回方式 / 整帧终清强度。
+
+**实测（960×544 一采 + 2× 二采 1920×1088，243 帧）**：
+`MAX_TOKENS=105000 / MAX_WINDOWS=16` 时掩膜 35.4% 全部 16 窗重绘完成
+（`局部细节修复完成: ... 1403136tokens 窗口16/16`）。
+
+**已知限制（同一轮实测得出，别踩）**：把一采 `ResolutionSelector` 从 0.5MP 提到
+0.8MP（1216×672）后，二采产出 2432×1344，导出与整帧终清都未适配该尺寸，成片整幅
+lap 掉到 28（糊）。当前只支持 **0.5MP 一采 → 2× 二采 → 1920×1088** 这条链路，
+抬分辨率要另补导出前的 area 降采样。
+
+## v14.472 修：参考生视频五官不跟参考图 —— 身份参考板改单槽紧裁（v2.298–v2.301）
+
+**现象**：@图1 是 4 视图设定拼版（2014×1088，左胸像 + 4 具全身）。ref2v 把整张拼版
+塞进单图片槽时，H3 只学到大轮廓（黑马尾/耳饰/衣服对得上），五官一律套自己的默认脸
+—— 实测身份余弦只有 0.424，用户判「完全是两个人」。
+
+**做法**：
+- 新增 `_id_panel_v298(parts, target_h=896)`：按「与底色差异」把主体紧裁后，用
+  「胸像(脸) + 正面全身立绘」拼成**一张** 896×896 单槽参考板，去掉设定板大片白棚留白
+  （留白会让模型把"白底证件照"当构图）。日志：
+  `v2.299 身份参考板: 胸像头肩(紧裁) 517x652 + 正面全身(紧裁) 250x1088 -> 单槽 896x896`。
+- 新增 `BSAI_H3_REF_ID_PANEL_MODE=panel|bust|face`（默认 panel）与
+  `BSAI_H3_REF_ID_PANEL_ASPECT`；`bust` 为纯胸像回退位，给"拼板仍不跟脸"时用。
+- v2.300：没有 preview MP4 blob 可复用时（旧缓存 / 编码失败），成片改走 VAE 解码，
+  修掉旧代码引用未在本作用域导入的 `_pb` 导致的崩溃。
+
+**实测**：同提示词同 seed，身份余弦 0.424（旧档61母版）→ 0.617（一采 960×544）
+/ 0.568（档61 全流程）。**但参考板只是必要不充分**：五官文字口径仍必须写进每段
+clip 正文，否则模型只对齐发型服装（详见 docs 备忘「分镜格式升级必改两处」同目录的记忆文档）。
+
+## v14.471 能力：4K 放大引擎新增 WinkyUpscaler 2 两档（像素域 4x，6.2 MB / 39 MB）
+
+**需求（2026-12-28，B 站 BV1BA1ZzxEcW《6MB 就能跑 4 倍超分？WinkyUpscaler 2》）**：
+把这款开源像素域 4x 超分接到电影工厂的 4K 放大引擎里，和 BSAI 全家桶共用同一份实现。
+
+**做法（只加档，不动任何既有配方）**：
+- 引擎本体在独立插件 `BSAI-ComfyUI-WinkyUpscaler`（`winky_core.py` 唯一源），电影工厂
+  只按路径 import 后调用，不复制网络结构。
+- `extender.py` 的 `_FF_U4K_ENGINE_LABELS` 追加 `winky_fast` / `winky_detailed`
+  （16 项）；`_ff_u4k_call_engine` 增加分支调用 `mod._winky_upscale(...)`，
+  透传 `variant / tile_size / tile_pad / use_fp16`。
+- 后端 `upscale_engine` 枚举**末尾**追加两个值（legacy 4 项仍在前，旧工作流不受影响），
+  `web/extender.js` 的 `upscale_engine` 前端白名单同步追加，tooltip 同步说明。
+- **刻意不放进** `_FF_U4K_SELF_TEMPORAL`：Winky 是像素域引擎，时域 pass 仍然要跑
+  （不像扩散引擎那样自动归零 `temporal_strength`）。
+- `tools/check_u4k_engine_parity.py` docstring 同步，自检输出 `=== u4k parity OK ===`
+  （只剩既有 kand_/recav_/steppe_ 长尾参数告警）。
+
+**实测（RTX 5090 Laptop, fp16）**：960×540→3840×2160 全帧 Fast 0.10 s/帧、
+Detailed 0.25 s/帧；1920×1080→7680×4320 全帧 0.67 / 4.11 s/帧（tile512 1.41 / 2.68 s/帧）；
+显存峰值 0.28–4.16 GB。2 帧 + `temporal_strength=0.2` 时域 pass 正常生效。
+
+**回退**：把 `upscale_engine` 换成任意旧档即可；两条枚举值位于末尾，删掉不影响其余档位。
+
+## v14.470 能力：BSAI liveVAE-H3 全局 VAE 开关（一个开关接管全部 60+ 条管线）
+
+**需求（2026-12-28，B 站 BV1ihSJz4EQQ）**：给电影工厂加一个"流式外挂"开关
+`livevae_h3_enable`，默认**关**。开 → 全部渲染管线统一走 LiveVAE-H3 编解码；关 → 与
+历史版本逐字节一致。
+
+**做法（只换编解码这一层，不碰任何配方）**：插件里 `vae.decode/encode` 共十余处调用点
+（`extender.py:2920`、`motion_context_disk.py` 2099/3702/4500/4540/4588/4625/6023、
+`bsai_h3_3dlatent_upscale.py`、`bsai_h3_refvsr_fix.py`）**全部走实例方法**，所以接管
+`vae.decode/encode` 天然覆盖所有管线，不需要在 60 多条配方里各插一处分支。
+
+- 新增 `bsai_livevae_vendor/`（纯 PyTorch 移植：自写因果窗口注意力 + LSE 精确合并，
+  去 natten/triton 依赖，Windows + torch 2.11/sm_120 可用）与 `bsai_h3_livevae.py`
+  （权重定位 / `decode` 逐 latent 流式 / `encode` / `attach` / `detach` /
+  `release_for_sampling` / 显存护栏）。
+- `INPUT_TYPES` optional **最末尾**追加 `livevae_h3_enable`（BOOLEAN，default False），
+  零 widget 位移，旧工作流缺键即默认关。
+- `extend()` 拿到 `vae` 后 attach；**关闭时显式 detach**（ComfyUI 会缓存 VAE 实例，
+  否则"关掉开关还走 LiveVAE"）。
+- `_release_vae` 里连带把 LiveVAE 权重挪回 CPU，给二采腾显存。
+- 前端：`liveVAE` 快捷按钮（`QUICK_DEFS` + TOOLTIPS + flow 色系），一键开/关。
+
+**三处硬边界**：
+1. 双采 2K（HyperVAE 2x）档**不接管** —— 它的 decode 是"12 通道打包 + pixel_shuffle 2x"，
+   接管会把 2K 档降回 1x，等于篡改画布。`attach()` 按类名拒收，2K 档打明账。
+2. 显存不足**不静默假死** —— 实测仅 2.4GB 余量时把 2.5GB decoder 塞进卡不报错，而是走
+   CUDA 系统内存回退，320x192 的小活儿几分钟不出结果。`_ensure_vram()` 先
+   `model_management.free_memory()` 再硬校验，不足直接抛错 → 回退原 VAE 并大声记录。
+3. 权重只放非系统盘：`G:\...\models\vae\LiveVAE\h3\{decoder,encoder}.safetensors`
+   （ModelScope 源，GitHub/HF 直连不通），经 junction 从 `ComfyUI\models\vae\LiveVAE\h3` 访问。
+
+**已验证（本地）**：`INPUT_TYPES` 注册位于 optional 最末、默认 False；模块惰性加载与权重
+定位正确（`decoder=decoder.safetensors encoder=有`）；attach→detach 语义与 HyperVAE 拒收
+全部通过；`check_quickbar_enum_sync.py` SYNC OK；decode 输出 comfy 口径 **(B,T,H,W,C)**、
+encode 输出 `(B,24,T,h,w)` 归一化 latent，与官方 `livevae/model.py` 逐段对齐（编码器
+`span < patch_size_t` 前置零帧、载体 token = 4 register + 1 zero、解码器 `patch_size_t-span`
+切片，均一致）。
+
+**待办**：开关 ON 的真机出片验收（写此条时 8182 端口仍有渲染在跑，未抢占 GPU）。
+
+## v2.297 性能：区域重绘前的显存卫生（跟踪像素不释放会把单步拖到 74 分钟）
+
+**现场（2026-12-28 03:05 真机 clip1 窗口4）**：同一个 205,632-token 窗口，窗口1–3
+每步 40–350s，窗口4 的一步却跑 **2,232s（37 分钟）**，整窗 74 分钟；GPU 99% 利用率
+却只有 86W / 2,820MHz（显存带宽打满、算力空转），进程 CPU 时间以 ~2 核稳定增长
+—— 典型的权重被换出后逐层回搬。
+
+**根因**：`apply()` 里 SAM3 跟踪用的整段像素帧（243 帧 1088p float32 ≈ 6.1GB）与
+逐帧掩膜（≈2GB）在拆窗后仍被局部变量引用着，进窗口采样时 24GB 卡只剩 3.34GB 空闲，
+19.5GB 的 DiT 权重守不住驻留 → 每步都要从内存回搬。
+
+**做法**（只动显存生命周期，不动任何画质口径）：
+- 拆窗完成后 `del frames; del frame_masks` + `gc.collect()` + `model_management.soft_empty_cache()`；
+- 每个窗口开采样前再 `soft_empty_cache()` 一次；
+- 新增判读行 `clip1 进窗口前显存: free=…GB（已释放跟踪像素）`。
+
+**效果**：同一档同参数，窗口2 起单步回到 **22s**，4 个窗口 + 二采 9 块 + 终清 243 帧
+整轮 **~45 分钟**（此前同轮预计 3 小时以上）。
+
+## v2.296 画质：整帧像素域终清（4x 过采样 → area 回原尺寸），修补"掩膜外 65% 面积"
+
+**现场（2026-12-27 23:54 真机 E 轮成片 `h3_clip_2456_1_1798386867.mp4`）**：3 步曲线
+让被 SAM3 框住的 35% 面积（人物/产品）确实细了，但用户判定**整幅画面仍不够清晰**：
+"先不说需要精修的 @图2/@图3，就连最基本的整体画面，清晰度还是不够"。
+根因不是采样：其余 65% 面积（背景、墙面、灯、桌面、字幕底）只经过
+"544p 一采 → latent ×2 放大 → 2 步 denoise 0.45"，没有任何锐化通路。
+
+**做法**：导出写帧前（`motion_context_disk._write_image_frames` 入口，`_ff_polish_frames`）
+整幅做一次像素域终清：
+
+```
+frame(1920×1088) --4x SR--> 7680×4352 --area 降采样--> 1920×1088 --(强度 1.0 全用)--> 写帧
+```
+
+- 模型按链挑本机可用者：`realesr-general-x4v3.pth` → `4x_NMKD-Superscale-SP_178000_G.pth`
+  → `4x-UltraSharp.pth` → `RealESRGAN_x4plus/x2plus.pth`；一个都没有就**跳过并打印原因**，
+  不阻断导出（跨机可移植）。
+- 纯像素后处理：**不动面板采样参数、不动 latent 几何、不动画布朝向、不换底模**。
+- 只在档61（`_FF_REFVSR_FIX_CFG` 指向本档）时生效，其他档位完全不受影响。
+- 峰值显存由 `polish_chunk`（默认 2 帧/批）控制；失败自动退回原始帧，不会把渲染搞挂。
+
+**离线 A/B（终版 9s 帧，1920×1088）**
+
+| 处理 | 全帧 `lap_var` | 发区 `hf350` | 判读 |
+|---|---|---|---|
+| 未处理 | 0.01748 | 0.3578 | 发丝成片、拉链/耳饰/牙发虚 |
+| 4x-UltraSharp → area | 0.01247 | 0.3608 | 偏平滑塑料感 |
+| **realesr-general-x4v3 → area（出厂默认）** | 0.01523 | **0.4199** | 拉链齿、耳饰切面、牙缝成线，发丝有走向，平涂不颗粒 |
+| 4x_NMKD-Superscale → area | 0.01858 | 0.3836 | 最锐但发丝偏"脆"，作备选 |
+
+判读行：`v2.296 整帧终清：模型=… 4x 过采样→area 回 1088x1920，强度=1.00，帧数=243`。
+回退：`BSAI_REFVSR_FIX_POLISH=0`（或 `DEFAULTS["polish_enable"]=0`）；
+保守档 `BSAI_REFVSR_FIX_POLISH_STRENGTH=0.7`（与原始帧线性混合）。
+
+## v2.295 画质：低噪重绘曲线补结点（2 步 → 3 步），发丝/皮肤不再蜡质
+
+**现场（2026-12-27 22:40 真机 D2 轮，243 帧 1920×1088）**：解码与掩膜修对之后，
+人物确实被重绘了（person 29.13% + product 5.57% = 34.6%），但头顶仍是一片"糊块"、
+皮肤平涂无纹理 —— **不是 LoRA 没挂，是曲线太粗**：教程原值
+`0.5 → 0.324324369430542 → 0` 只有两步，末步从 σ0.324 一步踏到 0，
+euler 单前向在这种大跨步上等价于一次低通，细节被抹平。
+
+**做法**：起点/终点与 LoRA 强度**完全守教程**（σ0.5 起、0 收、euler、CFG 1.0、RefVSR 1.00），
+只在两端之间补一个结点：`sigmas = (0.5, 0.34, 0.16, 0.0)` → 3 步。
+**代价**：单窗口耗时 +35%（4 窗 9 分钟 → 12 分钟量级）。
+
+**A/B 实测量化（同档同参数，只改曲线；D2=2 步 / E=3 步）**
+
+| 指标（8s 帧） | 2 步 | 3 步 |
+|---|---|---|
+| 全帧 `lap_var` | 179.2 | **189.2** |
+| 发区 `hf350` | 0.3168 | **0.3258** |
+| 帧间差中位（0–255） | 6.02 | 6.45（无 >8×MAD 尖峰，4 窗之间无接缝） |
+| 平涂区 | 无颗粒 | 无颗粒 |
+
+画面判读：3 步版发丝出现分组、分缝与单根走向，睫毛/耳饰边缘成线；2 步版仍是整块暗面。
+
+**判读行**：`clip1 区域重绘 窗口i/4: … σ=0.5/0.34/0.16/0 …`。
+**回退**：`BSAI_REFVSR_FIX_SIGMAS=0.5,0.324324369430542,0.0`（或直接改 `DEFAULTS["sigmas"]`）。
+
+## v2.294 修复：H3 VideoVAE 解码布局认错帧轴 —— 掩膜/跟踪一直是错的
+
+**现场（2026-12-27 21:00 真机 clip1 日志）**：
+
+```
+[H3 RefVSR-FIX] [decode] vae.decode -> (1, 243, 1088, 1920, 3)（latent (1, 24, 72, 68, 120)）
+[H3 RefVSR-FIX] clip1 SAM3 跟踪：243 帧 @ 720x416（原帧 (243, 1920, 3, 3)…）
+[H3 RefVSR-FIX] clip1 SAM3 提示 "person" 覆盖 0.00%
+[H3 RefVSR-FIX] clip1 掩膜占整幅 16.2% / 21.8% / 23.3% / 27.3% / 37.4%（每轮乱跳）
+```
+
+**根因**：H3 VideoVAE 返回的是 **[B, T, H, W, C]**（通道在后），旧 `_decode_video_frames`
+按 ComfyUI 惯例认 `[B, C, T, H, W]`，于是把 `T=243` 当成通道数、用 `out[:, :3]` 截出 3 轴，
+再 permute 得到 **(243, 1920, 3, 3)** —— 一串 3 像素宽的竖条。SAM3 一直在竖条上跟踪，
+所谓的"区域重绘"全部发生在错误几何上（提示覆盖 0%、掩膜比例乱跳就是证据）。
+
+**做法**
+1. `_decode_video_frames` 重写：5D 时**先认末维**（末维 ∈ {1,3} → 通道在后 `[B,T,H,W,C]`），
+   展开成 `[B*T, H, W, C]`；否则退回 `[B,C,T,H,W]`（`movedim(1,-1)`）；4D 按末维判断是否需要换轴；
+   末维 >3 才截前 3，==1 复制成 3。
+2. `_resize_for_track` 布局自适应：末维为 1/3 视为通道在后，统一输出 `[T,H,W,C]` 再喂 SAM3。
+3. `_track_masks` 加形状日志 + 同义词兜底（`_PROMPT_SYNONYMS`：person→human/woman/man/people、
+   product→bottle/package/item、face→head/skin/person …）；单提示覆盖 <5% 自动换词取最大者，
+   日志打印 `提示 "x"（改用同义词 "y"） 覆盖 z%`。
+
+**判读**：修复后真机日志为
+`[decode] vae.decode -> (1, 243, 1088, 1920, 3)` → `原帧 (243, 1088, 1920, 3)，跟踪张量 (243, 416, 720, 3)`
+→ `提示 "product"（改用同义词 "item"） 覆盖 5.57%` → `提示 "person" 覆盖 29.13%` → `拆窗 4 块 / 掩膜占整幅 34.6%`。
+**掩膜比例应稳定在 ~30–40%（人物 + 产品并集）且逐轮可重复**；若又出现 0.00% 或 >50% 乱跳，先查这一层。
+
+## v2.293 更正：分块二采关「按步预测缓存」的最终做法（v2.289/v2.290/v2.291 全部作废）
+
+**四轮真机取证（同一段 clip1，逐版替换只改这一处）**
+
+| 版本 | 做法 | 真机结果 |
+|---|---|---|
+| v2.289 | 摘 `patches_replace["dit"]`（含 LiteCa 50 块 patch） | LiteCa forward hook 失配 → GPU 非法访问 → 驱动 TDR，`process exited with code 4294967295`、无 Python 栈 |
+| v2.290 | 只摘"纯包装层" `m.wrappers` + 弹 `transformer_options["forecast_cache"]` | `Refine 双采失败: 'forecast_cache'`（KeyError：holder 没了，包装器还在） |
+| v2.291 | 把字典里的 holder 换成浅拷贝 | 分块代理内部仍拿到**原对象** → `nodes_easycache.py:674 observe → dx = x2 - x1` 形状 22 vs 20（首步 dummy 68×120 预热块与真实块形状不同） |
+| v2.293 | **clone + 新 dicts**，同时清 holder 键与 `m.wrappers` 同名包装器，并补类级 `ForecastCacheHolder.observe/is_full_step/is_fresh` 兜底 | 二采首次跑通：`v2.291 … 已置为整步: 类级关预测(1 类), state:forecast_cache, wrap:outer_sample/predict_noise/diffusion_model:forecast_cache` → 9 块各 19–23s → `v14.418 二采成品 latent 自检: std≈0.96` |
+
+**要点（别再重走前三条路）**
+- 不接受"只摘一半"：holder 键与同名 wrapper 必须**成对**清；位置是 `ModelPatcher.wrappers`
+  （`wtype → {key: wrapper}`），不是 `transformer_options["wrappers"]`（后者是运行时拼出来的）。
+- `patches_replace["dit"]` **一律不碰**——LiteCa 是靠 block patch + forward hook 成对存在的，单摘会崩卡。
+- 兜底 `_patch_forecast_class_291()` 保留：分块代理会在内部另建 model_options。
+- `restore_step_caches_291()` 在 `finally` 里恢复，保证后续 clip 恢复加速；
+  同 `finally` 里的 `_r_restore_tiles()` 块必须一起保留（v2.290 正则替换曾误删过）。
+
 ## v2.289 补丁：分块二采与「按步预测缓存」互斥 —— 二采不再整段失败回退成软片
+
+> **已被 v2.293 取代**：本节描述的"摘 `patches_replace["dit"]`"方案在真机上会让驱动 TDR
+> （`process exited with code 4294967295`），**不要照着本节实现**；现行做法见上一条 v2.293。
 
 **现场（2026-12-27 17:45 真机 clip1）**：分块二采 9 块**全部正常跑完**
 （`tile 9/9 用时 31.2s tokens≈97920`、`收尾 free=2.3GB`），

@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -2098,6 +2099,29 @@ def _vae_decode_edge_pad(vae, v, pad_rows=8):
     return vae.decode(v)
 
 
+def _ff_polish_frames(images):
+    """v2.296: 导出入口前的整帧像素域终清（只有档61 本地修复在跑时才真正生效）。
+
+    实现放在 bsai_h3_refvsr_fix.maybe_polish_frames（4x 过采样→area 降采样），
+    这里只负责安全取用：拿不到模块/抛异常都退回原始帧。
+    """
+    if images is None:
+        return images
+    mod = sys.modules.get("bsai_h3_refvsr_fix")
+    if mod is None:
+        for _n, _m in list(sys.modules.items()):
+            if _n.endswith("bsai_h3_refvsr_fix") or _n.endswith("bsai_h3_refvsr_fix.py"):
+                mod = _m
+                break
+    if mod is None or not hasattr(mod, "maybe_polish_frames"):
+        return images
+    try:
+        return mod.maybe_polish_frames(images)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[H3 Final Decode] 整帧终清跳过（{exc}）", flush=True)
+        return images
+
+
 def _write_image_frames(proc, images, batch_frames=64, despeckle=True):
     """v1.69: batch 8->64——362 帧 1080p raw 传输 2.2GB, 大 batch 减少 Python
     循环/pipe 小写次数, 缓解 CPU/内存压力下的编码瓶颈(实测 132s -> 预期 ~50s).
@@ -2108,6 +2132,10 @@ def _write_image_frames(proc, images, batch_frames=64, despeckle=True):
     跳过重复层。其余 final-decode 路径输入是 VAE 直出 float, 仍需去彩点, 保持默认 True。"""
     if proc.stdin is None:
         raise RuntimeError("Disk Final Decode: ffmpeg stdin is closed.")
+    # v2.300: 整帧终清不再挂在写帧口上 —— 这条管道可能跑在后台编码线程里，
+    # 在非主线程调 CUDA 采样会在长时间作业中把进程挂死(实测 10:36 起 export
+    # 卡在 polish 内 15 分钟无进展, CPU 停表)。终清改由解码产出端(_decode_
+    # single_clip_to_blob / _decode_clip_to_av)在主线程做一次。
     n = int(images.shape[0])
     # v14.190: 去彩点(色度去斑) 按 16 帧分块, 限制临时张量峰值(1080p/块约 1.4GB)
     _dp = 16
@@ -3703,6 +3731,10 @@ def _decode_single_clip_to_blob(
         print(f"[H3 Extender] v2.232 clip={i + 1} 成片截尾: {int(video.shape[0])} -> {out_frames} 帧 "
               f"(丢弃 {int(video.shape[0]) - out_frames} 帧网格补齐帧)")
         video = video[:out_frames]
+
+    # v2.300: 整帧终清在解码产出端做一次（主线程，编码前），写帧口不再重复调用。
+    # 这样 preview blob 与最终成片吃到的是同一份已终清像素，且 uint8 快路径不被打断。
+    video = _ff_polish_frames(video)
 
     # Decode audio
     print(f"[H3 Extender]   step 3: decoding audio (audio_vae={type(audio_vae).__name__ if audio_vae else 'None'})...")

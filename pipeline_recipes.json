@@ -493,6 +493,32 @@
    "steps": 6
   }
  },
+ "off (storyboard)": {
+  "denoise": 1.0,
+  "refine_denoise": 0.45,
+  "refine_enable": true,
+  "refine_steps": 2,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "beta",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": false,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.45,
+   "refine_enable": true,
+   "refine_steps": 2,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "beta",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
  "pi-H3 1.5 4-step (adapter, standard VAE)": {
   "denoise": 1.0,
   "refine_denoise": 0.25,
