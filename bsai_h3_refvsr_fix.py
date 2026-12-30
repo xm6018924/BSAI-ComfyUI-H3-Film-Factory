@@ -168,6 +168,14 @@ DEFAULTS = {
     "hd_resample_enable": 1,
     # 高密度画布倍率（1.5 = 每边 ×1.5，窗口面积 ×2.25；latent 上执行，不动成片尺寸）。
     "hd_scale": 1.5,
+    # v2.317 自适应画布：教程 Arbor_H3RegionRedraw 的口径不是"固定 ×1.5"，而是把主体的
+    # 裁剪升到它自己的 **refine_size 画布**（短边 448~512 px）再低噪重绘 —— 即主体越小、
+    # 放大倍率越高。窗口短边已达（或超过）目标像素时不再放大。
+    # 0 = 关闭自适应，退回固定 hd_scale。
+    "hd_target_px": 512,
+    # 自适应倍率的上下限（防止极小窗口暴放大、也防止大窗口白跑）。
+    "hd_scale_min": 1.2,
+    "hd_scale_max": 3.0,
     # 高密度采样曲线：教程 Tiled Refine 是"低噪再采样"，起点比区域重绘的 0.5 略低，
     # 保留结构、只补细节密度。
     "hd_sigmas": (0.45, 0.24, 0.0),
@@ -1011,6 +1019,28 @@ def _latent_resize(video, hh, ww):
     return out.reshape(b, t, c, int(hh), int(ww)).permute(0, 2, 1, 3, 4).contiguous()
 
 
+def _hd_scale_for(short_cells, cfg):
+    """v2.317: 算出窗口的 HD 画布倍率。
+
+    教程 Arbor_H3RegionRedraw 是"把区域裁剪升到 refine_size 画布再重绘"，
+    倍率随主体大小自适应（主体越小、倍率越大），而不是固定 ×1.5。
+    `short_cells` = 窗口 latent 短边的格数（1 格 = 16 px）。
+    """
+    base = float(cfg.get("hd_scale", DEFAULTS["hd_scale"]) or 1.0)
+    target = float(cfg.get("hd_target_px", DEFAULTS["hd_target_px"]) or 0)
+    lo = float(cfg.get("hd_scale_min", DEFAULTS["hd_scale_min"]))
+    hi = float(cfg.get("hd_scale_max", DEFAULTS["hd_scale_max"]))
+    scale = base
+    if target > 0 and short_cells > 0:
+        scale = max(scale, target / (float(short_cells) * 16.0))
+    # v2.317b: 下限必须真的生效 —— 真机 2026-12-30 10:41 档62 首跑的窗口短边已是
+    # 672px（> 目标 512px），`max(base, target/short)` 得出 0.76 → 倍率退回 1.0 →
+    # "HD 未启用"、又走回原位重绘（v2.316 老行为）。教程的 RegionRedraw 是"把区域
+    # 升到它自己的画布再重绘"，即**总是**做像素域超采样，所以这里强制 scale ≥ lo。
+    scale = max(scale, lo)
+    return max(1.0, min(scale, hi))
+
+
 def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested, cfg, seed):
     """教程口径「高密度画布再采样」：窗口 latent 升到 hd_scale 画布 → 低噪再采样 → 落回原网格。
 
@@ -1023,7 +1053,7 @@ def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested,
     """
     import torch
 
-    hd_scale = float(cfg.get("hd_scale", DEFAULTS["hd_scale"]))
+    hd_scale = float(_hd_scale_for(min(int(sub_video.shape[3]), int(sub_video.shape[4])), cfg))
     hh, ww = int(sub_video.shape[3]), int(sub_video.shape[4])
     hd_h = max(2, int(round(hh * hd_scale)))
     hd_w = max(2, int(round(ww * hd_scale)))
@@ -1044,7 +1074,9 @@ def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested,
         spans = [(s, min(t_total, s + t_slice)) for s in starts]
         spans = [sp for sp in spans if sp[1] - sp[0] >= 2]
     _log(f"高密度再采样切片：t={t_total} → {len(spans)} 片 × ≤{t_slice} 帧"
-         f"（重叠 {ov}，画布 {hd_w}x{hd_h}）")
+         f"（重叠 {ov}，画布 {hd_w}x{hd_h}，倍率 ×{hd_scale:g}"
+         f"= 短边 {int(round(min(hh, ww) * 16 * hd_scale))}px / 目标 "
+         f"{int(float(cfg.get('hd_target_px', DEFAULTS['hd_target_px']) or 0))}px）")
 
     acc = torch.zeros_like(sub_video, dtype=torch.float32)
     wacc = torch.zeros((1, 1, t_total, 1, 1), device=sub_video.device, dtype=torch.float32)
@@ -1297,7 +1329,8 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
             pass
         # v2.310 教程口径：先试「高密度画布再采样」，失败/掉闸再退回原网格重绘。
         _hd_on = int(cfg.get("hd_resample_enable", DEFAULTS["hd_resample_enable"]))
-        _hd_scale = float(cfg.get("hd_scale", DEFAULTS["hd_scale"]))
+        # v2.317: 倍率按窗口短边自适应（目标短边 hd_target_px），与 _sample_region_hd 同口径。
+        _hd_scale = float(_hd_scale_for(min(ly1 - ly0, lx1 - lx0), cfg))
         _hd_tokens = sub_tokens * (_hd_scale ** 2)
         # v2.313: 预算闸按「单帧画布」判，不再按整窗判。
         # 真机 2026-12-29 21:20 四个窗口全是 42×68×72 = 205632，×2.25 = 462672，

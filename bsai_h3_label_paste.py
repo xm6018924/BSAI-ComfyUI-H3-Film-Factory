@@ -259,13 +259,26 @@ def _sharpen(img, amount):
 def _time_ref_plan(prompt_text, ref_files, refs):
     """从脚本里解析「N-M秒：…@图K…」→ [(t0,t1,refs下标)]；-1 表示该段不贴（纯人物/环境镜）。
 
-    这是贴片「贴哪张图」的唯一真源：脚本让模型用 @图K，贴片也贴 @图K 那张，
-    不靠猜。资产槽位即使和应用顺序不一致，两边也仍然一致。
+    v2.317 根治「产品卡与台词对调」：**名字优先**。
+    旧逻辑只按 @图K 的位置去取 `ref_files[k-1]`，一旦资产槽位顺序被改（前端把序反写回
+    `asset_order.json` 时就会发生），0–5s 就会拿到 5–10s 那张图 —— 真机 2026-12-30 01:13
+    档62 首跑正是如此（日志 `[(0.0,5.0,'精华霜.webp'),(5.0,10.0,'精华液.webp')]` 与脚本相反）。
+    现在先在该段时间轴文本里找**参考图文件名主干**（如「精华液」），命中即用那张；
+    找不到再回落到 @图K 位置映射。槽位顺序从此不再影响选图。
     """
     import re
     if not prompt_text or not ref_files:
         return None
     by_name = {os.path.basename(r["path"]): i for i, r in enumerate(refs)}
+    by_stem = {os.path.splitext(os.path.basename(r["path"]))[0]: i for i, r in enumerate(refs)}
+    # 文件名主干 → refs 下标（人物 4 视图那种非产品图也照样参与匹配，只是很少命中）
+    stems = []
+    for nm in ref_files:
+        base = os.path.basename(str(nm))
+        stem = os.path.splitext(base)[0]
+        idx = by_name.get(base, by_stem.get(stem))
+        if stem and idx is not None:
+            stems.append((stem, idx))
     segs = []
     pat = re.compile(r'(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*秒\s*[：:]')
     for m in pat.finditer(prompt_text):
@@ -273,6 +286,13 @@ def _time_ref_plan(prompt_text, ref_files, refs):
         line_end = prompt_text.find("\n", m.end())
         tail = prompt_text[m.end(): line_end if line_end > 0 else m.end() + 240]
         ri = -1
+        # ① 名字优先：段落文本里出现图名主干（取最长命中，避免「精华」这种短词打架）
+        hits = [(len(s), idx) for s, idx in stems if s and s in tail]
+        if hits:
+            ri = max(hits)[1]
+            segs.append((t0, t1, ri))
+            continue
+        # ② 回落：@图K 位置映射
         for k in [int(x) for x in re.findall(r'@图\s*(\d+)', tail)]:
             if 1 <= k <= len(ref_files):
                 nm = ref_files[k - 1]

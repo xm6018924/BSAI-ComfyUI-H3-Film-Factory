@@ -536,8 +536,10 @@ def main():
     check("v2.316: 二采 σ 递减曲线 0.62/0.44/0.26/0 且关掉高低噪切分标志",
           "[0.62, 0.44, 0.26, 0.0]" in _arb_slice
           and 'globals()["_FF_SPLIT_SIGMA_MODE"] = False' in _arb_slice)
-    check("v2.316: 关掉窗口内 CNN 4x 再采样(2K 细节交给真采样)",
-          '_rfx2_cfg["hd_resample_enable"] = 0' in _arb_slice)
+    check("v2.317: 产品区走「高密度画布再采样」(自适应短边 512px / σ0.6 起点 / 参考图随窗)",
+          '_rfx2_cfg["hd_resample_enable"] = 1' in _arb_slice
+          and '_rfx2_cfg["hd_target_px"] = 512' in _arb_slice
+          and '_rfx2_cfg["hd_sigmas"] = (0.6, 0.42, 0.24, 0.0)' in _arb_slice)
     check("v2.316: 复用档61 内核(产品区低噪重绘)且开工前校验权重",
           "_rfx2.preflight()" in _arb_slice
           and 'globals()["_FF_REFVSR_FIX_CFG"] = _rfx2._active_config()' in _arb_slice)

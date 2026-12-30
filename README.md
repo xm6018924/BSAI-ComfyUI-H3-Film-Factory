@@ -10,7 +10,7 @@
 
 ---
 
-| 📖 介绍 | 🏁 **里程碑 M1** | 🔥 **最新升级（v14.474→480）** | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
+| 📖 介绍 | 🏁 **里程碑 M1** | 🔥 **最新升级（v14.474→483）** | 🚀 渲染管道速查 | 🧩 节点 | ⚙️ 参数 | 🎬 透明视频 | 📝 更新说明 | 📦 安装 | 🎬 示例 |
 |---|---|---|---|---|---|---|---|---|---|
 | [插件介绍](#插件介绍--introduction) | **[Tela + 字幕上屏](./MILESTONES.md)** | **[本次升级与用法](#latest-upgrade)** | [渲染管道速查与画质/速度最佳设置](#渲染管道速查与画质速度最佳设置--render-pipeline-guide) | [节点清单](#节点清单--node-list) | [主节点参数](#主节点参数--main-node-parameters) | [透明视频管道](#透明视频渲染管道--transparent-video-pipeline-v14233) | **[👉 全部更新说明](./CHANGELOG.md)** | [安装](#安装--installation) | [工作流示例](#示例工作流--example-workflows) |
 
@@ -18,7 +18,7 @@
 
 <a id="latest-upgrade"></a>
 
-## 🔥 最新升级与使用说明（v14.474 → v14.480 ｜ 档61 v2.310–v2.315 · 档62 v2.316）/ What's New & How To Use (v14.474 → v14.480)
+## 🔥 最新升级与使用说明（v14.474 → v14.483 ｜ 档61 v2.310–v2.315 · 档62 v2.316–v2.319）/ What's New & How To Use (v14.474 → v14.483)
 
 > 本节是 2026-12-29 ~ 12-30 这批改动的**操作手册版**：多了什么 → 在哪点 → 吃什么权重 → 跑多久 → 日志哪一行才算真生效 → 不满意怎么回退。逐条根因与真机取证在 [CHANGELOG.md](./CHANGELOG.md)，里程碑叙事在 [MILESTONES.md](./MILESTONES.md) 的 M14 系列。
 > This is the operator's manual for the 12-29 ~ 12-30 batch: what changed → where to click → which weights it needs → how long it runs → which log line proves it really ran → how to roll back. Per-item root causes and on-machine evidence live in [CHANGELOG.md](./CHANGELOG.md); the narrative lives in MILESTONES.md (M14).
@@ -27,22 +27,24 @@
 
 | 版本 | 档位 | 这一版解决了什么 / What it fixed |
 |---|---|---|
-| **v14.479** | **档62 v2.316（新增）** | 补上教程 BV1kNS3zGEjq 的「另一半」：二采改成**空间 4 块 2K 真采样**（σ 递减 0.62/0.44/0.26），2K 细节由模型生成而不是插值放大。档61 一行未动 / New tier: the second pass itself now resamples on a 4-tile 2K grid (σ descend 0.62/0.44/0.26) instead of interpolating a 1MP latent |
+| **v14.483** | 档62 v2.318c | `@图K` 名字纠正不再碰人物槽位（只有「××瓶/霜/液/罐/膏」类图名参与纠偏），并新增**人物参考在场校验**日志——出片"不像参考图"时一眼看出链路断在哪 / Name-based `@图K` rebinding now only touches product images, plus a "person reference present?" log line |
+| **v14.482** | 档62 v2.317b/318b/319 | ① 高密度画布**真跑起来**（倍率下限生效，672px 窗口不再退回 1.0）；② 跟踪目标改为 `product`（人物区不再白烧）；③ `@图K` 名字纠正的上下文截止到下一个 `@图` 标记；④ 新增**分段时间锚定**纪律，治"两支瓶混在同一段" / HD canvas actually runs now; product-only tracking; context window capped; per-segment product anchoring rule |
+| **v14.481** | 档62 v2.317 | 产品区从 384px CNN 4x 插值改回教程 `Arbor_H3RegionRedraw` 口径：**升到自己的高密度画布（短边目标 512px，自适应倍率 1.2–3.0）σ 0.6 起点真重画**，参考图随 conditioning 进每个窗口。产品卡选图改**文件名优先**，资产槽位顺序不再影响 0–5s / 5–10s 的图 / Product region goes back to the tutorial's RegionRedraw path: upscale to its own canvas (512px short side, 1.2–3.0×) and redraw at σ0.6; product card picks by file name |
+| v14.480 | 快捷条 | `upscale_engine` 补上 Winky 两档（后端枚举 v14.473 早有、前端 `cycle` 漏写 → 快捷条选不到；两个自检脚本报 DESYNC，已转绿）/ The quick bar now exposes `winky_fast` / `winky_detailed` (backend enum existed since v14.473, the front-end cycle list was missing them) |
+| v14.479 | **档62 v2.316（新增）** | 补上教程 BV1kNS3zGEjq 的「另一半」：二采改成**空间 4 块 2K 真采样**（σ 递减 0.62/0.44/0.26），2K 细节由模型生成而不是插值放大。档61 一行未动 / New tier: the second pass itself now resamples on a 4-tile 2K grid (σ descend 0.62/0.44/0.26) instead of interpolating a 1MP latent |
 | v14.478 | 档61 v2.315 | 瓶与台词对调的真根因是 `input/bsai_assets/asset_order.json` 的槽位顺序；产品区改走**段首产品卡**；掩膜几何贴片默认关 / Root cause of the bottle/dialogue swap was the on-disk asset order; product legibility now comes from a per-segment **product card**; the mask paste is off by default |
 | v14.477 | 档61 v2.314 | 掩膜丢帧不再静默跳过，改整幅带死区高频回灌；掩膜闸提到 4x tile 之前；字幕根因定案（H3 会画引号里的台词）/ Empty-mask frames fall back to whole-frame high-frequency re-injection; mask gate moved ahead of the 4x tiling; subtitle root cause pinned |
 | v14.476 | 档61 v2.313 | 高密度再采样的预算闸改成按**单帧画布**判（原来按整窗判，永远过不了闸 → 功能等于不存在）/ HD resample budget gate is now judged per single-frame canvas, so the feature actually runs |
 | v14.475 | 档61 v2.312 | HD 再采样按**时间切片**升画布（片间重叠 4 帧梯形拼接）；产品 ROI 精修贴回改乘**主体掩膜**，不再把人脸当产品锐化 / HD resample upscales per time slice; ROI paste-back is multiplied by the subject mask |
 | v14.474 | 档61 v2.310–v2.311 | 窗口 latent 逐帧升到 1.5× 画布再低噪采样；产品框像素域精修从「整块 4x」改「分块 4x + 原片高频回灌」 / Windows are resampled on a 1.5× canvas; ROI polish switched from a single 4x block to tiled 4x plus original high-frequency re-injection |
-| v14.480 | 快捷条 | `upscale_engine` 补上 Winky 两档（后端枚举 v14.473 早有、前端 `cycle` 漏写 → 快捷条选不到；两个自检脚本报 DESYNC，已转绿）/ The quick bar now exposes `winky_fast` / `winky_detailed` (backend enum existed since v14.473, the front-end cycle list was missing them) |
 
-### 一、档62 新增：「Arbor 分块 2K 精修」/ New tier: Arbor Tiled 2K Refine (v14.479)
+### 一、档62 新增：「Arbor 分块 2K 精修」/ New tier: Arbor Tiled 2K Refine (v2.316 → v2.319)
 
 **它和档61 的分工（两档互不重复，别当成同一条路的 A/B）/ How it differs from 档61 (the two tiers never overlap)**
 
 - **档61 = TaoMate 局部修复**：采样配方**完全沿用你的面板**，增量只有段尾「高密度画布再采样 + SAM3 掩膜内低噪重绘 + 段首产品卡」。
-- **档62 = Arbor 分块 2K 精修**：二采是**自包含配方**（不吃面板的 2 步/0.45，也不吃速度预设）——强制空间 4 块、σ 递减 3 步、latent ×2.00，再叠同一个 SAM3 局部重绘与产品卡。
-
-档61 = local detail fix on top of **your** sampling recipe. 档62 = a self-contained second pass that **resamples the upscaled latent on a 4-tile 2K grid**, then adds the same region redraw and product card. Pick 档61 to keep your own first/second-pass settings; pick 档62 when the 2K detail itself must be sampled rather than upscaled.
+- **档62 = Arbor 分块 2K 精修**：二采是**自包含配方**（不吃面板的 2 步/0.45，也不吃速度预设）——强制空间 4 块、σ 递减 3 步、latent ×2.00；产品区再走**自己的高密度画布**（短边 512px、σ0.6 起点）真重画，不是 384px CNN 4x 插值。
+- 档61 = local detail fix on top of **your** sampling recipe. 档62 = a self-contained second pass that **resamples the upscaled latent on a 4-tile 2K grid**, then redraws the product region on its **own high-density canvas** (512px short side, σ0.6) instead of a 384px CNN 4x interpolation. Pick 档61 to keep your own first/second-pass settings; pick 档62 when the 2K detail itself must be sampled rather than upscaled.
 
 **怎么选 / How to select**：渲染管道下拉选 **「BSAI-Arbor分块2K精修 (4块空间二采+σ递减+局部重绘)」**（英文规范值 `BSAI-Arbor Tiled 2K Refine (4-tile spatial, sigma-descend, region redraw)`，快捷条标签 `Arbor Tiled 2K Refine (Tiled+Sig)`）。它是档位表的**末位（最新档）**。
 
@@ -55,21 +57,28 @@
 | 二采放大 / Refine upscale | latent **×2.00**，对齐 32px；音频锁定（`refine_audio_denoise=0`） |
 | 空间分块 / Spatial tiling | `tiled_refine=True`、`tile_count=4`、`tile_overlap=128`、`spatial_tile_enable=True`，内存档强制 `spatial`（global 与分块互斥） |
 | 高低噪切分 / Split-sigma | 关闭（`_FF_SPLIT_SIGMA_MODE=False`）：一采跑满整条曲线，二采是低噪续采而非半噪骨架 |
-| 产品区 / Product region | 复用档61 内核（SAM3 文本跟踪 → 掩膜内 σ 0.5/0.34/0.16/0 重绘 + `TaoMate-RefVSR LoRA 1.0`） |
-| 窗口内 CNN 4x / In-window CNN 4x | **关**（`hd_resample_enable=0`）：2K 细节交给真采样，不再叠插值锐化 |
-| 段首产品卡 / Product card | **开**（`label_card_enable=1`，1.3s 缓推到标签特写）；掩膜贴片 `label_paste_enable=0` |
+| 产品区跟踪 / Tracking | SAM3.1 文本跟踪；**档62 只跟 `product`**（`target_text="product"`）——真机首跑把提示设成 `product|person`，4 个窗口里一半是人物区，白烧约 20 分钟，且与档61 定位重复 |
+| 产品区画布 / Product canvas（v2.317） | **高密度画布再采样开**（`hd_resample_enable=1`）：窗口升到**短边目标 512px**（自适应倍率 **1.2~3.0**，`hd_scale_min` 强制生效，避免"窗口本来就 672px → 倍率算成 0.76 → 退回 1.0 → HD 等于没跑"的老坑）→ `hd_sigmas=0.6/0.42/0.24/0` 三步 euler → 按时间切片（重叠 4 帧）降噪 → 落回原网格、按掩膜羽化贴回；预算 `hd_max_tokens=320000`、结构闸 `hd_min_corr=0.45`；**参考图随 conditioning 进每个窗口**（Arbor：每块保留全部参考图） |
+| CNN 轻层 / CNN light layer | 只保留很轻一层（`roi_detail_back=0.15` / `roi_polish_strength=0.6` / `roi_unsharp=0.3`）：与采样重绘不打架，也不再出"平滑的锐" |
+| 段首产品卡 / Product card | **开**（`label_card_enable=1`，1.3s 缓推到标签特写）；**选图按文件名主干**（「精华液」→ 精华液.webp），槽位顺序不再决定对调；掩膜贴片 `label_paste_enable=0` |
 
-**成本 / Cost**：二采前向 ≈ 3 步 × 4 块 = **12 次/段**（档61 是 2 次/段）。243 帧单段预计 **10–20 分钟**量级——这是「一次出片就把它做对」换来的时间，赶时间请回档61 或普通双采档。
+**成本 / Cost**（真机 243 帧单段实测 + 预估）：一采 6 步约 3 分钟；二采 3 组 × 4 块 = **12 次分块前向约 18 分钟**（225K tokens/块，单块 30–155s）；产品区 VAE 解码 1088×1920×243 + SAM3 跟踪约 2.3 分钟，然后每个产品窗口按时间切片跑 1.5× 画布（约 5 片 × 3 步），**约 +11 分钟/窗口**。整片落在 **45–60 分钟**量级。赶时间请回档61 或普通双采档。
+On real footage (243 frames): first pass ≈3 min; the 12 tiled second-pass forwards ≈18 min; product region: decode + SAM3 tracking ≈2.3 min, then each product window runs sliced 1.5× HD sampling ≈+11 min. Total 45–60 min. Use 档61 when you need speed.
 
 **权重 / Weights**：只要 **SAM3.1 multiplex**（`models/checkpoints/sam3.1_multiplex_fp16.safetensors`）+ **TaoMate-RefVSR LoRA**（`models/loras/` 下任意子目录）。开工前校验不过会**直接报错**（不静默降级），报错里点明该放哪。
 
 **生效日志 / Proof in the log**：
 
 ```text
-[H3 Extender] v2.316 档=BSAI-Arbor分块2K精修: 二采 = 空间 4 块(overlap 128px) × σ 递减 3 步 0.62/0.44/0.26/0 (euler) × 2.00 放大(对齐 32px) + 产品区低噪重绘 σ 0.5/0.34/0.16/0 (LoRA 1.00) + 段首产品卡; 开工前校验: OK
+[H3 Extender] v2.317 档=BSAI-Arbor分块2K精修: 二采 = 空间 4 块(overlap 128px) × σ 递减 3 步 0.62/0.44/0.26/0 (euler) × 2.00 放大(对齐 32px) + 产品区**高密度画布再采样**(短边目标 512px, 倍率 ×1.2~×3, σ 0.6/0.42/0.24/0, 参考图随 conditioning 进窗, LoRA 1.00) + 段首产品卡; 一采沿用面板 6 步 euler/beta denoise=1.0; 开工前校验: OK
+[H3 RefVSR-FIX] 高密度再采样切片：t=243 → 5 片 × ≤64 帧（重叠 4，画布 1088x1920，倍率 ×1.5= 短边 1008px / 目标 512px）
+[H3 Extender] v2.318 @图2 按段文本点名「精华液」改绑到 @图3（槽位顺序不再决定产品对错）
+[H3 Extender] v2.318c 人物参考在场：<Picture 1> = 柳香如4视图1088.png
+[H3 Extender] v2.319 clip[0] 单段单产品锚定: 【分段时间锚定】本片按脚本分秒推进 … 0–5 秒画面里出现的是「精华液」这一支；5–10 秒是「精华霜」那一支…
+[H3 LabelPaste] v2.315 段首产品卡：62 帧按参考图整瓶铺入 …
 ```
 
-没有这一行 = 没进档（多半是下拉值没被识别 / 工作流存的是旧值）。
+没有第一行 = 没进档（多半是下拉值没被识别 / 工作流存的是旧值）；`人物参考在场` 若变成 `⚠️ v2.318c 人物参考没进本段`，别怀疑脸，先查脚本 `@图1` 与资产槽位。
 
 **没移植的部分（如实记录）/ Not ported**: 教程里的 `Arbor_H3AddGuide`（每 17 帧锚定引导帧，约 +24% token）。本档二采起点 σ0.62 的底图已经是一采放大后的 latent，构图与运动都在，引导帧在低噪续采里近乎冗余；真要吃它得先把整段 latent 解码一遍取锚帧（解码两次、显存与耗时翻倍）。已记 TODO。
 
@@ -92,35 +101,42 @@
 [H3 LabelPaste] v2.315 段首产品卡：62 帧按参考图整瓶铺入 ...
 ```
 
-### 三、两个必踩的坑（这次都是用真机片钉死的）/ Two traps proven on real footage
+### 三、必踩的坑（这次都是用真机片钉死的）/ Traps proven on real footage
 
-1. **资产槽顺序不在画布，在 `input/bsai_assets/asset_order.json`**。脚本写 `@图2 精华液 / @图3 精华霜`，而这份磁盘文件写的是 `[人物, 精华霜, 精华液]` 时，渲出来就是**瓶与台词对调**；工作流 JSON 里的 `widgets_values` 顺序是对的也没用，资产库按磁盘文件解。**排查"脚本不生效"第一件事：核对 `asset_order.json` 与 `chain_extender_<节点号>.json` 的 `assets`，不要先怀疑画布。**
+1. **资产槽顺序在 `input/bsai_assets/asset_order.json`，不在画布**。脚本写 `@图2 精华液 / @图3 精华霜`，而磁盘文件写的是 `[人物, 精华霜, 精华液]` 时，渲出来就是**瓶与台词对调**；工作流 JSON 里的 `widgets_values` 顺序是对的也没用。**v2.318 起加了兜底**：段落文本里点名「精华液/精华霜」，`@图K` 就按**图名改绑**（日志留证），产品卡也按**文件名主干**选图 —— 槽位错了不再直接毁片，但这行 `v2.318 @图K 按段文本点名…改绑` 出现就说明磁盘序还是错的，建议顺手改回。人物槽位（`@图1`）永不参与改绑。
 2. **工作流文件会被 UI 保存反写**。文件落盘后只要在画布里再点一次保存，画布状态就会把文件覆盖回旧值（真实案例：文件 21:43 落盘，21:52 被覆盖回旧资产顺序与旧脚本，21:53 排队渲的就是被覆盖的那份）。**加载文件后不要在 UI 里点保存；若保存过，先核对资产顺序再渲。**
 3. **引号里只放台词，任何指令必须出引号**。H3 会把引号里的文字**直接画成底部字幕**（实测"镜头稳定不晃"被烧成字幕），提示词里写"不要字幕"挡不住。要"原生音色 + 零字幕"只有一条路：先用现脚本跑一遍拿到模型自己生成的声音，再用这条音轨走 `lip_audio` + 去掉时间轴台词重渲一遍（多一遍一采时间）。
+4. **一个 clip 里两支产品轮流出现，会被模型混用**。脚本写「0-5s 是精华液 / 5-10s 是精华霜」，模型同时看到两支参考图，就会在 0-5s 里插精华霜的大特写。H3 CFG=1.0 没有负向分支，写"不要出现另一支"无效。**v2.319 起自动前置「分段时间锚定」纪律**（纯正向、只写哪一段出现哪一支、不带 `<Picture N>` 编号），触发条件是"同段 ≥2 个时间段且产品名互不相同"；单产品脚本不生成。
 
-Keep only dialogue inside quotes; any camera/quality instruction must sit outside them, otherwise H3 voices it **and** paints it as burned-in subtitles. For native timbre with zero subtitles the only route is the two-pass method: run once to capture the model's own audio, then re-render with that track on `lip_audio` and the timeline dialogue removed.
+Keep only dialogue inside quotes; any camera/quality instruction must sit outside them, otherwise H3 voices it **and** paints it as burned-in subtitles. For native timbre with zero subtitles the only route is the two-pass method: run once to capture the model's own audio, then re-render with that track on `lip_audio` and the timeline dialogue removed. When two products alternate inside one clip, name only the product of each segment (positive wording, no "do not show the other one") — v2.319 injects that rule automatically.
 
 ### 四、回退开关 / Rollback switches
 
 | 开关 / Switch | 默认 / Default | 作用 / Effect |
 |---|---|---|
-| `hd_resample_enable`（`BSAI_REFVSR_FIX_HD`） | `1` | `0` = 关掉档61 的高密度画布再采样，完全回到 v2.303 行为 |
+| `hd_resample_enable`（`BSAI_REFVSR_FIX_HD`） | `1` | `0` = 关掉高密度画布再采样（档61 / 档62 都退回原位重绘，等于 v2.303 / v2.316 老行为） |
+| `hd_scale` / `hd_target_px` | `1.5` / `512` | 固定倍率 / **自适应目标短边像素**（`0` = 关闭自适应，退回固定 `hd_scale`） |
+| `hd_scale_min` / `hd_scale_max` | `1.2` / `3.0` | 自适应倍率上下限；**下限强制生效**——档62 靠它避掉"窗口短边本来就 672px → 算出 0.76 倍 → 退回 1.0 → HD 等于没跑"的老坑 |
+| `hd_sigmas` | 档61 `0.45/0.24/0` · **档62 `0.6/0.42/0.24/0`** | 高密度再采样曲线：档61 是润色，档62 是真重画细节 |
 | `hd_slice_overlap` | `4` | 时间切片之间的重叠帧数，调小=更快、接缝更硬 |
-| `hd_max_tokens` | `260000` | 单帧升画布后的 tokens 预算，超了退回原位重绘 |
-| `roi_polish_enable` | `1` | `0` = 关掉产品 ROI 精修 |
-| `roi_tile_px` / `roi_detail_back` | `384` / `0.25` | 调到 ≥ 裁剪区边长即等价旧单块路径；`0` 去掉原片高频回灌 |
+| `hd_max_tokens` | 档61 `260000` · 档62 `320000` | 单帧升画布后的 tokens 预算，超了退回原位重绘 |
+| `hd_min_corr` | 档61 `0.55` · 档62 `0.45` | 结构相关性闸（掩膜内相关系数低于它就判"改了内容"→ 回落原位） |
+| `roi_polish_enable` | `1` | `0` = 关掉产品 ROI 精修（CNN 通路整条不跑） |
+| `roi_tile_px` / `roi_detail_back` | `384` / 档61 `0.25` · **档62 `0.15`** | 调到 ≥ 裁剪区边长即等价旧单块路径；`0` 去掉原片高频回灌 |
+| `roi_polish_strength` / `roi_unsharp` | **档62 `0.6` / `0.3`** | 档62 里 CNN 只当轻层（采样重绘接管产品区，避免"平滑的锐"打架） |
 | `roi_empty_mask_thr` / `_usm` | `0.02` / `0.45` | 掩膜丢帧的整幅回落阈值与增益 |
 | `label_card_enable` | `1` | `0` = 不插段首产品卡（画面完全回到模型原样） |
 | `label_paste_enable` | `0` | `1` = 重新开启掩膜几何贴片（真机判过不可用，不建议） |
-| `BSAI_REFVSR_FIX_TARGET` | `product` | 跟踪目标，可写 `face` / `logo` / 中文词 |
+| `BSAI_REFVSR_FIX_TARGET` | `product` | 跟踪目标，可写 `face` / `logo` / 中文词；**档62 内部锁 `product`**（写别的也按 product 跑） |
 
 ### 五、验收清单 / Acceptance checklist
 
 1. 重启 ComfyUI 后端（改了插件代码必须重启，运行中的进程不会热加载）。
-2. 加载工作流后**先核对资产顺序**：`input/bsai_assets/asset_order.json` 与卡片里的 `@图N` 是否一一对应。
-3. 档62：日志出现 `v2.316 档=BSAI-Arbor分块2K精修 …`；档61：出现 `窗口N 高密度再采样`、`产品 ROI 精修：N/243 帧`、`[H3 LabelPaste] v2.315 段首产品卡`。
-4. 若出现 `高密度再采样失败 …（退回原位重绘）`，说明该机模型不接受异尺寸画布——档61 自动退回 v2.303 行为，不崩、不糊。
-5. 验收看三件事：**产品标签真字可读**、**掩膜外人脸不被锐成"鳞片"**、**底部没有模型自画字幕**。
+2. 加载工作流后**先核对资产顺序**：`input/bsai_assets/asset_order.json` 与卡片里的 `@图N` 是否一一对应（v2.318 起名字优先会兜底，但磁盘序错会多打一行改绑日志，最好直接改回正确序）。
+3. **档62** 日志应依次出现：`v2.317 档=BSAI-Arbor分块2K精修 …` → `高密度再采样切片：… 倍率 ×1.5= 短边 …px / 目标 512px`（倍率必须 >1，等于 1.0 就是没跑 HD）→ `v2.318c 人物参考在场` → 多产品脚本再加一行 `v2.319 单段单产品锚定`。
+   **档61** 日志：`窗口N 高密度再采样`、`产品 ROI 精修：N/243 帧`、`[H3 LabelPaste] v2.315 段首产品卡`。
+4. 若出现 `高密度再采样失败 …（退回原位重绘）`，说明该机模型不接受异尺寸画布——自动退回原位重绘，不崩、不糊。
+5. 验收看四件事：**产品标签真字可读**、**掩膜外人脸不被锐成"鳞片"**、**底部没有模型自画字幕**、**两支瓶不混段**（0–5s 只该出现「精华液」那一支）。
 
 ---
 
@@ -499,7 +515,7 @@ Tela exposes no keyframe/mask interface, so the motion-context chain is not used
 | 33 | **视频替换 (V2V 人物替换)** | 8单采 | 源视频@视频N + 人物参考图@图N；建议 角色替换 LoRA(0.6~0.8) | **人物替换** |
 | 34 | **时序4x放大（消拖影）** | 面板 + 内置时序重绘 | 节点包 `Minimax-H3-Temporal-Latent-Upscaler` + 时序权重 + `TaoMate-RefVSR-upsampler` | **高速运动消拖影** |
 | 35 | **TaoMate-RefVSR-FIX（档61 局部修复）** | 面板 + 段尾修复 | SAM3.1 multiplex + `TaoMate-RefVSR-1550-raw-PCA-r16`(1.0) | **产品局部细节** |
-| 36 | **Arbor 分块 2K 精修（档62）** | 面板一采 + 3步×4块二采 | 同档61（SAM3 + TaoMate LoRA）；`hd_resample_enable=0` | **2K 真采样细节（较慢）** |
+| 36 | **Arbor 分块 2K 精修（档62）** | 面板一采 + 3步×4块二采 | 同档61（SAM3 + TaoMate LoRA）；产品区短边 512px 高密度画布 σ0.6/0.42/0.24/0，只跟 `product` | **2K 真采样细节（45–60 分钟/段）** |
 
 ### 五、全局开关默认值（出片前核对）/ Global Switches
 

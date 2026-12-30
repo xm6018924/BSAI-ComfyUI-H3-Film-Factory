@@ -459,6 +459,54 @@ _REF_SHEET_RULE = (
     "统一体现为这一位角色本人的完整身影。\n"
 )
 
+
+def _single_product_time_rule(prompt):
+    """v2.319: 单段单产品**时间锚定**纪律。
+
+    真机事故（2026-12-30 10:56 档62 成片）：一个 10s clip 里脚本写
+    「0-5秒：…@图2精华液…／5-10秒：…@图3精华霜…」，模型同时看到两支产品参考图，
+    结果 **0-5s 段里插进 ESTÉE LAUDER 大特写、5-10s 段里又出现 WINONA 大特写**，
+    每半段都在混用两支瓶。
+
+    H3 CFG=1.0 没有负向分支，所以这里只写正向、只写"哪一段出现哪一支"，
+    不点名"不要出现另一支"，也不带 <Picture N> 编号（编号在每段重映射时会被丢）。
+    返回空串 = 不生成（单产品脚本、或段落里抽不到产品名时不动正文）。
+    """
+    import re as _re2
+    if not prompt:
+        return ""
+    seg_pat = _re2.compile(r'(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*秒\s*[：:]')
+    marks = [m for m in seg_pat.finditer(prompt)]
+    if len(marks) < 2:
+        return ""
+    segs = []
+    for i, m in enumerate(marks):
+        t0, t1 = m.group(1), m.group(2)
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(prompt)
+        body = prompt[m.end(): end]
+        # 段内点名的那支产品：优先取正文里的「××瓶」名词（精华液瓶 → 精华液），
+        # 取不到再退回「@图K/<Picture N>」后面紧跟的中文名。
+        cands = _re2.findall(r'([\u4e00-\u9fa5]{2,6}?)\s*瓶', body)
+        cands = [c for c in cands if c not in ("支", "这", "该", "那", "一")]
+        if cands:
+            name = max(cands, key=len)
+        else:
+            hit = _re2.search(r'(?:@图\s*\d+|<Picture\s*\d+>)\s*([\u4e00-\u9fa5]{2,6})', body)
+            if not hit:
+                continue
+            name = _re2.sub(r'(瓶|装|产品|特写|镜头)$', '', hit.group(1)) or hit.group(1)
+        segs.append((t0, t1, name))
+    # 至少两段、且产品名互不相同才需要锚定
+    names = [s[2] for s in segs]
+    if len(segs) < 2 or len(set(names)) < 2:
+        return ""
+    parts = [f"{t0}–{t1} 秒画面里出现的是「{nm}」这一支；" for t0, t1, nm in segs]
+    return ("【分段时间锚定】本片按脚本分秒推进，每一段时间里出现的产品就是那一段写明的那一支："
+            + "".join(parts)
+            + "每一支在它自己的时间段内保持同一外形、同一瓶身颜色与比例，"
+            "镜头推向哪一支，画面里就只有那一支的瓶身与标签。\n")
+
+
 # v14.221 服装锁定纪律：H3 文本指令优先于参考图，分镜正文一旦出现与参考图相悖的
 # 服装词（如写了"针织开衫"而 @图1 是运动套装），模型会照文本画而丢弃参考图。
 # 在 @图N 解析后统一注入本纪律，声明画面主体人物的真实穿着以 <Picture N> 为准，
@@ -18850,14 +18898,73 @@ class BSAIH3FilmFactory:
                 return items[idx]
             return None
 
+        # v2.318: @图K「名字优先」—— 脚本段落里点名的产品必须绑到同名参考图，
+        # 不认资产槽位序号。真机事故（2026-12-30 10:05 档62）：磁盘 asset_order.json
+        # 被前端反写成 [人物, 精华霜, 精华液]，于是 @图2 落到 精华霜，0–5s 说的是精华液、
+        # 画面却是精华霜。这里先扫一遍 "…@图2精华液瓶…" 的后续文本，若出现某张图的
+        # 文件名主干（如「精华液」），就把该 @图K 改绑到那张图（日志留证）。
+        def _stem_of_entry(entry):
+            if isinstance(entry, dict):
+                nm = str(entry.get("name") or entry.get("path")
+                         or entry.get("filename") or entry.get("file") or "")
+            else:
+                nm = str(entry or "")
+            return os.path.splitext(os.path.basename(nm.replace("\\", "/")))[0]
+
+        _stem_to_tag = {}
+        for _i, _it in enumerate(images):
+            _s = _stem_of_entry(_it)
+            if not _s:
+                continue
+            _tg = _it.get("index") if isinstance(_it, dict) else None
+            if _tg is None:
+                _tg = _i + 1
+            _stem_to_tag.setdefault(_s, int(_tg))
+
         for clip_idx, clip in enumerate(clips):
             prompt = clip.get("prompt", "")
             original_prompt = prompt
+
+            # v2.318: 本段 @图K 名字纠正表 {原tag: 应绑tag}（见函数上方注释）
+            # v2.318b: 上下文必须**截止到下一个 @图 标记** —— 否则 "@图1右手托起@图2精华液瓶"
+            # 会把 12 字窗口吃进下一张图的品名，把人物 @图1 误绑成产品（真机 10:14 事故）。
+            # v2.318c: 只有"产品类"图名参与纠正 —— 人物设定板（柳香如4视图1088）在脚本里
+            # 从来不是「××瓶」，因此 @图1 这类人物槽位永远不会被改绑。真机 10:56 那次
+            # 就是因为误改绑 @图1→精华液，人物的身份参考板（v2.299）整条链路没有触发，
+            # 成片脸完全不像参考图。
+            _prod_stems = set()
+            for _s in _stem_to_tag:
+                if _s and re.search(re.escape(_s) + r'\s*(瓶|霜|液|罐|膏|精华)', prompt):
+                    _prod_stems.add(_s)
+
+            _tag_override = {}
+            for _m in re.finditer(r'@(?:图|img)\s*(\d+)', prompt, flags=re.IGNORECASE):
+                _tag0 = int(_m.group(1))
+                _nxt = re.search(r'@(?:图|img)\s*\d+', prompt[_m.end():], flags=re.IGNORECASE)
+                _stop = _m.end() + (_nxt.start() if _nxt else 12)
+                _ctx = prompt[_m.end(): min(_stop, _m.end() + 12)]
+                _hits = [(_s, _t) for _s, _t in _stem_to_tag.items()
+                         if _s in _prod_stems and _s in _ctx and _t != _tag0]
+                if not _hits:
+                    continue
+                # 只有"本槽位装的不是文本点名的这张图"时才纠正；槽位装的是人物图 →
+                # 当前名不在产品集合里 → 直接跳过（人物槽位一个字符都不动）
+                _s, _t = max(_hits, key=lambda kv: len(kv[0]))
+                _cur = _stem_of_entry(_find_asset_by_index(images, _tag0))
+                if _cur and _cur == _s:
+                    continue
+                if _cur and _cur not in _prod_stems:
+                    continue
+                if _tag0 not in _tag_override:
+                    _tag_override[_tag0] = _t
+                    print(f"[H3 Extender] v2.318 @图{_tag0} 按段文本点名「{_s}」改绑到 @图{_t}"
+                          f"（槽位顺序不再决定产品对错）")
 
             # Resolve @图N -> load image path, replace tag with <Picture N>
             # Use re.sub to avoid str.replace bug with multi-digit tags (e.g. @图1 in @图10)
             def _replace_image_tag(m):
                 tag_num = int(m.group(1))
+                tag_num = _tag_override.get(tag_num, tag_num)
                 img_entry = _find_asset_by_index(images, tag_num)
                 if img_entry is None:
                     print(f"[H3 Extender] @图{tag_num} not found in asset library (has {len(images)} images)")
@@ -18930,9 +19037,35 @@ class BSAIH3FilmFactory:
                     print(f"[H3 Extender] v14.324 clip[{clip_idx}] 参考图角色判定: "
                           f"人物={_person} 物品={_props} 场景={_scenes}（纪律按角色注入，不绑定编号）")
 
+            # v2.319: 多产品脚本的时间锚定（治"两支瓶混在同一段"）
+            try:
+                _seg_rule = _single_product_time_rule(prompt)
+                if _seg_rule and _seg_rule not in prompt:
+                    prompt = _seg_rule + prompt
+                    print(f"[H3 Extender] v2.319 clip[{clip_idx}] 单段单产品锚定: "
+                          f"{_seg_rule.replace(chr(10), ' ')[:110]}…")
+            except Exception as _sp_exc:  # noqa: BLE001
+                print(f"[H3 Extender] v2.319 单段单产品锚定失败: {_sp_exc}")
+
             if prompt != original_prompt:
                 print(f"[H3 Extender] clip[{clip_idx}] prompt resolved: '{original_prompt[:60]}' -> '{prompt[:60]}'")
             clip["prompt"] = prompt
+
+        # v2.318c: 人物参考在场校验 —— 少掉人物那张，整片的脸就不像参考图
+        # （真机 10:56 那条：@图1 被名字纠正误改绑成产品，身份参考板整条链路没触发）。
+        try:
+            _first = images[0] if images else None
+            _pp = _first.get("path") if isinstance(_first, dict) else None
+            if _pp and os.path.isfile(str(_pp)):
+                _pp = str(_pp)
+                if _pp not in resolved_image_paths:
+                    print(f"[H3 Extender] ⚠️ v2.318c 人物参考没进本段：{os.path.basename(_pp)}"
+                          f"（成片脸会不像参考图，请检查脚本 @图1 与资产槽位）", flush=True)
+                else:
+                    print(f"[H3 Extender] v2.318c 人物参考在场：<Picture "
+                          f"{resolved_image_paths.index(_pp) + 1}> = {os.path.basename(_pp)}", flush=True)
+        except Exception:
+            pass
 
         print(f"[H3 Extender] resolved {len(resolved_image_paths)} image paths, {len(resolved_audio_paths)} audio paths")
         for i, p in enumerate(resolved_image_paths):
@@ -21893,9 +22026,29 @@ class BSAIH3FilmFactory:
                     )
                 globals()["_FF_REFVSR_FIX_CFG"] = _rfx2._active_config()
                 _rfx2_cfg = globals()["_FF_REFVSR_FIX_CFG"]
-                # 2K 细节改由「真采样 + 空间分块」负责 —— 关掉窗口内 CNN 4x 再采样:
-                # 那条通路是插值锐化, 与本档定位重复, 还会把高频做成"平滑的锐"。
-                _rfx2_cfg["hd_resample_enable"] = 0
+                # v2.317: 2K 细节由「真采样 + 空间分块」负责；产品区那一路不再用 CNN 4x 插值，
+                # 改用教程 Arbor_H3RegionRedraw 的真实口径 —— 把 SAM3 产品窗口升到它自己的
+                # 高密度画布（短边目标 512px，自适应倍率 1.2~3.0）低噪再采样，σ 0.6 起点
+                # （比档61 的 0.45/0.5 更高 = 真重画细节而不是轻微润色），参考图随 conditioning
+                # 进入每个窗口（Arbor: 每块保留全部参考图），回落原网格后按掩膜羽化贴回。
+                _rfx2_cfg["hd_resample_enable"] = 1
+                _rfx2_cfg["hd_scale"] = 1.0          # 1.0 起步，实际倍率由 hd_target_px 自适应
+                _rfx2_cfg["hd_target_px"] = 512
+                _rfx2_cfg["hd_scale_min"] = 1.2
+                _rfx2_cfg["hd_scale_max"] = 3.0
+                _rfx2_cfg["hd_sigmas"] = (0.6, 0.42, 0.24, 0.0)
+                _rfx2_cfg["hd_max_tokens"] = 320000
+                _rfx2_cfg["hd_slice_overlap"] = 4
+                # σ0.6 起点会真的改动细节，结构闸放宽到 0.45（仍然拦"换内容"）
+                _rfx2_cfg["hd_min_corr"] = 0.45
+                # v2.317b: 本档只精修产品 —— 真机 10:37 档62 首跑把 SAM3 提示设成
+                # "product|person"，243 帧拆出 4 个窗口（一半是人物区），人物区也去吃
+                # 1.5x 高密度采样 = 白烧 ~20 分钟，且与档61（人+产品）定位重复。
+                _rfx2_cfg["target_text"] = "product"
+                # 采样重绘接管产品区后，CNN 4x 通路只保留很轻的一层（避免"平滑的锐"打架）
+                _rfx2_cfg["roi_detail_back"] = 0.15
+                _rfx2_cfg["roi_polish_strength"] = 0.6
+                _rfx2_cfg["roi_unsharp"] = 0.3
                 # 掩膜几何贴片维持关闭(真机判定瓶型不符 -> 双层字); 段首产品卡沿用档61 口径。
                 _rfx2_cfg["label_paste_enable"] = 0
                 _rfx2_cfg["label_card_enable"] = 1
@@ -21953,12 +22106,15 @@ class BSAIH3FilmFactory:
                 refine_mem_mode = "spatial (tiled, compatible)"
                 _rp_handled = True
                 print(
-                    "[H3 Extender] v2.316 档=BSAI-Arbor分块2K精修: 二采 = 空间 4 块"
+                    "[H3 Extender] v2.317 档=BSAI-Arbor分块2K精修: 二采 = 空间 4 块"
                     f"(overlap {int(tile_overlap)}px) × σ 递减 3 步 0.62/0.44/0.26/0 "
                     f"(euler) × {float(refine_upscale_factor):.2f} 放大(对齐 "
-                    f"{int(refine_align_to)}px) + 产品区低噪重绘 σ "
-                    f"{'/'.join(f'{v:g}' for v in _rfx2_cfg['sigmas'])}"
-                    f"(LoRA {float(_rfx2_cfg['lora_strength']):.2f}) + 段首产品卡; "
+                    f"{int(refine_align_to)}px) + 产品区**高密度画布再采样**"
+                    f"(短边目标 {int(_rfx2_cfg['hd_target_px'])}px, 倍率 "
+                    f"×{float(_rfx2_cfg['hd_scale_min']):g}~×{float(_rfx2_cfg['hd_scale_max']):g}, "
+                    f"σ {'/'.join(f'{v:g}' for v in _rfx2_cfg['hd_sigmas'])}, "
+                    f"参考图随 conditioning 进窗, LoRA {float(_rfx2_cfg['lora_strength']):.2f}) "
+                    f"+ 段首产品卡; "
                     f"一采沿用面板 {int(steps)} 步 {sampler_name}/{scheduler} "
                     f"denoise={denoise}; 开工前校验: {_rfx2_why}",
                     flush=True,
