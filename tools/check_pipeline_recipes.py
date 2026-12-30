@@ -561,6 +561,15 @@ def main():
           "_rfx.preflight()" in src and "tiled_refine = True" not in
           src[src.find('elif _rp_mode == "BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘)":'):
               src.find(f'elif _rp_mode == "{_arb_zh}":')])
+    # v2.321 (2026-12-30): 用户口径「2采最终出片必须是 1920x1088」—— 硬锁必须同时
+    # 出现在档内(设置)、两处声明写入(压过推导/降级/后写)、以及入口复位(别的档不继承)。
+    check("v2.321: 档62 设置二采出片尺寸硬锁 1920x1088",
+          'globals()["_FF_OUTPUT_PX_LOCK"] = (1920, 1088)' in _arb_slice)
+    check("v2.321: 入口每轮复位出片尺寸锁(别的档不继承横版尺寸)",
+          'globals()["_FF_OUTPUT_PX_LOCK"] = None' in src)
+    check("v2.321: 两处声明写入都按硬锁压一次(否则后写会覆盖回推导值)",
+          src.count('globals().get("_FF_OUTPUT_PX_LOCK")') >= 2,
+          str(src.count('globals().get("_FF_OUTPUT_PX_LOCK")')))
 
     # ── v2.220 第 60 档「声明输出 2.0x」根治 ─────────────────────────────
     # 真机 clip1 现场: latent 已经 34x60 -> 68x120(2.0x), 解码也真的出了

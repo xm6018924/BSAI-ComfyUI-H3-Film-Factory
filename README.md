@@ -18,7 +18,7 @@
 
 <a id="latest-upgrade"></a>
 
-## 🔥 最新升级与使用说明（v14.474 → v14.483 ｜ 档61 v2.310–v2.315 · 档62 v2.316–v2.319）/ What's New & How To Use (v14.474 → v14.483)
+## 🔥 最新升级与使用说明（v14.474 → v14.486 ｜ 档61 v2.310–v2.315 · 档62 v2.316–v2.321）/ What's New & How To Use (v14.474 → v14.486)
 
 > 本节是 2026-12-29 ~ 12-30 这批改动的**操作手册版**：多了什么 → 在哪点 → 吃什么权重 → 跑多久 → 日志哪一行才算真生效 → 不满意怎么回退。逐条根因与真机取证在 [CHANGELOG.md](./CHANGELOG.md)，里程碑叙事在 [MILESTONES.md](./MILESTONES.md) 的 M14 系列。
 > This is the operator's manual for the 12-29 ~ 12-30 batch: what changed → where to click → which weights it needs → how long it runs → which log line proves it really ran → how to roll back. Per-item root causes and on-machine evidence live in [CHANGELOG.md](./CHANGELOG.md); the narrative lives in MILESTONES.md (M14).
@@ -27,6 +27,9 @@
 
 | 版本 | 档位 | 这一版解决了什么 / What it fixed |
 |---|---|---|
+| **v14.486** | 档62 v2.321 | **二采最终出片硬锁 1920×1088**（960×544 × 2.00，align 32 已对齐）：锁在两处声明写入并每轮复位，倍率降级 / 分块 / 后写都改不了成片尺寸 / Second-pass output hard-locked to 1920×1088, applied at both manifest write sites and reset per run |
+| **v14.485** | 档62 v2.320b | 产品区**窗口间 / 片间硬回收显存**（`gc.collect` + `soft_empty_cache` + `empty_cache` + `ipc_collect`），治"一步卡 25 分钟" / Hard VRAM recycle between windows and clips, fixing the 25-minute single-step stall |
+| **v14.484** | 档62 v2.320 | 产品名抽取改**三级优先 + 噪词清洗**；参考图角色判定补"标签后 10 字"；文件名后缀中英文别名（`_stem_alias`）与 `_prod_stems` 别名比对——同一支产品取名不同也能对上图 / Product-name extraction now has a 3-level priority with noise-word cleaning; reference-image role detection also reads the 10 chars after the label; bilingual file-name suffix aliases (`_stem_alias`), so the same product under different names still matches its image |
 | **v14.483** | 档62 v2.318c | `@图K` 名字纠正不再碰人物槽位（只有「××瓶/霜/液/罐/膏」类图名参与纠偏），并新增**人物参考在场校验**日志——出片"不像参考图"时一眼看出链路断在哪 / Name-based `@图K` rebinding now only touches product images, plus a "person reference present?" log line |
 | **v14.482** | 档62 v2.317b/318b/319 | ① 高密度画布**真跑起来**（倍率下限生效，672px 窗口不再退回 1.0）；② 跟踪目标改为 `product`（人物区不再白烧）；③ `@图K` 名字纠正的上下文截止到下一个 `@图` 标记；④ 新增**分段时间锚定**纪律，治"两支瓶混在同一段" / HD canvas actually runs now; product-only tracking; context window capped; per-segment product anchoring rule |
 | **v14.481** | 档62 v2.317 | 产品区从 384px CNN 4x 插值改回教程 `Arbor_H3RegionRedraw` 口径：**升到自己的高密度画布（短边目标 512px，自适应倍率 1.2–3.0）σ 0.6 起点真重画**，参考图随 conditioning 进每个窗口。产品卡选图改**文件名优先**，资产槽位顺序不再影响 0–5s / 5–10s 的图 / Product region goes back to the tutorial's RegionRedraw path: upscale to its own canvas (512px short side, 1.2–3.0×) and redraw at σ0.6; product card picks by file name |
@@ -61,6 +64,9 @@
 | 产品区画布 / Product canvas（v2.317） | **高密度画布再采样开**（`hd_resample_enable=1`）：窗口升到**短边目标 512px**（自适应倍率 **1.2~3.0**，`hd_scale_min` 强制生效，避免"窗口本来就 672px → 倍率算成 0.76 → 退回 1.0 → HD 等于没跑"的老坑）→ `hd_sigmas=0.6/0.42/0.24/0` 三步 euler → 按时间切片（重叠 4 帧）降噪 → 落回原网格、按掩膜羽化贴回；预算 `hd_max_tokens=320000`、结构闸 `hd_min_corr=0.45`；**参考图随 conditioning 进每个窗口**（Arbor：每块保留全部参考图） |
 | CNN 轻层 / CNN light layer | 只保留很轻一层（`roi_detail_back=0.15` / `roi_polish_strength=0.6` / `roi_unsharp=0.3`）：与采样重绘不打架，也不再出"平滑的锐" |
 | 段首产品卡 / Product card | **开**（`label_card_enable=1`，1.3s 缓推到标签特写）；**选图按文件名主干**（「精华液」→ 精华液.webp），槽位顺序不再决定对调；掩膜贴片 `label_paste_enable=0` |
+
+**出片尺寸 / Output size（v2.321 硬锁）**：二采最终成片**必须是 1920×1088**（一采 960×544 × 2.00，align 32 已对齐）。锁设在**声明侧**的两处写入上并每轮复位，所以高密度画布、4 块空间分块、二采预算降级、后写覆盖都改不了成片尺寸；日志出现 `v2.321 输出尺寸硬锁: 1920x1088` 即为生效，若推导值不同会打 ⚠️ 并仍按锁出片。
+The second-pass output is **hard-locked to 1920×1088** (960×544 × 2.00, already 32-aligned). The lock is applied at both manifest write sites and reset per run, so HD canvas, tiling, budget degradation or the later overwrite cannot change the delivered size.
 
 **成本 / Cost**（真机 243 帧单段实测 + 预估）：一采 6 步约 3 分钟；二采 3 组 × 4 块 = **12 次分块前向约 18 分钟**（225K tokens/块，单块 30–155s）；产品区 VAE 解码 1088×1920×243 + SAM3 跟踪约 2.3 分钟，然后每个产品窗口按时间切片跑 1.5× 画布（约 5 片 × 3 步），**约 +11 分钟/窗口**。整片落在 **45–60 分钟**量级。赶时间请回档61 或普通双采档。
 On real footage (243 frames): first pass ≈3 min; the 12 tiled second-pass forwards ≈18 min; product region: decode + SAM3 tracking ≈2.3 min, then each product window runs sliced 1.5× HD sampling ≈+11 min. Total 45–60 min. Use 档61 when you need speed.

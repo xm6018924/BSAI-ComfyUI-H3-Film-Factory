@@ -486,15 +486,33 @@ def _single_product_time_rule(prompt):
         body = prompt[m.end(): end]
         # 段内点名的那支产品：优先取正文里的「××瓶」名词（精华液瓶 → 精华液），
         # 取不到再退回「@图K/<Picture N>」后面紧跟的中文名。
-        cands = _re2.findall(r'([\u4e00-\u9fa5]{2,6}?)\s*瓶', body)
-        cands = [c for c in cands if c not in ("支", "这", "该", "那", "一")]
-        if cands:
-            name = max(cands, key=len)
+        # 段内点名的那支产品：优先「@图K××瓶」紧邻写法（最可靠），其次「这瓶××」，
+        # 最后才退回正文里的「××瓶」。
+        # v2.320: 真机 11:19 抽出来的名字是「再配上这」（"再配上这瓶精华霜" 被 lazy
+        # 正则从"再"开始截），锚定纪律因此点名了一堆不存在的产品。
+        _noise = set("再又这那就和与加带配上把拿举只款换用着了的地得放托移递抬打开合转推递握端捧")
+        _near = [_re2.sub(r'[^\u4e00-\u9fa5]', '', c) for c in
+                 _re2.findall(r'@图\s*\d+\s*([\u4e00-\u9fa5]{2,6}?)\s*瓶', body)]
+        _near = [c for c in _near if len(c) >= 2 and not any(ch in _noise for ch in c)]
+        if _near:
+            name = _near[0]
         else:
-            hit = _re2.search(r'(?:@图\s*\d+|<Picture\s*\d+>)\s*([\u4e00-\u9fa5]{2,6})', body)
-            if not hit:
-                continue
-            name = _re2.sub(r'(瓶|装|产品|特写|镜头)$', '', hit.group(1)) or hit.group(1)
+            _this = _re2.findall(r'(?:这|那|该)\s*瓶\s*([\u4e00-\u9fa5]{2,4})', body)
+            _this = [c for c in _this if len(c) >= 2]
+            if _this:
+                name = _this[0]
+            else:
+                cands = [_re2.sub(r'[^\u4e00-\u9fa5]', '', c)
+                         for c in _re2.findall(r'([\u4e00-\u9fa5]{2,6}?)\s*瓶', body)]
+                cands = [c for c in cands
+                         if len(c) >= 2 and not all(ch in _noise for ch in c)]
+                if not cands:
+                    hit = _re2.search(r'(?:@图\s*\d+|<Picture\s*\d+>)\s*([\u4e00-\u9fa5]{2,6})', body)
+                    if not hit:
+                        continue
+                    name = _re2.sub(r'(瓶|装|产品|特写|镜头)$', '', hit.group(1)) or hit.group(1)
+                else:
+                    name = max(cands, key=len)
         segs.append((t0, t1, name))
     # 至少两段、且产品名互不相同才需要锚定
     names = [s[2] for s in segs]
@@ -608,6 +626,16 @@ def _classify_picture_roles(prompt):
             role = "prop"
         elif any(c in probe for c in _SCENE_CUES):
             role = "scene"
+        else:
+            # v2.320: 中文也常把名词写在标签**后面**（"@图3精华霜瓶"、"@图2 小瓶香薰"）。
+            # 前置窗口没有线索时再看紧贴标签之后的 10 字，否则产品图会被判成人物，
+            # 物品锁定纪律不注入。真机 11:19 档62：clip[1] 判定 人物=[1,2,3] 物品=[]。
+            _after = str(prompt)[m.end():m.end() + 10]
+            _after_frag = _ROLE_BOUNDARY_RE.split(_after)[0].strip()
+            if any(c in _after_frag for c in _PROP_CUES):
+                role = "prop"
+            elif any(c in _after_frag for c in _SCENE_CUES):
+                role = "scene"
         roles.setdefault(slot, role)
     return roles
 
@@ -18911,6 +18939,14 @@ class BSAIH3FilmFactory:
                 nm = str(entry or "")
             return os.path.splitext(os.path.basename(nm.replace("\\", "/")))[0]
 
+        # v2.320: 文件名常带后缀（精华液ok.jpg / 精华霜_无字.png），脚本正文里只会写
+        # 「精华液」「精华霜」。给每张图再登记一个"最长中文段"别名，名字纠正与产品
+        # 集合都按别名匹配，否则整套名字纠正在带后缀的图上完全不生效（真机 11:19 就
+        # 一条纠正都没触发）。
+        def _stem_alias(s):
+            _runs = re.findall(r'[\u4e00-\u9fa5]{2,}', str(s or ""))
+            return max(_runs, key=len) if _runs else ""
+
         _stem_to_tag = {}
         for _i, _it in enumerate(images):
             _s = _stem_of_entry(_it)
@@ -18920,6 +18956,9 @@ class BSAIH3FilmFactory:
             if _tg is None:
                 _tg = _i + 1
             _stem_to_tag.setdefault(_s, int(_tg))
+            _al = _stem_alias(_s)
+            if _al and _al != _s:
+                _stem_to_tag.setdefault(_al, int(_tg))
 
         for clip_idx, clip in enumerate(clips):
             prompt = clip.get("prompt", "")
@@ -18951,9 +18990,10 @@ class BSAIH3FilmFactory:
                 # 当前名不在产品集合里 → 直接跳过（人物槽位一个字符都不动）
                 _s, _t = max(_hits, key=lambda kv: len(kv[0]))
                 _cur = _stem_of_entry(_find_asset_by_index(images, _tag0))
-                if _cur and _cur == _s:
+                _cur_a = _stem_alias(_cur) or _cur
+                if _cur and (_cur == _s or _cur_a == _s):
                     continue
-                if _cur and _cur not in _prod_stems:
+                if _cur and _cur_a not in _prod_stems and _cur not in _prod_stems:
                     continue
                 if _tag0 not in _tag_override:
                     _tag_override[_tag0] = _t
@@ -19315,6 +19355,10 @@ class BSAIH3FilmFactory:
         # False -> 两处声明都按 1.0 算 -> 解码端把已经真绘到 1920x1088 的画面 bicubic
         # 压回 960x544(成片实测)。这里单独记档位内置倍率，每轮复位。
         globals()["_FF_BUILTIN_DECL_SCALE"] = None
+        # v2.321 (2026-12-30): 档62「二采出片尺寸硬锁」每轮复位 —— 用户口径：
+        # 2采最终出片必须是 1920x1088（一采 960x544 × 2.00）。别的档不许继承这个锁，
+        # 否则竖版档会被扳成横版。
+        globals()["_FF_OUTPUT_PX_LOCK"] = None
         # ===== BSAI LongVideo5 (v1) ===== 每轮复位(不许别的档继承切场/引导语义)
         global _BSAI_LONGVIDEO_MODE, _BSAI_LONGVIDEO_CUT, _BSAI_LONGVIDEO_NOLOCK
         _BSAI_LONGVIDEO_MODE = None
@@ -22049,6 +22093,13 @@ class BSAIH3FilmFactory:
                 _rfx2_cfg["roi_detail_back"] = 0.15
                 _rfx2_cfg["roi_polish_strength"] = 0.6
                 _rfx2_cfg["roi_unsharp"] = 0.3
+                # v2.321 (2026-12-30): 二采出片尺寸硬锁 —— 用户口径「2采最终出片必须是
+                # 1920x1088」。一采 960x544 × 2.00 = 1920x1088（align 32 已经对齐，
+                # 不需要任何取整），所以这里不是"改画布朝向"、也不是注入绝对横版画布，
+                # 只是把本档本来就该得到的像素数写死到声明侧：解码/导出按这个尺寸出片，
+                # 高密度画布/分块/预算降级任何扰动都不会改变成片尺寸。
+                # 一采若不是 960x544，日志会红字告警（锁仍然生效，按锁重采样出片）。
+                globals()["_FF_OUTPUT_PX_LOCK"] = (1920, 1088)
                 # 掩膜几何贴片维持关闭(真机判定瓶型不符 -> 双层字); 段首产品卡沿用档61 口径。
                 _rfx2_cfg["label_paste_enable"] = 0
                 _rfx2_cfg["label_card_enable"] = 1
@@ -24176,6 +24227,22 @@ class BSAIH3FilmFactory:
             # 与倍率名义值差 1~2%, 直接用实际值避免成片再被重采样一次。
             if _os2k_decl_px is not None:
                 manifest["output_width"], manifest["output_height"] = _os2k_decl_px
+            # v2.321: 档62 的「出片尺寸硬锁」放在最外层，压过所有推导/降级/一次性覆盖 ——
+            # 用户口径：2采最终出片必须是 1920x1088，不看倍率是多少。
+            _lock_px = globals().get("_FF_OUTPUT_PX_LOCK")
+            if _lock_px:
+                _lw, _lh = int(_lock_px[0]), int(_lock_px[1])
+                if (int(manifest["output_width"]), int(manifest["output_height"])) != (_lw, _lh):
+                    print(f"[H3 Extender] ⚠️ v2.321 输出尺寸硬锁: 推导 "
+                          f"{manifest['output_width']}x{manifest['output_height']} ≠ 锁 {_lw}x{_lh}"
+                          f"（一采 {resolved_width}x{resolved_height} × x{_decl_out_f:.2f}）"
+                          f" -> 按锁出片，成片必为 {_lw}x{_lh}", flush=True)
+                else:
+                    print(f"[H3 Extender] v2.321 输出尺寸硬锁: {_lw}x{_lh}"
+                          f"（一采 {resolved_width}x{resolved_height} × 二采 x{_decl_out_f:.2f}，与推导一致）",
+                          flush=True)
+                manifest["output_width"], manifest["output_height"] = _lw, _lh
+                manifest["output_px_locked"] = True
             _write_json_atomic(manifest_path, manifest)
             print(f"[H3 Extender] v14.157 声明输出尺寸: 一采 {resolved_width}x{resolved_height} "
                   f"× 二采 x{_decl_out_f:.1f} -> "
@@ -24369,6 +24436,17 @@ class BSAIH3FilmFactory:
             manifest["output_width"] = int(_decl_w279)
             manifest["output_height"] = int(_decl_h279)
             manifest["declared_refine_factor"] = float(_decl_f)
+            # v2.321: 第二处是「后写」，档62 的出片尺寸硬锁必须在这里再压一次，
+            # 否则这次覆盖会把 1920x1088 改回推导值（与 v2.225 同一类坑）。
+            # 放在 declared_refine_factor 之后：v2.225 自检按该行前的 1600 字窗口
+            # 核对"并入档位空间倍率"，夹在中间会把那行挤出窗口。
+            _lock_px2 = globals().get("_FF_OUTPUT_PX_LOCK")
+            if _lock_px2:
+                manifest["output_width"] = int(_lock_px2[0])
+                manifest["output_height"] = int(_lock_px2[1])
+                manifest["output_px_locked"] = True
+                print(f"[H3 Extender] v2.321 第二处声明写入按硬锁: "
+                      f"{int(_lock_px2[0])}x{int(_lock_px2[1])}（档62 出片尺寸不容覆盖）", flush=True)
         except Exception:
             pass
         manifest["updated_at"] = time.time()

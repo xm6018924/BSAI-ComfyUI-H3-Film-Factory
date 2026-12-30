@@ -1109,6 +1109,23 @@ def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested,
         acc[:, :, s0:s1] += down * tw.view(1, 1, -1, 1, 1)
         wacc[:, :, s0:s1] += tw.view(1, 1, -1, 1, 1)
         del up, up_samples, fixed, got, down
+        # v2.320: 片与片之间硬回收 —— 高密度画布的 activation 峰值不会自己还回去，
+        # 下一片的首次前向若在近零空闲下起跑就会落到 WDDM 换页（真机 11:59 一步 25 分钟）。
+        try:
+            import gc as _gcs
+            import comfy.model_management as _mms
+
+            _gcs.collect()
+            try:
+                _mms.soft_empty_cache()
+            except Exception:
+                pass
+            if float(_mms.get_free_memory()) / 1024 ** 3 < 1.5:
+                import torch as _ts
+
+                _ts.cuda.empty_cache()
+        except Exception:
+            pass
     out = acc / wacc.clamp(min=1e-6)
     del acc, wacc
     return out
@@ -1325,6 +1342,17 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
             import comfy.model_management as _mmw
 
             _mmw.soft_empty_cache()   # v2.297: 窗口之间回收上一块的 activation 峰值
+            # v2.320: 进窗先量空闲显存，低于 1.5GB 直接硬回收 —— 真机 11:59 就是
+            # 带着 0.1GB 空闲进窗，首个前向落到换页，一步 25 分钟。
+            try:
+                _fw0 = float(_mmw.get_free_memory()) / 1024 ** 3
+                if _fw0 < 1.5:
+                    import torch as _tw0
+
+                    _tw0.cuda.empty_cache()
+                    _log(f"{tag} 窗口{_wi + 1} 进窗空闲 {_fw0:.2f}GB 偏低 -> 已硬回收")
+            except Exception:
+                pass
         except Exception:
             pass
         # v2.310 教程口径：先试「高密度画布再采样」，失败/掉闸再退回原网格重绘。
@@ -1450,6 +1478,37 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
             hd_done += 1
         std_pairs.append([round(std_o, 4), round(std_f, 4)])
         per_win.append([lx0, ly0, lx1, ly1, sub_tokens])
+
+        # v2.320: 窗口之间必须**硬回收** —— 真机 2026-12-30 11:59 档62：窗口1 收尾
+        # free=0.1GB，窗口2 的首次前向在"空闲 0.1GB"下落到 WDDM 共享内存换页，
+        # 25 分钟一步都没走完（GPU 99%、显存 23.9/24.4GB）。soft_empty_cache() 在
+        # "基座驻留 + 大块缓存"这种组合下并不会真把缓存还回去，这里补 empty_cache。
+        try:
+            import gc as _gcw
+            import torch as _tw
+            import comfy.model_management as _mmw2
+
+            _gcw.collect()
+            try:
+                _mmw2.soft_empty_cache()
+            except Exception:
+                pass
+            try:
+                _tw.cuda.synchronize()
+            except Exception:
+                pass
+            try:
+                _tw.cuda.empty_cache()
+            except Exception:
+                pass
+            try:
+                _tw.cuda.ipc_collect()
+            except Exception:
+                pass
+            _fw = float(_mmw2.get_free_memory()) / 1024 ** 3
+            _log(f"{tag} 窗口{_wi + 1} 收尾硬回收: free={_fw:.2f}GB")
+        except Exception:
+            pass
 
     if not done:
         _log(f"{tag} 跳过：{len(windows)} 个窗口全部未改成（原因见上）")
