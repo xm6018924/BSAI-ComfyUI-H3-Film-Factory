@@ -71,7 +71,7 @@ On real footage (243 frames): first pass ≈3 min; the 12 tiled second-pass forw
 
 ```text
 [H3 Extender] v2.317 档=BSAI-Arbor分块2K精修: 二采 = 空间 4 块(overlap 128px) × σ 递减 3 步 0.62/0.44/0.26/0 (euler) × 2.00 放大(对齐 32px) + 产品区**高密度画布再采样**(短边目标 512px, 倍率 ×1.2~×3, σ 0.6/0.42/0.24/0, 参考图随 conditioning 进窗, LoRA 1.00) + 段首产品卡; 一采沿用面板 6 步 euler/beta denoise=1.0; 开工前校验: OK
-[H3 RefVSR-FIX] 高密度再采样切片：t=243 → 5 片 × ≤64 帧（重叠 4，画布 1088x1920，倍率 ×1.5= 短边 1008px / 目标 512px）
+[H3 RefVSR-FIX] 高密度再采样切片：t=243 → 5 片 × ≤64 帧（重叠 4，画布 1088x1920，倍率 ×1.2= 短边 806px / 目标 512px）
 [H3 Extender] v2.318 @图2 按段文本点名「精华液」改绑到 @图3（槽位顺序不再决定产品对错）
 [H3 Extender] v2.318c 人物参考在场：<Picture 1> = 柳香如4视图1088.png
 [H3 Extender] v2.319 clip[0] 单段单产品锚定: 【分段时间锚定】本片按脚本分秒推进 … 0–5 秒画面里出现的是「精华液」这一支；5–10 秒是「精华霜」那一支…
