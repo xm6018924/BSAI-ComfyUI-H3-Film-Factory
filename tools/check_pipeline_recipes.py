@@ -327,11 +327,13 @@ def main():
             # v2.219: 时序 4x 档追加在末尾, 末位集合再扩一个。
             _tail_en = (lm_en, "LongVideo Soft AV 39 (video exact, audio feather)",
                         "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)",
-                        "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)")
+                        "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)",
+                        "BSAI-Arbor Tiled 2K Refine (4-tile spatial, sigma-descend, region redraw)")
             _tail_lab = ("BSAI Level-Match (Seam Align)",
                          "LongVideo Soft AV 39 (audio feather)",
                          "BSAI H3 Temporal 4x (de-smear, 24fps)",
-                         "TaoMate RefVSR-FIX (Region Fix)")
+                         "TaoMate RefVSR-FIX (Region Fix)",
+                         "Arbor Tiled 2K Refine (Tiled+Sig)")
             check("前端 cycle 末位是最新档(level_match / LongVideo 5 档) 且与后端同名",
                   bool(cyc) and cyc[-1] in _tail_en,
                   cyc[-1] if cyc else "")
@@ -493,10 +495,13 @@ def main():
           "_auto_tile_need" in src
           and "(_sp_tile_on and _r_call_tok > _r_gate_limit and refine_mem_mode != \"global\")" in src
           and "or _global_over_cap)" in src)
-    check("v2.270: 前端 cycle 末位是新档(最新档追加在末尾)",
-          bool(cyc) and cyc[-1] == _rfx_en, cyc[-1] if cyc else "")
-    check("v2.270: 前端 cycleLabels 末位同步",
-          bool(labs) and labs[-1] == _rfx_lab, labs[-1] if labs else "")
+    # v2.316 起本档不再是末位(后面追加了 Arbor 分块2K精修档), 改为「同序号」判定。
+    check("v2.270: 前端 cycle 含该档且序号与后端一致",
+          bool(cyc) and _rfx_en in cyc, _rfx_en if _rfx_en in cyc else "")
+    check("v2.270: 前端 cycleLabels 同序号同步",
+          _rfx_en in cyc and _rfx_lab in labs
+          and labs.index(_rfx_lab) == cyc.index(_rfx_en),
+          str(labs.index(_rfx_lab) if _rfx_lab in labs else -1))
     check("v2.270: 前端 cycleAliases / ALIAS_CANON 都带中文别名",
           js.count(f'"{_rfx_zh}": "{_rfx_en}"') == 2, str(js.count(_rfx_zh)))
     check("v2.270: 前端 OPTIONS 白名单含新档(否则工作流静默回落)",
@@ -507,6 +512,53 @@ def main():
         _tun270 = ""
     check("v2.270: 进 tunable 白名单(面板优先: 本档不改用户采样参数)",
           _rfx_en in _tun270 and _rfx_zh in _tun270)
+
+    # ── v2.316 「BSAI-Arbor分块2K精修」档（教程 BV1kNS3zGEjq 的另一半）────
+    # Arbor_H3TiledRefine(空间分块二采) + Arbor_H3RegionRedraw(产品区低噪重绘)。
+    # 档61 保留不动; 本档是"真锁"档(自包含配方, 不吃面板 2 步/0.45), 不进 tunable。
+    _arb_en = "BSAI-Arbor Tiled 2K Refine (4-tile spatial, sigma-descend, region redraw)"
+    _arb_zh = "BSAI-Arbor分块2K精修 (4块空间二采+σ递减+局部重绘)"
+    _arb_lab = "Arbor Tiled 2K Refine (Tiled+Sig)"
+    _arb_slice = ""
+    _arb_i = src.find(f'elif _rp_mode == "{_arb_zh}":')
+    if _arb_i >= 0:
+        _arb_slice = src[_arb_i: _arb_i + 8000]
+    check("v2.316: 后端枚举含分块2K精修档", f'"{_arb_en}"' in src)
+    check("v2.316: 后端 EN2ZH 映射回中文内部值",
+          f'"{_arb_en}":\n        "{_arb_zh}"' in src
+          or f'"{_arb_en}":\n        "{_arb_zh}"' in src)
+    check("v2.316: 派发链有该档 elif 分支", _arb_i >= 0)
+    check("v2.316: 档内强制真空间分块(4 块 / overlap 128 / SpTile 开)",
+          "tiled_refine = True" in _arb_slice
+          and "tile_count = 4" in _arb_slice
+          and "tile_overlap = 128" in _arb_slice
+          and "spatial_tile_enable = True" in _arb_slice)
+    check("v2.316: 二采 σ 递减曲线 0.62/0.44/0.26/0 且关掉高低噪切分标志",
+          "[0.62, 0.44, 0.26, 0.0]" in _arb_slice
+          and 'globals()["_FF_SPLIT_SIGMA_MODE"] = False' in _arb_slice)
+    check("v2.316: 关掉窗口内 CNN 4x 再采样(2K 细节交给真采样)",
+          '_rfx2_cfg["hd_resample_enable"] = 0' in _arb_slice)
+    check("v2.316: 复用档61 内核(产品区低噪重绘)且开工前校验权重",
+          "_rfx2.preflight()" in _arb_slice
+          and 'globals()["_FF_REFVSR_FIX_CFG"] = _rfx2._active_config()' in _arb_slice)
+    check("v2.316: 段首产品卡开、掩膜贴片关(真机判定贴片不可用)",
+          '_rfx2_cfg["label_card_enable"] = 1' in _arb_slice
+          and '_rfx2_cfg["label_paste_enable"] = 0' in _arb_slice)
+    check("v2.316: 前端 cycle 含该档且与后端同名", _arb_en in cyc, "")
+    check("v2.316: 前端 cycleLabels 同序号同步",
+          _arb_en in cyc and _arb_lab in labs
+          and labs.index(_arb_lab) == cyc.index(_arb_en),
+          str(labs.index(_arb_lab) if _arb_lab in labs else -1))
+    check("v2.316: 前端 cycleAliases / ALIAS_CANON 都带中文别名",
+          js.count(f'"{_arb_zh}": "{_arb_en}"') == 2, str(js.count(_arb_zh)))
+    check("v2.316: 前端 OPTIONS 白名单含新档(否则工作流静默回落)",
+          js.count(f'"{_arb_en}"') >= 4, str(js.count(f'"{_arb_en}"')))
+    check("v2.316: 不进 tunable 白名单(真锁档: 自包含配方不吃面板手调)",
+          _arb_en not in _tun270 and _arb_zh not in _tun270)
+    check("v2.316: 与档61 定位互不重复(档61 未改: 仍无 tiled_refine/spatial_tile_enable)",
+          "_rfx.preflight()" in src and "tiled_refine = True" not in
+          src[src.find('elif _rp_mode == "BSAI-TaoMate局部修复 (SAM3追踪+低噪区域重绘)":'):
+              src.find(f'elif _rp_mode == "{_arb_zh}":')])
 
     # ── v2.220 第 60 档「声明输出 2.0x」根治 ─────────────────────────────
     # 真机 clip1 现场: latent 已经 34x60 -> 68x120(2.0x), 解码也真的出了

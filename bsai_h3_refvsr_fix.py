@@ -133,7 +133,61 @@ DEFAULTS = {
     "polish_strength": 1.0,
     # 每批处理帧数：4x 过采样单帧 1920×1088→7680×4352，批太大会顶显存。
     "polish_chunk": 2,
+    # v2.302 产品 ROI 精修（档61 的核心诉求：主体要被"精修+放大"，而不是整幅一刀切）：
+    # 整帧终清是 area 回落，产品区的高频会被平均掉；这里按 SAM3 跟到的主体包围盒
+    # （产品/人）单独裁出来做 4x 超分过采样 → 双三次回落 → USM 锐化 → 羽化贴回，
+    # 只作用于主体区，人脸/背景不跟着变锐。
+    # 1 = 开，0 = 关。
+    "roi_polish_enable": 1,
+    # 贴回强度：1.0 = 主体区全用超分锐化结果；0.6~0.8 更保守。
+    "roi_polish_strength": 0.85,
+    # USM 锐化量（0 = 不锐化，只做超分回落）。
+    "roi_unsharp": 0.45,
+    # 包围盒外扩比例（把产品边缘、瓶身边缘的过渡带一起纳入）。
+    "roi_pad": 0.12,
+    # 贴回羽化像素（避免 ROI 边界出现硬边）。
+    "roi_feather": 10,
+    # v2.314：主体掩膜丢帧（真机 2026-12-29 22:31 版：5s 切镜后 SAM3 跟丢，
+    # 122–242 帧掩膜只覆盖框内 0.0%，第二段产品一帧都没吃到 ROI 精修）时，
+    # 不拿可能已经冻结的旧包围盒去截一个静态矩形（会撕出硬边、锐到错位的地方），
+    # 改为对该帧整幅做一次很轻的高频回灌：空间均匀、无接缝，产品区照样拿到一层细节。
+    # 1 = 开，0 = 关（关掉即回到"掩膜空就跳过"的旧行为）。
+    "roi_empty_mask_fallback": 1,
+    # 掩膜丢帧整幅回灌的锐化量（比 roi_unsharp 保守，避免全屏浮渣）。
+    "roi_empty_mask_usm": 0.45,
+    # 掩膜丢帧回灌的死区阈值：|x - 3x3模糊| 小于它的当噪点不动，只放大真边缘。
+    "roi_empty_mask_thr": 0.02,
+    # v2.310 教程口径「高密度画布再采样」（ComfyUI-Arbor 的 Tiled Refine 语义）：
+    # 教程的增益不是"同一网格降噪"，而是让窗口在**更高的像素密度**上重新采样一遍
+    # —— 每个 tile 有自己的画布，模型在 2K 网格上讲细节，再落回 1080p 出片，
+    # 落回时高频被保留而不是被平均。旧实现（v2.30x）在窗口原网格上 σ0.5→0 重绘，
+    # 分辨率信息量没变，所以产品本体看不到放大收益（真机 2026-12-29 实测印证）。
+    # 这里把窗口 latent 双三次升到 hd_scale 倍画布再按 hd_sigmas 采样，回落原网格后
+    # 过结构与细节强度双闸，只要掉一个闸就退回原网格重绘（绝不交坏图）。
+    # 1 = 开，0 = 关（关掉即回到 v2.30x 原位重绘）。
+    "hd_resample_enable": 1,
+    # 高密度画布倍率（1.5 = 每边 ×1.5，窗口面积 ×2.25；latent 上执行，不动成片尺寸）。
+    "hd_scale": 1.5,
+    # 高密度采样曲线：教程 Tiled Refine 是"低噪再采样"，起点比区域重绘的 0.5 略低，
+    # 保留结构、只补细节密度。
+    "hd_sigmas": (0.45, 0.24, 0.0),
+    # 单窗高清再采样的 token 预算（升采样后 tokens × hd_scale²，超预算就退回原网格）。
+    "hd_max_tokens": 260000,
+    # v2.312 窗口顶到预算时按时间切片的片间重叠（latent 帧），梯形加权拼接。
+    "hd_slice_overlap": 4,
+    # 高密度回落后的结构相似闸：与原片窗口在掩膜内的相关系数低于此值判为"改内容"，退回。
+    "hd_min_corr": 0.55,
+    # v2.311 产品 ROI 精修的 tile 尺寸（4x 过采样一次吃整块大裁剪会顶显存；
+    # 按 tile 切开逐块 4x→bicubic 回落，再按重叠带羽化拼回，抵消块间接缝）。
+    "roi_tile_px": 384,
+    "roi_tile_overlap": 64,
+    # 原片高频回灌系数：把裁剪区自己的高频（玻璃反光/印刷边缘）叠回精修结果，
+    # 避免纯超分把原片已有纹理替换成"平滑的锐"。
+    "roi_detail_back": 0.25,
 }
+
+# v2.302 产品 ROI 精修用的主体包围盒（apply() 里按帧算好，导出写帧时复用）
+_ROI_STATE = {"boxes": [], "n": 0, "tag": "", "masks": None}
 
 # 终清用的超分模型链：按机上有啥命中（跨机可移植，命中不到就跳过并说明）
 POLISH_MODEL_CHAIN = (
@@ -180,6 +234,30 @@ def _active_config():
     cfg["polish_strength"] = _env_f(
         "BSAI_REFVSR_FIX_POLISH_STRENGTH", cfg["polish_strength"])
     cfg["polish_chunk"] = int(_env_f("BSAI_REFVSR_FIX_POLISH_CHUNK", cfg["polish_chunk"], int))
+    cfg["roi_polish_enable"] = int(
+        _env_f("BSAI_REFVSR_FIX_ROI_POLISH", cfg["roi_polish_enable"], int))
+    cfg["roi_polish_strength"] = _env_f(
+        "BSAI_REFVSR_FIX_ROI_STRENGTH", cfg["roi_polish_strength"])
+    cfg["roi_unsharp"] = _env_f("BSAI_REFVSR_FIX_ROI_UNSHARP", cfg["roi_unsharp"])
+    cfg["roi_pad"] = _env_f("BSAI_REFVSR_FIX_ROI_PAD", cfg["roi_pad"])
+    cfg["roi_feather"] = int(_env_f("BSAI_REFVSR_FIX_ROI_FEATHER", cfg["roi_feather"], int))
+    # v2.310/v2.311 高密度再采样 + ROI tile 精修（env 只做临时 A/B 对照）
+    cfg["hd_resample_enable"] = int(
+        _env_f("BSAI_REFVSR_FIX_HD", cfg["hd_resample_enable"], int))
+    cfg["hd_scale"] = _env_f("BSAI_REFVSR_FIX_HD_SCALE", cfg["hd_scale"])
+    cfg["hd_max_tokens"] = int(_env_f("BSAI_REFVSR_FIX_HD_TOKENS", cfg["hd_max_tokens"], int))
+    cfg["hd_min_corr"] = _env_f("BSAI_REFVSR_FIX_HD_CORR", cfg["hd_min_corr"])
+    cfg["roi_tile_px"] = int(_env_f("BSAI_REFVSR_FIX_ROI_TILE", cfg["roi_tile_px"], int))
+    cfg["roi_detail_back"] = _env_f(
+        "BSAI_REFVSR_FIX_ROI_DETAIL", cfg["roi_detail_back"])
+    raw_hd_sig = os.environ.get("BSAI_REFVSR_FIX_HD_SIGMAS")
+    if raw_hd_sig and raw_hd_sig.strip():
+        try:
+            _hv = [float(v) for v in raw_hd_sig.replace("，", ",").split(",") if v.strip()]
+            if len(_hv) >= 2:
+                cfg["hd_sigmas"] = tuple(_hv)
+        except Exception:
+            pass
     # v2.302: 单窗 tokens 上限 + 窗数上限也开放 env 覆盖。
     # 24GB 卡上 DiT 整块驻留(19.5GB)时，205k tokens/窗的 activation 会把 free 压到
     # 4GB 以内并触发分配器抖动 —— 实测窗口1 首步 2406s、第二步 26min 仍未收尾；
@@ -430,7 +508,7 @@ def _resize_for_track(frames, long_side):
     return y.movedim(1, -1).contiguous()
 
 
-def _track_masks(frames, cfg, tag=""):
+def _track_masks(frames, cfg, tag="", parts_out=None):
     """SAM3 文本跟踪 → 掩膜 [T,H,W]（0..1）。失败抛异常由调用方兜住。
 
     v2.289: `target_text` 支持用 `|` 写多个提示（如 "product|person"），
@@ -484,6 +562,14 @@ def _track_masks(frames, cfg, tag=""):
                 part.unsqueeze(1), size=(tgt_h, tgt_w),
                 mode="bilinear", align_corners=False).squeeze(1)
         part = part.clamp(0.0, 1.0).cpu()
+        # v2.302: 记下每个提示各自的掩膜（产品 ROI 精修只要 "product" 那份，
+        # 不能用 product|person 的并集，否则人脸也会被一起锐化）
+        if parts_out is not None:
+            try:
+                prev = parts_out.get(prompt)
+                parts_out[prompt] = part if prev is None else torch.maximum(prev, part)
+            except Exception:
+                pass
         acc = part if acc is None else torch.maximum(acc, part)
         if len(prompts) > 1 or best_name != prompt:
             _log(f"{tag} SAM3 提示 \"{prompt}\""
@@ -914,6 +1000,100 @@ def _sample_region(model, conditioning, latent_samples, denoise_mask, sigmas, sa
 
 
 # ---------------------------------------------------------------- 主入口
+def _latent_resize(video, hh, ww):
+    """[B,C,T,H,W] latent 逐帧双三次缩放（不碰时间轴、不碰通道）。"""
+    import torch
+    import torch.nn.functional as F
+
+    b, c, t, h, w = [int(v) for v in video.shape]
+    flat = video.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w).float()
+    out = F.interpolate(flat, size=(int(hh), int(ww)), mode="bicubic", align_corners=False)
+    return out.reshape(b, t, c, int(hh), int(ww)).permute(0, 2, 1, 3, 4).contiguous()
+
+
+def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested, cfg, seed):
+    """教程口径「高密度画布再采样」：窗口 latent 升到 hd_scale 画布 → 低噪再采样 → 落回原网格。
+
+    v2.312：窗口本身往往已经顶到单窗 token 预算（真机 42×68×72 = 205632，×2.25 后
+    462672 > 260000，v2.310 的预算闸把 HD 全拦掉了、一次都没跑）。这里改成**按时间切片**：
+    每片单独升画布采样，片间留 hd_slice_overlap 帧重叠做梯形加权，最后沿时间拼回。
+    这样单窗 token 不变，HD 仍然成立。
+
+    返回 [B,C,T,H,W] 的 float 窗口 latent（已回落原尺寸）；失败抛异常由调用方退回原位重绘。
+    """
+    import torch
+
+    hd_scale = float(cfg.get("hd_scale", DEFAULTS["hd_scale"]))
+    hh, ww = int(sub_video.shape[3]), int(sub_video.shape[4])
+    hd_h = max(2, int(round(hh * hd_scale)))
+    hd_w = max(2, int(round(ww * hd_scale)))
+    t_total = int(sub_video.shape[2])
+    budget = float(cfg.get("hd_max_tokens", DEFAULTS["hd_max_tokens"]))
+    sig_hd = cfg.get("hd_sigmas", DEFAULTS["hd_sigmas"])
+
+    t_slice = int(max(2, budget // max(1, hd_h * hd_w)))
+    ov = int(cfg.get("hd_slice_overlap", DEFAULTS.get("hd_slice_overlap", 4)))
+    ov = max(0, min(ov, max(0, t_total // 4)))
+
+    if t_slice >= t_total:
+        starts = [0]
+        spans = [(0, t_total)]
+    else:
+        step = max(1, t_slice - ov)
+        starts = list(range(0, t_total, step))
+        spans = [(s, min(t_total, s + t_slice)) for s in starts]
+        spans = [sp for sp in spans if sp[1] - sp[0] >= 2]
+    _log(f"高密度再采样切片：t={t_total} → {len(spans)} 片 × ≤{t_slice} 帧"
+         f"（重叠 {ov}，画布 {hd_w}x{hd_h}）")
+
+    acc = torch.zeros_like(sub_video, dtype=torch.float32)
+    wacc = torch.zeros((1, 1, t_total, 1, 1), device=sub_video.device, dtype=torch.float32)
+    for s0, s1 in spans:
+        t_len = s1 - s0
+        part = sub_video[:, :, s0:s1]
+        up = _latent_resize(part, hd_h, hd_w)
+        up_samples = _wrap_members([up] + list(audio_members), was_nested)
+        fixed = _sample_region(
+            model, conditioning, up_samples, None, sig_hd, cfg["sampler"],
+            int(seed) + s0 * 3,
+        )
+        fmembers, _ = _extract_members(fixed)
+        if not fmembers or fmembers[0].dim() != 5:
+            raise RuntimeError("高密度采样返回形状异常")
+        got = fmembers[0].to(device=sub_video.device)
+        if (int(got.shape[3]), int(got.shape[4])) != (hd_h, hd_w):
+            raise RuntimeError(f"高密度采样画布不符（{tuple(got.shape)}，期望 {hd_h}x{hd_w}）")
+        down = _latent_resize(got, hh, ww).to(dtype=torch.float32)
+        # 时间维梯形权重：片间重叠区线性交叉，片首片尾不衰减
+        tw = torch.ones(t_len, device=sub_video.device, dtype=torch.float32)
+        if ov > 0 and len(spans) > 1:
+            k = min(ov, t_len // 2)
+            if k > 0:
+                ramp = torch.linspace(0.0, 1.0, k + 2, device=sub_video.device)[1:-1]
+                if s0 > 0:
+                    tw[:k] = ramp
+                if s1 < t_total:
+                    tw[-k:] = ramp.flip(0)
+        acc[:, :, s0:s1] += down * tw.view(1, 1, -1, 1, 1)
+        wacc[:, :, s0:s1] += tw.view(1, 1, -1, 1, 1)
+        del up, up_samples, fixed, got, down
+    out = acc / wacc.clamp(min=1e-6)
+    del acc, wacc
+    return out
+
+
+def _masked_corr(a, b, m):
+    """掩膜内逐通道相关系数（-1~1）的均值，用作"有没有改内容"的闸。"""
+    import torch
+
+    a = a.float() - (a.float() * m).sum() / m.sum().clamp(min=1e-6)
+    b = b.float() - (b.float() * m).sum() / m.sum().clamp(min=1e-6)
+    num = (a * b * m).sum(dim=(2, 3, 4))
+    da = ((a * a) * m).sum(dim=(2, 3, 4)).clamp(min=1e-12).sqrt()
+    db = ((b * b) * m).sum(dim=(2, 3, 4)).clamp(min=1e-12).sqrt()
+    return float((num / (da * db)).mean().item())
+
+
 def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth=0, protect_rows=0):
     """段内局部细节修复。
 
@@ -968,8 +1148,9 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
         return None
 
     # ② SAM3 文本跟踪
+    _parts = {}
     try:
-        frame_masks = _track_masks(frames, cfg, tag=tag)
+        frame_masks = _track_masks(frames, cfg, tag=tag, parts_out=_parts)
     except Exception as exc:
         _log(f"{tag} 跳过：SAM3 跟踪失败 {type(exc).__name__}: {exc}")
         return None
@@ -980,8 +1161,48 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
         except Exception:
             pass
 
+    # v2.303: 主体包围盒必须在面积闸之前落盘 —— 旧位置（拆窗之后）一旦
+    # 「跟踪区域 > 55% → 整段跳过重绘」就直接 return，包围盒永远是 0 帧，
+    # 导出时 ROI 精修跟着被连坐跳过（真机 2026-12-29 17:45 就是这么空转的）。
+    # 包围盒只服务像素域 ROI 精修，与"要不要重绘 latent"无关，所以提前算。
+    try:
+        if int(cfg.get("roi_polish_enable", 1)):
+            _roi_src = _parts.get("product")
+            if _roi_src is None:
+                _roi_src = _parts.get("产品")
+            if _roi_src is None:
+                _roi_src = frame_masks
+                _log(f"{tag} 提示：没单独跟到 \"product\"，产品 ROI 精修改用合并掩膜（人脸可能一起变锐）")
+            _ROI_STATE["boxes"] = _frame_boxes_norm(_roi_src, tag=tag)
+            _ROI_STATE["n"] = int(n_frames)
+            _ROI_STATE["tag"] = str(tag)
+            # v2.312: 连掩膜一起留（贴回按掩膜，不按矩形框）—— 真机 2026-12-29 20:01
+            # 的片子里首帧包围盒 x0.00~0.22/y0.00~0.98 把人物也框进来，矩形 ROI 精修
+            # 4x+USM 直接把人脸放大成"鳞片纹理"，框边还有一条硬缝。
+            try:
+                _ROI_STATE["masks"] = _roi_src.gt(0.5).to("cpu")
+            except Exception:
+                _ROI_STATE["masks"] = None
+    except Exception as exc:
+        _log(f"{tag} 提示：主体包围盒计算失败 {type(exc).__name__}: {exc}（ROI 精修将跳过）")
+        _ROI_STATE["boxes"] = []
+        _ROI_STATE["masks"] = None
+
     # ③ 掩膜面积闸（太小=误检，太大=等于整段重绘）
     ratio = float(frame_masks.mean().item())
+    # v2.303: 并集超上限时不再整段放弃 —— 退回 product 单掩膜只修产品块。
+    # 真机 2026-12-29 17:38：product 14.85% + person 47.94% 并集 62.8% > 55%，
+    # 档61 直接整段跳过（产品和人都没修），用户看到的就是"精修没生效"。
+    if ratio > float(cfg["max_mask_area_ratio"]):
+        _p_only = _parts.get("product") if _parts else None
+        if _p_only is not None:
+            _pr = float(_p_only.mean().item())
+            if float(cfg["min_mask_area_ratio"]) <= _pr <= float(cfg["max_mask_area_ratio"]):
+                _log(f"{tag} 并集掩膜 {ratio:.1%} 超过上限 {float(cfg['max_mask_area_ratio']):.0%}，"
+                     f"改用 product 单掩膜 {_pr:.1%} 只重绘产品块（人脸块本次不重绘，"
+                     f"整幅清晰度仍由终清+ROI 精修负责）")
+                frame_masks = _p_only
+                ratio = _pr
     if ratio < float(cfg["min_mask_area_ratio"]):
         _log(f"{tag} 跳过：跟踪到的「{cfg['target_text']}」占画面 {ratio:.3%} < "
              f"{float(cfg['min_mask_area_ratio']):.2%}（判为误检/没出现）")
@@ -1049,6 +1270,7 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
     out_video = video.clone()
     _prot = int(protect_rows or 0)
     done, per_win, std_pairs = 0, [], []
+    hd_done = 0
     for _wi, (lx0, lx1, ly0, ly1) in enumerate(windows):
         sub_tokens = int(t_lat) * (ly1 - ly0) * (lx1 - lx0)
         sub_video = video[:, :, :, ly0:ly1, lx0:lx1].contiguous()
@@ -1073,24 +1295,78 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
             _mmw.soft_empty_cache()   # v2.297: 窗口之间回收上一块的 activation 峰值
         except Exception:
             pass
-        try:
-            fixed = _sample_region(
-                model_fix, conditioning, sub_samples, None,
-                cfg["sigmas"], cfg["sampler"], int(seed) + _wi * 17,
-            )
-        except Exception as exc:
-            _log(f"{tag} 窗口{_wi + 1} 重绘失败 {type(exc).__name__}: {exc}（这块按原 latent 保留）")
-            continue
+        # v2.310 教程口径：先试「高密度画布再采样」，失败/掉闸再退回原网格重绘。
+        _hd_on = int(cfg.get("hd_resample_enable", DEFAULTS["hd_resample_enable"]))
+        _hd_scale = float(cfg.get("hd_scale", DEFAULTS["hd_scale"]))
+        _hd_tokens = sub_tokens * (_hd_scale ** 2)
+        # v2.313: 预算闸按「单帧画布」判，不再按整窗判。
+        # 真机 2026-12-29 21:20 四个窗口全是 42×68×72 = 205632，×2.25 = 462672，
+        # 旧闸按整窗算 → 4 个窗口一次 HD 都没跑（日志『不做高密度再采样』×4）。
+        # 现在只要一帧升画布装得下就进 _sample_region_hd，由它自己按时间切片。
+        _hd_frame_tokens = (ly1 - ly0) * (lx1 - lx0) * (_hd_scale ** 2)
+        _hd_budget = float(cfg.get("hd_max_tokens", DEFAULTS["hd_max_tokens"]))
+        _hd_ok = bool(_hd_on and _hd_scale > 1.01 and _hd_frame_tokens <= _hd_budget)
+        if _hd_on and not _hd_ok:
+            _log(f"{tag} 窗口{_wi + 1} 不做高密度再采样（单帧画布 {_hd_frame_tokens:.0f} tokens"
+                 f" > 预算 {int(_hd_budget)}），改原位重绘")
+        fixed = None
+        hd_used = False
+        if _hd_ok:
+            try:
+                import comfy.model_management as _mmh
+
+                _mmh.soft_empty_cache()
+            except Exception:
+                pass
+            try:
+                _hd_fixed = _sample_region_hd(
+                    model_fix, conditioning, sub_video, list(members[1:]), was_nested,
+                    cfg, int(seed) + _wi * 17,
+                )
+                fixed = _wrap_members([_hd_fixed] + list(members[1:]), was_nested)
+                hd_used = True
+                _log(f"{tag} 窗口{_wi + 1} 高密度再采样：画布 ×{_hd_scale:g}"
+                     f"（{_hd_fixed.shape[4]}x{_hd_fixed.shape[3]}）→ 落回 {lx1 - lx0}x{ly1 - ly0}，"
+                     f"σ={'/'.join(f'{v:g}' for v in cfg.get('hd_sigmas', DEFAULTS['hd_sigmas']))}")
+                del _hd_fixed
+            except Exception as exc:  # noqa: BLE001
+                _log(f"{tag} 窗口{_wi + 1} 高密度再采样失败 {type(exc).__name__}: {exc}"
+                     f"（退回原位重绘）")
+                fixed = None
+                hd_used = False
+        if fixed is None:
+            try:
+                fixed = _sample_region(
+                    model_fix, conditioning, sub_samples, None,
+                    cfg["sigmas"], cfg["sampler"], int(seed) + _wi * 17,
+                )
+            except Exception as exc:
+                _log(f"{tag} 窗口{_wi + 1} 重绘失败 {type(exc).__name__}: {exc}（这块按原 latent 保留）")
+                continue
         if fixed is None:
             _log(f"{tag} 窗口{_wi + 1} 重绘返回空（这块按原 latent 保留）")
             continue
 
         # ⑧ 掩膜混合贴回（latent 空间：mask=1 取重绘结果，mask=0 逐位保留原 latent）
         fixed_members, _ = _extract_members(fixed)
-        if not fixed_members or tuple(fixed_members[0].shape) != tuple(sub_video.shape):
-            got = tuple(fixed_members[0].shape) if fixed_members else None
-            _log(f"{tag} 窗口{_wi + 1} 形状不符（得到 {got}，期望 {tuple(sub_video.shape)}），跳过这块")
+        if not fixed_members:
+            _log(f"{tag} 窗口{_wi + 1} 重绘返回空成员，跳过这块")
             continue
+        if tuple(fixed_members[0].shape) != tuple(sub_video.shape):
+            # v2.310: 高密度回落若差一两格，按窗口尺寸补齐；仍不符则跳过
+            try:
+                _f0 = fixed_members[0]
+                if _f0.dim() == 5 and tuple(_f0.shape[:3]) == tuple(sub_video.shape[:3]):
+                    fixed_members[0] = _latent_resize(
+                        _f0.to(sub_video.device), int(sub_video.shape[3]), int(sub_video.shape[4]))
+                elif _f0.dim() == 5:
+                    raise ValueError
+                else:
+                    raise ValueError
+            except Exception:
+                got = tuple(fixed_members[0].shape) if fixed_members else None
+                _log(f"{tag} 窗口{_wi + 1} 形状不符（得到 {got}，期望 {tuple(sub_video.shape)}），跳过这块")
+                continue
         fix_v = fixed_members[0].to(device=sub_video.device, dtype=torch.float32)
         m = sub_mask.to(device=sub_video.device, dtype=torch.float32)
         denom = m.sum().clamp(min=1e-6)
@@ -1105,10 +1381,40 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
             _log(f"{tag} 窗口{_wi + 1} 跳过：重绘区细节强度异常（原 {std_o:.4f} → 修后 {std_f:.4f}，"
                  f"疑被低噪重绘洗掉/放大），这块按原 latent 保留")
             continue
+        # v2.310: 高密度再采样必须"补细节不改内容" —— 掩膜内结构相关性掉闸就整块退回原位重绘结果
+        if hd_used:
+            try:
+                _corr = _masked_corr(fix_v, base_v, m)
+                _cmin = float(cfg.get("hd_min_corr", DEFAULTS["hd_min_corr"]))
+                if _corr < _cmin:
+                    _log(f"{tag} 窗口{_wi + 1} 高密度结果结构相关性 {_corr:.2f} < {_cmin:.2f}"
+                         f"（可能改动了画面内容），退回原位重绘")
+                    try:
+                        import comfy.model_management as _mmc
+
+                        _mmc.soft_empty_cache()
+                    except Exception:
+                        pass
+                    fixed2 = _sample_region(
+                        model_fix, conditioning, sub_samples, None,
+                        cfg["sigmas"], cfg["sampler"], int(seed) + _wi * 17,
+                    )
+                    f2m, _ = _extract_members(fixed2)
+                    if f2m and tuple(f2m[0].shape) == tuple(sub_video.shape):
+                        fix_v = f2m[0].to(device=sub_video.device, dtype=torch.float32)
+                        hd_used = False
+                        std_f = _region_std(fix_v)
+                    else:
+                        _log(f"{tag} 窗口{_wi + 1} 退回重绘形状不符，这块按原 latent 保留")
+                        continue
+            except Exception as exc:  # noqa: BLE001
+                _log(f"{tag} 窗口{_wi + 1} 结构相关性检查失败 {type(exc).__name__}: {exc}（沿用高密度结果）")
 
         blended_sub = base_v * (1.0 - m) + fix_v * m
         out_video[:, :, :, ly0:ly1, lx0:lx1] = blended_sub.to(out_video.dtype)
         done += 1
+        if hd_used:
+            hd_done += 1
         std_pairs.append([round(std_o, 4), round(std_f, 4)])
         per_win.append([lx0, ly0, lx1, ly1, sub_tokens])
 
@@ -1132,6 +1438,8 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
             "mask_ratio": ratio,
             "lora": lora_note,
             "sigmas": list(cfg["sigmas"]),
+            "hd_windows": hd_done,
+            "hd_scale": float(cfg.get("hd_scale", DEFAULTS["hd_scale"])),
             "blend": "latent",
             "detail_std": std_pairs[0] if len(std_pairs) == 1 else None,
         },
@@ -1223,6 +1531,264 @@ def _polish_batch(mdl, part, strength):
     return torch.cat(outs, dim=0)
 
 
+def _frame_boxes_norm(frame_masks, tag=""):
+    """逐帧主体包围盒（归一化 0~1），供产品 ROI 精修复用。
+
+    frame_masks: [T,H,W] 0..1（`_track_masks` 的产物）。空帧沿用相邻帧盒子；
+    再按时间轴做 ±2 帧的膨胀平滑，避免瓶子边缘在帧间抖动成锯齿。
+    """
+    import torch
+
+    if frame_masks is None or frame_masks.dim() != 3:
+        return []
+    t, h, w = [int(v) for v in frame_masks.shape]
+    binary = (frame_masks > 0.5)
+    boxes = []
+    last = None
+    for f in range(t):
+        m = binary[f]
+        if not bool(m.any()):
+            boxes.append(last)
+            continue
+        ys = torch.nonzero(m.any(dim=1), as_tuple=False).flatten()
+        xs = torch.nonzero(m.any(dim=0), as_tuple=False).flatten()
+        if ys.numel() == 0 or xs.numel() == 0:
+            boxes.append(last)
+            continue
+        last = [float(xs[0]) / w, float(ys[0]) / h,
+                float(xs[-1] + 1) / w, float(ys[-1] + 1) / h]
+        boxes.append(last)
+    filled = [b for b in boxes if b]
+    if not filled:
+        return []
+    first = filled[0]
+    boxes = [b if b else list(first) for b in boxes]
+    # ±2 帧膨胀平滑（只扩不缩，保证产品边缘始终在框内）
+    smooth = []
+    for i in range(t):
+        lo = max(0, i - 2)
+        hi = min(t, i + 3)
+        win = boxes[lo:hi]
+        smooth.append([min(b[0] for b in win), min(b[1] for b in win),
+                       max(b[2] for b in win), max(b[3] for b in win)])
+    _log(f"{tag} 主体包围盒：{t} 帧，"
+         f"首帧 x{boxes[0][0]:.2f}~{boxes[0][2]:.2f} / y{boxes[0][1]:.2f}~{boxes[0][3]:.2f}"
+         f"（已做 ±2 帧膨胀平滑，供产品 ROI 精修）")
+    return smooth
+
+
+def _feather_weight(h, w, feather, dtype, device):
+    """矩形羽化权重 [1,h,w,1]：边框 feather 像素内线性过渡到 0。"""
+    import torch
+
+    f = max(1.0, float(feather))
+    ys = torch.arange(h, device=device, dtype=torch.float32)
+    xs = torch.arange(w, device=device, dtype=torch.float32)
+    dy = torch.minimum(ys, ys.flip(0)) / f
+    dx = torch.minimum(xs, xs.flip(0)) / f
+    wy = dy.clamp(0.0, 1.0)
+    wx = dx.clamp(0.0, 1.0)
+    wgt = torch.minimum(wy[:, None], wx[None, :])
+    return wgt.to(dtype=dtype)[None, :, :, None]
+
+
+def _tile_weight(th, tw, overlap, device, dtype):
+    """tile 拼接权重 [1,th,tw,1]：四边 overlap 像素内升到 1，中心恒 1。"""
+    import torch
+
+    def _ramp(n):
+        v = torch.ones(n, device=device, dtype=torch.float32)
+        k = max(1, min(int(overlap), n // 2))
+        ramp = torch.linspace(0.0, 1.0, k + 2, device=device, dtype=torch.float32)[1:-1]
+        v[:k] = ramp
+        v[-k:] = ramp.flip(0)
+        return v
+
+    wy = _ramp(th)[:, None]
+    wx = _ramp(tw)[None, :]
+    return torch.minimum(wy, wx).to(dtype=dtype)[None, :, :, None]
+
+
+def _roi_polish_crop_tiled(mdl, crop, upscale, cfg):
+    """把裁剪区按 tile 切开逐块 4x→bicubic 回落，再按重叠带加权拼回（v2.311）。
+
+    整块一次 4x 在 24GB 卡上会把 activation 顶满（产品特写框 900×800 → 3600×3200），
+    而且整块超分对边缘的增益不如分块稳。tile 拼接后统一叠「原片高频回灌 + USM」。
+    """
+    import torch
+    import torch.nn.functional as F
+    import comfy.utils
+
+    tile = max(96, int(cfg.get("roi_tile_px", DEFAULTS["roi_tile_px"])))
+    ov = max(8, int(cfg.get("roi_tile_overlap", DEFAULTS["roi_tile_overlap"])))
+    halo = max(16, ov // 2)          # 外扩带：只用来喂模型上下文，结果里丢掉，避免块边暗边
+    detail_back = float(cfg.get("roi_detail_back", DEFAULTS["roi_detail_back"]))
+    amt = float(cfg.get("roi_unsharp", DEFAULTS["roi_unsharp"]))
+
+    _, ch_px, cw_px, _ = [int(v) for v in crop.shape]
+    acc = torch.zeros_like(crop)
+    wacc = torch.zeros((1, ch_px, cw_px, 1), device=crop.device, dtype=crop.dtype)
+    step = max(32, tile - ov)
+    ys = list(range(0, max(1, ch_px - ov), step))
+    xs = list(range(0, max(1, cw_px - ov), step))
+    for ty in ys:
+        for tx in xs:
+            y0, x0 = int(ty), int(tx)
+            y1, x1 = min(ch_px, y0 + tile), min(cw_px, x0 + tile)
+            th, tw = y1 - y0, x1 - x0
+            if th < 32 or tw < 32:
+                continue
+            # 带外扩的取样区（贴边时自动裁掉），超分后只取中间 core，块边伪影留在 halo 里
+            ey0, ex0 = max(0, y0 - halo), max(0, x0 - halo)
+            ey1, ex1 = min(ch_px, y1 + halo), min(cw_px, x1 + halo)
+            part = crop[:, ey0:ey1, ex0:ex1]
+            ph, pw = ey1 - ey0, ex1 - ex0
+            up = upscale.upscale(mdl, part.detach())
+            if not torch.is_tensor(up):
+                up = up[0]
+            sy0, sx0 = (y0 - ey0) * 4, (x0 - ex0) * 4
+            sy1, sx1 = sy0 + th * 4, sx0 + tw * 4
+            core = up[:, sy0:sy1, sx0:sx1]
+            down = comfy.utils.common_upscale(
+                core.movedim(-1, 1), tw, th, "bicubic", "disabled"
+            ).movedim(1, -1).clamp(0.0, 1.0)
+            # 超分模型可能在 CPU 上算，结果必须搬回裁剪区所在设备再累加
+            down = down.to(device=crop.device, dtype=crop.dtype)
+            del up, core, part
+            w = _tile_weight(th, tw, ov, crop.device, crop.dtype)
+            acc[:, y0:y1, x0:x1] += down * w
+            wacc[:, y0:y1, x0:x1] += w
+            del down
+    sharp = acc / wacc.clamp(min=1e-6)
+    del acc, wacc
+    if detail_back > 0.01:
+        # 原片高频回灌：保住玻璃反光/印刷笔画的原结构，别让超分把纹理"抹平后重画"
+        base_blur = F.avg_pool2d(crop.movedim(-1, 1), 5, 1, 2).movedim(1, -1)
+        base_blur = F.interpolate(base_blur.movedim(-1, 1), size=(ch_px, cw_px),
+                                  mode="bicubic", align_corners=False).movedim(1, -1)
+        sharp = (sharp + (crop - base_blur) * detail_back).clamp(0.0, 1.0)
+        del base_blur
+    if amt > 0.01:
+        blur = F.avg_pool2d(sharp.movedim(-1, 1), 3, 1, 1).movedim(1, -1)
+        sharp = (sharp + (sharp - blur) * amt).clamp(0.0, 1.0)
+        del blur
+    return sharp
+
+
+def _mask_patch(mask_hw, rect_px, frame_h, frame_w, ch_px, cw_px, device, dtype):
+    """把跟踪分辨率的逐帧掩膜裁剪到 ROI 框内，再放大到框尺寸（带膨胀+羽化）。
+
+    返回值 [1,ch_px,cw_px,1]，0~1；掩膜与框错配时覆盖会很低，调用方据此跳过该帧。
+    """
+    import torch
+    import torch.nn.functional as F
+
+    y0, y1, x0, x1 = rect_px
+    mh, mw = int(mask_hw.shape[0]), int(mask_hw.shape[1])
+    ty0 = int(round(y0 / max(1, frame_h) * mh))
+    ty1 = int(round(y1 / max(1, frame_h) * mh))
+    tx0 = int(round(x0 / max(1, frame_w) * mw))
+    tx1 = int(round(x1 / max(1, frame_w) * mw))
+    ty1 = max(ty0 + 1, min(mh, ty1))
+    tx1 = max(tx0 + 1, min(mw, tx1))
+    sub = mask_hw[ty0:ty1, tx0:tx1].to(device=device, dtype=torch.float32)[None, None]
+    sub = F.interpolate(sub, size=(int(ch_px), int(cw_px)), mode="bilinear", align_corners=False)
+    sub = F.max_pool2d(sub, 5, 1, 2)          # 轻微膨胀，把印刷边缘/反光带一起纳入
+    sub = F.avg_pool2d(sub, 9, 1, 4)          # 羽化，避免掩膜边界出现硬缝
+    return sub.clamp(0.0, 1.0).movedim(1, -1).to(dtype=dtype)
+
+
+def _roi_polish_frames(mdl, frames, cfg, offset=0):
+    """产品 ROI 精修：主体包围盒内分块 4x 过采样 → 双三次回落 → 高频回灌 → USM → 羽化贴回。
+
+    与整帧终清的区别：整帧终清是 area 回落，等于把 4x 的高频再平均掉；这里
+    回落用 bicubic 并叠一层 USM，主体（产品/人）区域的高频是净增益，且只改
+    主体框内像素，背景与人脸不变锐。
+    """
+    import torch
+    import comfy.utils
+    from comfy_extras.nodes_upscale_model import ImageUpscaleWithModel
+
+    boxes = _ROI_STATE.get("boxes") or []
+    if not boxes or len(boxes) != int(_ROI_STATE.get("n", 0)):
+        return frames, 0
+    masks = _ROI_STATE.get("masks")
+    total = int(frames.shape[0])
+    if len(boxes) < offset + total:
+        return frames, 0
+    use_mask = bool(masks is not None and int(masks.shape[0]) >= offset + total)
+    if not use_mask:
+        _log("产品 ROI 精修：没有逐帧主体掩膜，退回矩形框贴回（人脸可能被一起变锐）")
+    strength = float(cfg.get("roi_polish_strength", DEFAULTS["roi_polish_strength"]))
+    pad = float(cfg.get("roi_pad", DEFAULTS["roi_pad"]))
+    feather = int(cfg.get("roi_feather", DEFAULTS["roi_feather"]))
+    upscale = ImageUpscaleWithModel()
+
+    out = frames.detach().float().clamp(0.0, 1.0)
+    h, w = int(out.shape[1]), int(out.shape[2])
+    touched = 0
+    fell_back = 0
+    for i in range(total):
+        bx0, by0, bx1, by1 = boxes[offset + i]
+        # 外扩 + 反归一化到像素
+        cw, ch = (bx1 - bx0), (by1 - by0)
+        x0 = int(max(0, (bx0 - cw * pad) * w))
+        x1 = int(min(w, (bx1 + cw * pad) * w))
+        y0 = int(max(0, (by0 - ch * pad) * h))
+        y1 = int(min(h, (by1 + ch * pad) * h))
+        if x1 - x0 < 32 or y1 - y0 < 32:
+            continue
+        if (x1 - x0) * (y1 - y0) > 0.75 * w * h:   # 框几乎等于整幅 → 交给整帧终清
+            continue
+        crop = out[i:i + 1, y0:y1, x0:x1]
+        cw_px, ch_px = int(crop.shape[2]), int(crop.shape[1])
+        if use_mask:
+            msub = _mask_patch(masks[offset + i], (y0, y1, x0, x1), h, w, ch_px, cw_px,
+                               out.device, out.dtype)
+            cov = float(msub.mean().item())
+            if cov < 0.02:
+                # 掩膜在这一帧不覆盖包围盒 → 框和主体已经错配，不拿它截静态矩形，
+                # 也别白跑一遍 4x tile（v2.314：掩膜闸提到超分之前）
+                if int(cfg.get("roi_empty_mask_fallback", DEFAULTS["roi_empty_mask_fallback"])):
+                    # v2.314：改整幅轻量高频回灌（均匀、无接缝），产品区仍拿一层细节。
+                    # 带死区：只放大超过阈值的真边缘，噪点与平坦区不动，避免全屏浮渣。
+                    fb = float(cfg.get("roi_empty_mask_usm", DEFAULTS["roi_empty_mask_usm"]))
+                    thr = float(cfg.get("roi_empty_mask_thr", DEFAULTS["roi_empty_mask_thr"]))
+                    g = out[i:i + 1]
+                    soft = torch.nn.functional.avg_pool2d(
+                        torch.nn.functional.pad(g, (1, 1, 1, 1), mode="replicate"), 3, 1)
+                    diff = g - soft
+                    excess = diff.sign() * (diff.abs() - thr).clamp(min=0.0)
+                    out[i:i + 1] = (g + excess * fb).clamp(0.0, 1.0)
+                    fell_back += 1
+                    del g, soft, diff, excess, crop, msub
+                else:
+                    _log(f"产品 ROI 精修第 {offset + i} 帧跳过：主体掩膜只覆盖框内 {cov:.1%}")
+                    del crop, msub
+                continue
+        try:
+            sharp = _roi_polish_crop_tiled(mdl, crop, upscale, cfg)
+            wgt = _feather_weight(ch_px, cw_px, feather, out.dtype, out.device) * strength
+            if use_mask:
+                wgt = wgt * msub
+            merged = crop * (1.0 - wgt) + sharp.to(out.dtype) * wgt
+            out[i:i + 1, y0:y1, x0:x1] = merged
+            touched += 1
+            del sharp, wgt, merged, crop
+        except Exception as exc:  # noqa: BLE001
+            _log(f"产品 ROI 精修第 {offset + i} 帧失败（该帧保持原样）：{exc}")
+            continue
+    if touched:
+        _log(f"v2.314 产品 ROI 精修：{touched}/{total} 帧掩膜内（主体框内 {int(cfg.get('roi_tile_px', DEFAULTS['roi_tile_px']))}px "
+             f"tile 4x→bicubic 回落 + 原片高频回灌 {float(cfg.get('roi_detail_back', DEFAULTS['roi_detail_back'])):.2f} "
+             f"+ USM {float(cfg.get('roi_unsharp', DEFAULTS['roi_unsharp'])):.2f}，"
+             f"贴回强度 {strength:.2f}，外扩 {pad:.0%}，羽化 {feather}px）")
+    if fell_back:
+        _log(f"v2.314 掩膜丢帧回落：{fell_back}/{total} 帧（主体掩膜覆盖 <2%，改整幅高频回灌 "
+             f"USM {float(cfg.get('roi_empty_mask_usm', DEFAULTS['roi_empty_mask_usm'])):.2f}，不截静态框）")
+    return out, touched
+
+
 def polish_enabled():
     """终清是否对本轮生效：档61 在跑 + 开关打开 + 本机有模型。"""
     cfg = _run_cfg_from_extender()
@@ -1244,6 +1810,13 @@ def maybe_polish_frames(images):
 
     if images is None:
         return images
+    # v2.315：先贴真字（参考产品图透视贴回），再走超分终清，让贴片与画面吃同一条
+    # 高频链、回灌同量级颗粒——出片即成品，而不是出片后再补一刀。
+    try:
+        from bsai_h3_label_paste import maybe_paste_labels
+        images = maybe_paste_labels(images)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"v2.315 标签透视贴片跳过（{exc}）")
     if not polish_enabled():
         return images
     cfg = _run_cfg_from_extender() or dict(DEFAULTS)
@@ -1277,7 +1850,25 @@ def maybe_polish_frames(images):
             first = False
         del part
     out = torch.cat(out, dim=0)
+    # v2.302: 整帧终清之后再补一遍「产品 ROI 精修」——只修 SAM3 跟到的主体框内，
+    # 让产品特写真正拿到 4x 过采样的高频，而不是被 area 回落平均掉。
+    if int(cfg.get("roi_polish_enable", DEFAULTS["roi_polish_enable"])):
+        if len(_ROI_STATE.get("boxes") or []) == n:
+            try:
+                out, _touched = _roi_polish_frames(mdl, out, cfg)
+            except Exception as exc:  # noqa: BLE001
+                _log(f"产品 ROI 精修失败，按整帧终清结果继续（{exc}）")
+        else:
+            _log(f"产品 ROI 精修跳过：主体包围盒 {len(_ROI_STATE.get('boxes') or [])} 帧"
+                 f" ≠ 成片 {n} 帧（多为多段合并导出）")
     _POLISH_LOG["frames"] += n
+    # v2.315: 最后一道「段首产品卡」——用参考图整瓶的真像素替换模型画的瓶，
+    # 放在整帧终清与 ROI 精修之后，卡片像素不再被超分/锐化二次加工。
+    try:
+        from bsai_h3_label_paste import maybe_product_cards
+        out = maybe_product_cards(out, cfg)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"v2.315 段首产品卡跳过（{exc}）")
     if was_u8:
         out = out.mul(255.0).add_(0.5).clamp_(0, 255).to(torch.uint8)
     return out

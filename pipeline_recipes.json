@@ -260,6 +260,58 @@
    "steps": 6
   }
  },
+ "BSAI-Arbor Tiled 2K Refine (4-tile spatial, sigma-descend, region redraw)": {
+  "denoise": 1.0,
+  "refine_denoise": 0.62,
+  "refine_enable": true,
+  "refine_steps": 3,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "beta",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": false,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.62,
+   "refine_enable": true,
+   "refine_steps": 3,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "beta",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
+ "BSAI-Arbor分块2K精修 (4块空间二采+σ递减+局部重绘)": {
+  "denoise": 1.0,
+  "refine_denoise": 0.62,
+  "refine_enable": true,
+  "refine_steps": 3,
+  "refine_upscale_factor": 2.0,
+  "sampler_name": "euler",
+  "scheduler": "beta",
+  "shift_audio": 3.0,
+  "shift_video": 12.0,
+  "speed_preset": "custom",
+  "steps": 6,
+  "tunable": false,
+  "widgets": {
+   "denoise": 1.0,
+   "refine_denoise": 0.62,
+   "refine_enable": true,
+   "refine_steps": 3,
+   "refine_upscale_factor": 2.0,
+   "sampler_name": "euler",
+   "scheduler": "beta",
+   "shift_audio": 3.0,
+   "shift_video": 12.0,
+   "steps": 6
+  }
+ },
  "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)": {
   "denoise": 1.0,
   "refine_denoise": 0.45,
