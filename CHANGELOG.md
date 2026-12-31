@@ -1,4 +1,45 @@
-## v14.499 v2.333：档62 高密度再采样「8/8 全灭」根因闭环 —— 段计划类型白名单 + 降档必须补 AV 打包
+## v14.500 v2.335：档62 后处理三层默认全关 —— 学档63 的「不加后处理」路线
+
+**真机对照（2026-12-31 20:12，两条同脚本同参考图）**
+
+| | 档62 `_1798719163`（三层后处理全开） | 档63 `_1798720295`（零后处理） |
+|---|---|---|
+| 罐身标签 | `etfatey` 类乱码 | `BAUME EN EAU / À LA ROSE NOIRE / BLACK ROSE / SKIN INFUSION CREAM / Plumping & Radiance / sisley` 逐行对上参考图 |
+| lap_var（480×272 灰度） | 1033.6 | 566.4 |
+| 闪烁（前/后半段残差） | 5.44 / 3.69 | 8.43 / 6.48 |
+| 耗时 | 59:13 | 16:41 |
+
+档63 的日志本身就是答案：`00:16:41` 二采结束（`内容闸门 0.996 保留二采`）后直接 encode，
+**没有 RefVSR 重绘、没有 4x 终清、没有 ROI、没有 ESRGAN**；而且这一轮 Hourglass 还因为
+`画布 352x1088 不是 64 的整数倍` 整段回退原生 50 层 —— 即"好看的那一版"= 一采 + 2K 二采的原生输出。
+
+**机制（三条，都指向"后处理把已经对的字改烂"）**
+
+1. 产品区低噪重绘（`hd_resample_enable` / 区域重绘）的条件里同时带 @图2、@图3 两套标签
+   （段绑定 v2.333 仍未装配上），模型必然混写成第三种字 —— `etfatey` 的出处；
+2. 整帧 4x 过采样 → area 回原尺寸（`polish_enable`）：文字边缘先被平均掉，再由 USM 锐化补回，
+   于是 lap_var 反而更高（1033 vs 566）—— 数值上的"更锐"是假锐；
+3. ROI 精修 `roi_unsharp=0.3` 在 1920 空间把残存笔画的中间调一起拉硬，进一步把字推向"像字但不是字"。
+
+**改法（只动插件内部，采样配方一个字不动）**
+
+- `bsai_h3_refvsr_fix.py`：新增总闸 `DEFAULTS["redraw_enable"]=1`；`apply()` 在 SAM3 跟踪与包围盒
+  落盘**之后**按 `redraw_enable` 早退（掩膜必须照建，导出端时间轴锁定要用）；包围盒/掩膜落盘条件由
+  `roi_polish_enable` 扩为 `roi_polish_enable or temporal_lock_enable`；`maybe_polish_frames()` 末尾的
+  时间轴锁定抽成 `_apply_temporal_lock()`，`polish_enable=0` 早退分支改为 `return _apply_temporal_lock(images)`
+  —— 事件锁不再被终清开关连坐。
+- `extender.py` 档62 分支：`redraw_enable=0`、`hd_resample_enable=0`、`polish_enable=0`、
+  `roi_polish_enable=0`、`roi_empty_mask_fallback=0`；**保留** 二采 3 步 σ0.62/6 块 2x、出片 1920×1088 硬锁、
+  音频 12 步下限、段内参考绑定、产品区时间轴锁定。判读行：`v2.335 档62 后处理三层默认全关: …`。
+
+**离线验证**：`py_compile` rc=0；`tools/check_pipeline_recipes.py` 全绿。单测（monkeypatch `_track_masks` /
+`_decode_video_frames`）：`redraw=0` → `apply()` 返回 None 且 `_ROI_STATE` 仍拿到 12 帧掩膜与包围盒；
+`polish=0` → `maybe_polish_frames()` 返回原帧且**仍调用**时间轴锁定（日志 `[H3 TemporalLock] 跳过：没有逐帧
+主体掩膜` 说明入口确实走到了）；`redraw=1` 时不早退。
+
+**回退**：把上述五个键改回 1（档61 不受影响，`DEFAULTS["redraw_enable"]=1`）。
+
+
 
 **真机（2026-12-31 17:38:06 起渲 → 18:15:47 结束，`Prompt executed in 00:37:41`，
 成片 `h3_clip_2456_1_1798712062.mp4` 15,753,873 B / 243 帧 / 1920×1088）**

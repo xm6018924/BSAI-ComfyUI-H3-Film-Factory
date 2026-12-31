@@ -129,6 +129,12 @@ DEFAULTS = {
     # 后处理，不动任何采样参数、不动 latent 几何、不动画布朝向。
     # 1 = 开，0 = 关。
     "polish_enable": 1,
+    # v2.335 (2026-12-31): 「latent 局部重绘」总闸（1 = 开，0 = 关）。
+    # 真机档63（原生 2K 双采 + 零后处理）罐身标签逐行对上参考图，档62 同部位是
+    # `etfatey` 类乱码 —— 机制是低噪重绘把两支产品的标签条件混写，再被 4x→area
+    # 抹掉边缘、USM 假装锐利。关掉本闸后：成片像素全部来自模型自己的 2K 二采，
+    # 但 SAM3 跟踪照跑（掩膜/包围盒留给导出端时间轴锁定，事件锁不跟着一起死）。
+    "redraw_enable": 1,
     # 混合强度：1.0 = 全用超分结果（最锐），<1 与原始帧线性混合（更保守）。
     "polish_strength": 1.0,
     # 每批处理帧数：4x 过采样单帧 1920×1088→7680×4352，批太大会顶显存。
@@ -1478,7 +1484,7 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
     # 导出时 ROI 精修跟着被连坐跳过（真机 2026-12-29 17:45 就是这么空转的）。
     # 包围盒只服务像素域 ROI 精修，与"要不要重绘 latent"无关，所以提前算。
     try:
-        if int(cfg.get("roi_polish_enable", 1)):
+        if int(cfg.get("roi_polish_enable", 1)) or int(cfg.get("temporal_lock_enable", 0)):
             _roi_src = _parts.get("product")
             if _roi_src is None:
                 _roi_src = _parts.get("产品")
@@ -1499,6 +1505,14 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
         _log(f"{tag} 提示：主体包围盒计算失败 {type(exc).__name__}: {exc}（ROI 精修将跳过）")
         _ROI_STATE["boxes"] = []
         _ROI_STATE["masks"] = None
+
+    # v2.335 (2026-12-31): redraw_enable=0 → 不重绘 latent，成片像素全部来自模型
+    # 自己的 2K 二采（档63 那条"干净路线"的等价物）。放在 SAM3 跟踪与包围盒之后：
+    # 掩膜必须照建，导出端的产品区时间轴锁定要用它。
+    if not int(cfg.get("redraw_enable", DEFAULTS["redraw_enable"])):
+        _log(f"{tag} v2.335 redraw_enable=0：跳过 latent 局部重绘（像素全部来自 2K 二采），"
+             f"SAM3 掩膜/包围盒已留用（{_ROI_STATE['n']} 帧，供导出端时间轴锁定）")
+        return None
 
     # ③ 掩膜面积闸（太小=误检，太大=等于整段重绘）
     ratio = float(frame_masks.mean().item())
@@ -2164,6 +2178,22 @@ def polish_enabled():
     return True
 
 
+def _apply_temporal_lock(images):
+    """v2.335: 产品区时间轴锁定单列。
+
+    它是"同一条标签不逐帧换字"的时域滤波，与超分/锐化链无关；旧实现把它塞在
+    终清函数末尾，`polish_enable=0` 时直接 return，等于把事件锁一起关掉。
+    """
+    try:
+        _tl_cfg = _run_cfg_from_extender() or {}
+        if int(_tl_cfg.get("temporal_lock_enable", 0)):
+            from bsai_h3_temporal_lock import maybe_lock_product
+            images = maybe_lock_product(images, _tl_cfg, masks=_ROI_STATE.get("masks"))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"v2.328 产品区时间轴锁定跳过（{exc}）")
+    return images
+
+
 def maybe_polish_frames(images):
     """导出写帧前的整帧终清入口（不是档61 / 关掉 / 缺模型时原样返回）。
 
@@ -2189,7 +2219,8 @@ def maybe_polish_frames(images):
     except Exception as exc:  # noqa: BLE001
         _log(f"v2.315 标签透视贴片跳过（{exc}）")
     if not polish_enabled():
-        return images
+        # v2.335: 终清/ROI 关掉（档62 默认口径）时，产品区时间轴锁定仍然生效。
+        return _apply_temporal_lock(images)
     cfg = _run_cfg_from_extender() or dict(DEFAULTS)
     mdl, name = _polish_model()
     if mdl is None:
@@ -2243,13 +2274,7 @@ def maybe_polish_frames(images):
     # v2.328: 产品区时间轴锁定 —— 模型在 960 一采里画不出真笔画，二采/窗口又各自
     # 低噪重抽，标签字每帧换一次（真机量测产品区残差 9.08 vs 背景 1.49）。这里只在
     # SAM3 产品掩膜内做 3 帧中值 + IIR，把逐帧重抽压住；位置/光影/运动全保留。
-    try:
-        _tl_cfg = _run_cfg_from_extender() or {}
-        if int(_tl_cfg.get("temporal_lock_enable", 0)):
-            from bsai_h3_temporal_lock import maybe_lock_product
-            out = maybe_lock_product(out, _tl_cfg, masks=_ROI_STATE.get("masks"))
-    except Exception as exc:  # noqa: BLE001
-        _log(f"v2.328 产品区时间轴锁定跳过（{exc}）")
+    out = _apply_temporal_lock(out)
     _POLISH_LOG["frames"] += n
     # v2.315: 最后一道「段首产品卡」——用参考图整瓶的真像素替换模型画的瓶，
     # 放在整帧终清与 ROI 精修之后，卡片像素不再被超分/锐化二次加工。

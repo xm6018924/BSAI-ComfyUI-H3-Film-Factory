@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident+v2274-tela-verified-before-prune+v2328-temporal-lock-mask-pass+v2329-seg-ref-bind+v2330-audio12-all-pipelines+antclip+v2331-hd-slice-step-trace+hd-dtype+hd-per-slice-fallback+seg-cut-seconds-fallback+seg-parse-diag+v2332-hd-fallback-av-pack+seg-plan-type-whitelist+seg-plan-live-log"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident+v2274-tela-verified-before-prune+v2328-temporal-lock-mask-pass+v2329-seg-ref-bind+v2330-audio12-all-pipelines+antclip+v2331-hd-slice-step-trace+hd-dtype+hd-per-slice-fallback+seg-cut-seconds-fallback+seg-parse-diag+v2332-hd-fallback-av-pack+seg-plan-type-whitelist+seg-plan-live-log+v2335-tier62-postprocessing-off-by-default"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -22261,6 +22261,23 @@ class BSAIH3FilmFactory:
                 _rfx2_cfg["roi_detail_back"] = 0.15
                 _rfx2_cfg["roi_polish_strength"] = 0.6
                 _rfx2_cfg["roi_unsharp"] = 0.3
+                # v2.335 (2026-12-31): 后处理三层默认全关 —— 真机铁证。
+                # 档63（`BSAI-Hourglass2K`，日志 00:16:41，二采后直接 encode：
+                # 无 RefVSR 重绘 / 无 4x 终清 / 无 ROI / 无 ESRGAN）成片 10.1s 内
+                # 罐身 `BAUME EN EAU / À LA ROSE NOIRE / BLACK ROSE / SKIN INFUSION
+                # CREAM / Plumping & Radiance / sisley` 逐行对上参考图；档62 同部位
+                # 是 `etfatey` 类乱码。量化：档62 lap_var 1033.6 vs 档63 566.4 ——
+                # 62 更"锐"，但那是 4x→area + USM 造出来的假锐，文字边缘先被抹掉
+                # 再锐化补回；而 RefVSR 产品区低噪重绘的条件里同时带 @图2/@图3 两套
+                # 标签（段绑定至今未装配上），必然混写成第三种字。
+                # 结论：要文字保真不是加后处理，而是不加。用户口径「档62 后处理三层
+                # 改可选、默认全关」，采样配方一个字不动（一采面板参数 + 二采 3 步
+                # σ0.62/6 块 2x + 音频 12 步下限 + 出片 1920x1088 硬锁全部保留）。
+                _rfx2_cfg["redraw_enable"] = 0        # latent 局部重绘（SAM3 跟踪照跑）
+                _rfx2_cfg["hd_resample_enable"] = 0   # 产品区高密度画布再采样
+                _rfx2_cfg["polish_enable"] = 0        # 整帧 4x 过采样→area 终清
+                _rfx2_cfg["roi_polish_enable"] = 0    # 产品 ROI 4x+USM 精修
+                _rfx2_cfg["roi_empty_mask_fallback"] = 0
                 # v2.321 (2026-12-30): 二采出片尺寸硬锁 —— 用户口径「2采最终出片必须是
                 # 1920x1088」。一采 960x544 × 2.00 = 1920x1088（align 32 已经对齐，
                 # 不需要任何取整），所以这里不是"改画布朝向"、也不是注入绝对横版画布，
@@ -22370,18 +22387,24 @@ class BSAIH3FilmFactory:
                           "→ 音频不打模型, 一采沿用面板步数", flush=True)
                 _rp_handled = True
                 print(
-                    "[H3 Extender] v2.317 档=BSAI-Arbor分块2K精修: 二采 = 空间 "
+                    "[H3 Extender] v2.335 档=BSAI-Arbor分块2K精修: 二采 = 空间 "
                     f"{int(tile_count)} 块"
                     f"(overlap {int(tile_overlap)}px) × σ 递减 3 步 0.62/0.44/0.26/0 "
                     f"(euler) × {float(refine_upscale_factor):.2f} 放大(对齐 "
-                    f"{int(refine_align_to)}px) + 产品区**高密度画布再采样**"
-                    f"(短边目标 {int(_rfx2_cfg['hd_target_px'])}px, 倍率 "
-                    f"×{float(_rfx2_cfg['hd_scale_min']):g}~×{float(_rfx2_cfg['hd_scale_max']):g}, "
-                    f"σ {'/'.join(f'{v:g}' for v in _rfx2_cfg['hd_sigmas'])}, "
-                    f"参考图随 conditioning 进窗, LoRA {float(_rfx2_cfg['lora_strength']):.2f}) "
-                    f"+ 产品区时间轴锁定(3 帧中值 + 0.9 IIR，只在 SAM3 产品掩膜内，"
-                    f"压住标签逐帧换字; 段首产品卡/像素贴片均已关闭) "
-                    f"+ 段内参考绑定(按脚本时间段切片，每片只用该段那支产品参考图); "
+                    f"{int(refine_align_to)}px, 出片硬锁 "
+                    f"{int(globals().get('_FF_OUTPUT_PX_LOCK')[0])}x"
+                    f"{int(globals().get('_FF_OUTPUT_PX_LOCK')[1])}) "
+                    f"+ 产品区时间轴锁定(3 帧中值 + 0.9 IIR，只在 SAM3 产品掩膜内; "
+                    f"段首产品卡/像素贴片均已关闭) "
+                    f"+ 段内参考绑定按脚本时间段切片; "
+                    f"**后处理三层默认全关**: latent 局部重绘 off"
+                    f"(redraw_enable={int(_rfx2_cfg['redraw_enable'])}) / "
+                    f"高密度画布再采样 off(hd_resample_enable="
+                    f"{int(_rfx2_cfg['hd_resample_enable'])}) / "
+                    f"整帧 4x 终清 off(polish_enable={int(_rfx2_cfg['polish_enable'])}) / "
+                    f"产品 ROI 4x+USM off(roi_polish_enable="
+                    f"{int(_rfx2_cfg['roi_polish_enable'])}) —— 像素全部来自模型自己的 "
+                    f"2K 二采（档63 干净路线等价物，避免 4x→area+USM 的假锐把标签改烂）; "
                     f"一采沿用面板 {int(steps)} 步 {sampler_name}/{scheduler} "
                     f"denoise={denoise}; 开工前校验: {_rfx2_why}",
                     flush=True,
