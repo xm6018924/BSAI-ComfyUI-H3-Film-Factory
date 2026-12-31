@@ -27149,6 +27149,14 @@ class BSAIH3FilmFactory:
                 _rfx_cfg_here["seg_ref_conds"] = None
                 _rfx_cfg_here["seg_ref_plan"] = None
                 globals()["_FF_SEG_REF_CONDS"] = None
+                # v2.333: 段绑定到底有没有进门 —— 真机 19:47 那轮 HD 已跑通，但日志里
+                # 没有「段内参考绑定」，说明这一层仍旧没装配上。三个前置条件各自打出来，
+                # 下一轮一眼能判是开关没开、槽位不够、还是正文里根本没有 <Picture N>。
+                print(f"[H3 Extender] v2.333 clip[{i + 1}] 段绑定检查: "
+                      f"enable={int(_rfx_cfg_here.get('seg_ref_bind_enable', 0) or 0)} "
+                      f"槽位={list(active_picture_slots or [])} "
+                      f"<Picture>标记={effective_prompt.count('<Picture') if isinstance(effective_prompt, str) else -1}",
+                      flush=True)
                 if int(_rfx_cfg_here.get("seg_ref_bind_enable", 0) or 0) == 1:
                     try:
                         _seg_plan = _segment_ref_plan(
