@@ -13,7 +13,9 @@
           步数 8+4; euler + simple; shift 12/3; 二采放大 x2.0; 提示禁叠第二个加速 LoRA
 """
 
+import hashlib
 import io
+import json
 import os
 import re
 import sys
@@ -325,15 +327,18 @@ def main():
             # 最新档追加在两张表的最末尾(不动既有档位序号)。
             # 长视频 5 档追加在末尾后, 末位不再固定是 level_match(两档都算合法末位)。
             # v2.219: 时序 4x 档追加在末尾, 末位集合再扩一个。
+            # v2.323: 档63 Hourglass2K 追加在末尾, 末位集合再扩一个。
             _tail_en = (lm_en, "LongVideo Soft AV 39 (video exact, audio feather)",
                         "BSAI H3 Temporal Upscaler 4x (de-smear, 0.5MP -> 2.0x, exact 24fps)",
                         "BSAI-TaoMate-RefVSR-FIX (SAM3 track + low-noise region redraw)",
-                        "BSAI-Arbor Tiled 2K Refine (4-tile spatial, sigma-descend, region redraw)")
+                        "BSAI-Arbor Tiled 2K Refine (4-tile spatial, sigma-descend, region redraw)",
+                        "BSAI-Hourglass2K")
             _tail_lab = ("BSAI Level-Match (Seam Align)",
                          "LongVideo Soft AV 39 (audio feather)",
                          "BSAI H3 Temporal 4x (de-smear, 24fps)",
                          "TaoMate RefVSR-FIX (Region Fix)",
-                         "Arbor Tiled 2K Refine (Tiled+Sig)")
+                         "Arbor Tiled 2K Refine (Tiled+Sig)",
+                         "BSAI-Hourglass2K (Token Hourglass)")
             check("前端 cycle 末位是最新档(level_match / LongVideo 5 档) 且与后端同名",
                   bool(cyc) and cyc[-1] in _tail_en,
                   cyc[-1] if cyc else "")
@@ -522,15 +527,16 @@ def main():
     _arb_slice = ""
     _arb_i = src.find(f'elif _rp_mode == "{_arb_zh}":')
     if _arb_i >= 0:
-        _arb_slice = src[_arb_i: _arb_i + 8000]
+        _arb_slice = src[_arb_i: _arb_i + 16000]
     check("v2.316: 后端枚举含分块2K精修档", f'"{_arb_en}"' in src)
     check("v2.316: 后端 EN2ZH 映射回中文内部值",
           f'"{_arb_en}":\n        "{_arb_zh}"' in src
           or f'"{_arb_en}":\n        "{_arb_zh}"' in src)
     check("v2.316: 派发链有该档 elif 分支", _arb_i >= 0)
-    check("v2.316: 档内强制真空间分块(4 块 / overlap 128 / SpTile 开)",
+    check("v2.324: 档内强制真空间分块(6 块 / overlap 128 / SpTile 开；"
+          "4 块时单块 225k tokens 顶爆 24GB 换页空转, 每块 440–678s)",
           "tiled_refine = True" in _arb_slice
-          and "tile_count = 4" in _arb_slice
+          and "tile_count = 6" in _arb_slice
           and "tile_overlap = 128" in _arb_slice
           and "spatial_tile_enable = True" in _arb_slice)
     check("v2.316: 二采 σ 递减曲线 0.62/0.44/0.26/0 且关掉高低噪切分标志",
@@ -543,9 +549,24 @@ def main():
     check("v2.316: 复用档61 内核(产品区低噪重绘)且开工前校验权重",
           "_rfx2.preflight()" in _arb_slice
           and 'globals()["_FF_REFVSR_FIX_CFG"] = _rfx2._active_config()' in _arb_slice)
-    check("v2.316: 段首产品卡开、掩膜贴片关(真机判定贴片不可用)",
-          '_rfx2_cfg["label_card_enable"] = 1' in _arb_slice
-          and '_rfx2_cfg["label_paste_enable"] = 0' in _arb_slice)
+    check("v2.328: 标签像素贴片/段首产品卡关、产品区时间轴锁定开"
+          "(真机 A/B: 面板贴片=贴纸+双层字, 整瓶插入=拉扁+白带; 锁定=产品区残差 -51%)",
+          '_rfx2_cfg["label_paste_enable"] = 0' in _arb_slice
+          and '_rfx2_cfg["label_card_enable"] = 0' in _arb_slice
+          and '_rfx2_cfg["label_insert_enable"] = 0' in _arb_slice
+          and '_rfx2_cfg["temporal_lock_enable"] = 1' in _arb_slice)
+    # v2.329: 段内参考绑定 —— 真机 01:11 那条后半段被画成自造的蓝白渐变罐，根因是
+    # 两支产品的参考图同进一个 conditioning；改成"按脚本时间段切片、每片只用该段那支"。
+    check("v2.329: 档62 打开段内参考绑定(按脚本时间段切片的单品条件)",
+          '_rfx2_cfg["seg_ref_bind_enable"] = 1' in _arb_slice)
+    check("v2.329: 分段时间锚定解析器存在(先把 @图N 换成 <Picture N> 再解析)",
+          "def _segment_ref_plan(" in src and "_segment_ref_plan(" in src)
+    check("v2.329c: 段内条件正文摘掉不属于本段的产品 <Picture N>",
+          "_seg_prompt = re.sub(" in src)
+    check("v2.329: 高密度再采样按段切窗并逐片换条件"
+          "(片不得跨段边界, 否则一片里两支产品又混回去)",
+          "def _seg_cut_spans(" in _rfx_src and "def _seg_cond_for(" in _rfx_src
+          and "seg_plan=(cfg.get(\"seg_ref_conds\") or _seg_plan_from_extender())" in _rfx_src)
     check("v2.316: 前端 cycle 含该档且与后端同名", _arb_en in cyc, "")
     check("v2.316: 前端 cycleLabels 同序号同步",
           _arb_en in cyc and _arb_lab in labs
@@ -750,6 +771,95 @@ def main():
         check("v2.229: extender 停 LLM 引擎前先登记 sys.modules(根除 KeyError 跳过)",
               '_sys_ff.modules["bsai_strata_manager_for_ff"] = _m_ff' in _src
               and '_sys_ff.modules.pop("bsai_strata_manager_for_ff", None)' in _src)
+
+        # ===== v2.323 档63「BSAI-Hourglass2K」沙漏二采自检 =====
+        # 这一档的风险点与别的档不同: 它不是一个"换参数"的档, 而是把二采 MODEL
+        # 挂上一层 token 合并补丁(vendor/h3_hourglass, 上游 GPL-3.0)。所以自检要卡:
+        # ① 上游五个模块 + 人脸探针权重都在(缺一个就得整体跳过, 不能半挂);
+        # ② 上游文件仍与 PROVENANCE 记录的哈希一致(没有被人手改过);
+        # ③ 档位配方钉死成默认 6+2 同参(加速必须是单变量, 不许偷偷换曲线);
+        # ④ 二采的每一处 guider 生成点都过适配层(漏一处 = 那条路径不加速还报"已挂载");
+        # ⑤ 开关每轮复位(别的档不许继承合并 token 语义);
+        # ⑥ 前端三表/白名单/别名/配方库同步。
+        _hg_names = ("hourglass.py", "tokens.py", "sized_attention.py", "monitor.py", "dynamic.py")
+        _hg_dir = os.path.join(HERE, "..", "vendor", "h3_hourglass")
+        check("v2.323: Hourglass 上游五模块全部内置(缺一个就得整档跳过)",
+              all(os.path.isfile(os.path.join(_hg_dir, n)) for n in _hg_names),
+              str([n for n in _hg_names if not os.path.isfile(os.path.join(_hg_dir, n))]))
+        check("v2.323: 人脸探针权重 face_probe.safetensors 内置",
+              os.path.isfile(os.path.join(_hg_dir, "face_probe.safetensors")))
+        check("v2.323: GPL-3.0 许可证全文随包分发",
+              os.path.isfile(os.path.join(_hg_dir, "LICENSE")))
+        try:
+            _prov = json.load(io.open(os.path.join(_hg_dir, "PROVENANCE.json"), encoding="utf-8"))
+            _prov_files = dict(_prov.get("vendored_files") or {})
+        except Exception:
+            _prov_files = {}
+        _hash_bad = []
+        for _n, _h in _prov_files.items():
+            _fp = os.path.join(_hg_dir, _n)
+            if not os.path.isfile(_fp):
+                _hash_bad.append(_n + "(缺)")
+                continue
+            _d = hashlib.sha256(open(_fp, "rb").read()).hexdigest()
+            if _d != _h:
+                _hash_bad.append(_n)
+        check("v2.323: vendor 文件哈希与 PROVENANCE 一致(上游原样, 未被人手改)",
+              bool(_prov_files) and not _hash_bad, str(_hash_bad))
+        _hg_src = io.open(os.path.join(HERE, "..", "bsai_h3_hourglass.py"), encoding="utf-8").read() \
+            if os.path.isfile(os.path.join(HERE, "..", "bsai_h3_hourglass.py")) else ""
+        check("v2.323: 适配层存在且能按文件加载 vendor 子包",
+              'spec_from_file_location(_PKG_NAME' in _hg_src or "spec_from_file_location(_PKG_NAME" in _hg_src)
+        check("v2.323: 适配层用 clone + set_model_patch_replace(dit/double_block) 挂载(不碰外部节点)",
+              "model.clone()" in _hg_src and '"dit", "double_block"' in _hg_src)
+        check("v2.323: 适配层带运行时画布守卫(非 64 整数倍退原生, 不抛错)",
+              "class _CanvasGuard" in _hg_src and "extra[\"original_block\"](args)" in _hg_src)
+        check("v2.323: 适配层挂 WrappersMP.DIFFUSION_MODEL(与上游节点同一接缝)",
+              "WrappersMP.DIFFUSION_MODEL" in _hg_src and '"bsai_hourglass2k"' in _hg_src)
+        check("v2.323: 后端枚举含 BSAI-Hourglass2K",
+              '"BSAI-Hourglass2K"' in _src, "INPUT_TYPES render_pipeline 少这一项前端就选不到")
+        check("v2.323: EN2ZH 恒等映射(英文档名就是内部值, 不走归一)",
+              '"BSAI-Hourglass2K": "BSAI-Hourglass2K"' in _src)
+        _hg_branch = 'elif _rp_mode == "BSAI-Hourglass2K":' in _src
+        check("v2.323: 档位分支存在", _hg_branch)
+        check("v2.323: 分支配方 = 默认 6+2 双采同参(加速必须是单变量)",
+              _hg_branch and "steps, refine_steps = 6, 2" in _src
+              and "refine_denoise = 0.45" in _src and "refine_upscale_factor = 2.0" in _src,
+              "本档只许在二采挂沙漏, 采样曲线必须与默认双采一致, 否则速度账混进换曲线")
+        check("v2.323: 分支不分块/不分时序段(合并后单次 token 已在健康区)",
+              _hg_branch and "tiled_refine = False" in _src
+              and "spatial_tile_enable = False" in _src and "_rp_no_temp_chunk = True" in _src)
+        check("v2.323: 分支登记 _FF_HOURGLASS_CFG(质量预设 6/14 + face 9 + adaptive 16)",
+              'globals()["_FF_HOURGLASS_CFG"] = {' in _src
+              and '"first_blocks": _hg_first' in _src and '"last_blocks": _hg_last' in _src)
+        check("v2.323: 开关每轮复位(别的档不继承合并 token 语义)",
+              'globals()["_FF_HOURGLASS_CFG"] = None' in _src)
+        check("v2.323: 二采 guider 全部过适配层(漏一处就有一条路径不加速)",
+              _src.count("_BasicGuider(_ff_hourglass_refine(") >= 3
+              and "_BasicGuider(_refine_model)" not in _src,
+              "残留的 _BasicGuider(_refine_model) 条数=" + str(_src.count("_BasicGuider(_refine_model)")))
+        check("v2.323: 适配层失败必须回退原模型(沙漏不许把渲染打成失败)",
+              "按原生二采继续渲染" in _src)
+        _hg_js = js if "js" in locals() else ""
+        _hg_cyc = cyc if "cyc" in locals() else []
+        _hg_labs = labs if "labs" in locals() else []
+        try:
+            _hg_recs = json.load(io.open(os.path.join(os.path.dirname(HERE), "pipeline_recipes.json"),
+                                        encoding="utf-8"))
+        except Exception:
+            _hg_recs = {}
+        check("v2.323: 配方库登记本档(6 步 euler/beta + 二采 2 步 0.45 + 2.0x)",
+              bool(_hg_recs.get("BSAI-Hourglass2K"))
+              and float((_hg_recs.get("BSAI-Hourglass2K") or {}).get("refine_denoise", 0)) == 0.45,
+              "pipeline_recipes.json 缺条目会让参数栏显示'无预设'")
+        # 本档是全新英文档名, 没有旧中文值 -> cycle 与 OPTIONS 各一条即可(共 2 条),
+        # 不需要 ALIAS_CANON 里的旧值别名(别的档要 4 条是因为"键+值"各算一次)。
+        check("v2.323: 前端 cycle / OPTIONS 白名单含本档",
+              "BSAI-Hourglass2K" in _hg_cyc and _hg_js.count('"BSAI-Hourglass2K"') >= 2,
+              str(_hg_js.count('"BSAI-Hourglass2K"')))
+        check("v2.323: 前端 cycleLabels 同序号有本档",
+              "BSAI-Hourglass2K (Token Hourglass)" in _hg_labs
+              and _hg_labs.index("BSAI-Hourglass2K (Token Hourglass)") == _hg_cyc.index("BSAI-Hourglass2K"))
 
     print()
     if ok:

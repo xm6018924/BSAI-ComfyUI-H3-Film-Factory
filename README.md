@@ -18,7 +18,7 @@
 
 <a id="latest-upgrade"></a>
 
-## 🔥 最新升级与使用说明（v14.474 → v14.486 ｜ 档61 v2.310–v2.315 · 档62 v2.316–v2.321）/ What's New & How To Use (v14.474 → v14.486)
+## 🔥 最新升级与使用说明（v14.474 → v14.488 ｜ 档61 v2.310–v2.315 · 档62 v2.316–v2.321 · 档63 v2.323）/ What's New & How To Use (v14.474 → v14.486)
 
 > 本节是 2026-12-29 ~ 12-30 这批改动的**操作手册版**：多了什么 → 在哪点 → 吃什么权重 → 跑多久 → 日志哪一行才算真生效 → 不满意怎么回退。逐条根因与真机取证在 [CHANGELOG.md](./CHANGELOG.md)，里程碑叙事在 [MILESTONES.md](./MILESTONES.md) 的 M14 系列。
 > This is the operator's manual for the 12-29 ~ 12-30 batch: what changed → where to click → which weights it needs → how long it runs → which log line proves it really ran → how to roll back. Per-item root causes and on-machine evidence live in [CHANGELOG.md](./CHANGELOG.md); the narrative lives in MILESTONES.md (M14).
@@ -27,6 +27,7 @@
 
 | 版本 | 档位 | 这一版解决了什么 / What it fixed |
 |---|---|---|
+| **v14.488** | **档63 v2.323（新增）** | 新增 BSAI-Hourglass2K (Token Hourglass)：与默认 6+2 双采**逐项同参**，只把二采 MODEL 多挂一层 token 沙漏（首 6 / 尾 14 原生，中段 30 层 2×2 合并），中段注意力 token 降到 1/4 —— 正好命中电影工厂 2 采的 1920×1088（64 整数倍）。上游 GPL-3.0 原样内置，不装外部节点 / New tier: same 6+2 recipe as default, but the 2nd-pass MODEL carries a Token Hourglass (6+14 native blocks, middle 30 merged 2x2), cutting mid-block attention tokens to 1/4 — exactly on our 1920x1088 second pass. Upstream vendored in-tree (GPL-3.0), no external node |
 | **v14.486** | 档62 v2.321 | **二采最终出片硬锁 1920×1088**（960×544 × 2.00，align 32 已对齐）：锁在两处声明写入并每轮复位，倍率降级 / 分块 / 后写都改不了成片尺寸 / Second-pass output hard-locked to 1920×1088, applied at both manifest write sites and reset per run |
 | **v14.485** | 档62 v2.320b | 产品区**窗口间 / 片间硬回收显存**（`gc.collect` + `soft_empty_cache` + `empty_cache` + `ipc_collect`），治"一步卡 25 分钟" / Hard VRAM recycle between windows and clips, fixing the 25-minute single-step stall |
 | **v14.484** | 档62 v2.320 | 产品名抽取改**三级优先 + 噪词清洗**；参考图角色判定补"标签后 10 字"；文件名后缀中英文别名（`_stem_alias`）与 `_prod_stems` 别名比对——同一支产品取名不同也能对上图 / Product-name extraction now has a 3-level priority with noise-word cleaning; reference-image role detection also reads the 10 chars after the label; bilingual file-name suffix aliases (`_stem_alias`), so the same product under different names still matches its image |

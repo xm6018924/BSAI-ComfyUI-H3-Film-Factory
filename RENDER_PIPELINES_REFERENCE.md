@@ -37,7 +37,7 @@
 
 ---
 
-## 三、渲染管道（render_pipeline）全 41 档
+## 三、渲染管道（render_pipeline）全 63 档
 
 ### A. 默认/通用
 
@@ -217,7 +217,7 @@
 | 8 | 旧值兼容表-白名单 | `extender.js` `H3LegacyCompat.OPTIONS.render_pipeline` | 值不在白名单会被 `norm()` 静默回落默认档 |
 | 9 | 旧值兼容表-别名 | `extender.js` `H3LegacyCompat.ALIAS_CANON.render_pipeline` | 中文旧标签 → 英文规范值 |
 | 10 | DEFAULTS | `extender.js` `H3LegacyCompat.DEFAULTS` 第 65 位 | 仅在改默认档时才动 |
-| 11 | 跑自检 | `node --check web/extender.js`、`py_compile extender.py`、三表逐字比对、重启后 `/object_info/BSAIH3FilmFactory` 计 41 项（档数随版本递增，以 combo 长度为准） | 全通过才算改完 |
+| 11 | 跑自检 | `node --check web/extender.js`、`py_compile extender.py`、三表逐字比对、重启后 `/object_info/BSAIH3FilmFactory` 计 63 项（档数随版本递增，以 combo 长度为准） | 全通过才算改完 |
 
 两条硬约束：任何新 widget 只能追加在 `optional` 最末尾（现役最后一项是 `refine_sigmas`），不得挤占既有 widget index；只改后端不改前端的效果是"UI 里选不到新档 + 含新档的旧工作流加载被打回默认档"。
 
@@ -419,3 +419,29 @@
 - 二采相关：`BSAI_H3_REFINE_GLOBAL_MAX_TOKENS`（默认 700000，global 二采超线自动分块）。
 - 自检：`python tools/check_pipeline_recipes.py`（v2.270 块 17 条 + v2.271 3 条 + v2.272 5 条 + v2.280 3 条 + v2.281 2 条）、`python tools/check_quickbar_enum_sync.py`、`python tools/check_plugin_env_defaults.py`、`node --check web/extender.js`。
 - 日志前缀 `[BSAI RefVSR FIX]`，每段一行汇总（跟踪命中 / 掩膜占比 / 窗口 / tokens / LoRA / sigmas / 跳过原因）。
+| 63 | BSAI-Hourglass2K (Token Hourglass) | BSAI-Hourglass2K（token 沙漏加速二采） | 采样配方与默认 6+2 双采逐项同参（一采 6 步 euler/beta @0.5MP 960×544 → 二采 2 步 euler denoise 0.45 + 3D latent ×2.0 → 1920×1088），唯一差别是二采 MODEL 挂一层 Token Hourglass（首 6 / 尾 14 层原生，中段 30 层 2×2 合并）；要求二采画布为 64 整数倍，1920×1088 正好满足 | 沿用采样链（本档不分块、不分时序段） | 不重绘（音频不参与） | 跟随用户 |
+
+## V. 档63「BSAI-Hourglass2K」—— token 沙漏加速二采（v2.323 · 教程 BV1AD26zWEGG）
+
+**它是什么**：MiniMax H3 的 **Token Hourglass**。50 层 DiT 里首 6 层与末 14 层保持原生 32×32px token，
+中段 30 层把每 2×2 空间格（4 个 token）合并成 1 个 —— 中段注意力要算的 token 变成 1/4，
+尾段 14 层回到原生分辨率收细。教程口径就是「加速放在二采、首采别挂」。
+
+**为什么这一档正好贴合电影工厂**：本机 2 采标准输出 1920×1088 = 64×30 × 64×17（latent 68×120，行列皆偶），
+是教程里加速最明显的尺寸；一采 960×544 的 544 = 64×8.5，不是 64 的整数倍，上游 `merged_groups`
+会直接 raise，所以本档**只挂二采**。
+
+| 项 | 口径 |
+|---|---|
+| 采样配方 | 与「默认 6+2 双采」**逐项同参**：一采 6 步 euler/beta shift 12，0.5MP 960×544；二采 2 步 euler、denoise 0.45、3D latent 标量 ×2.0 对齐 32 → 1920×1088 |
+| 唯一差别 | 二采 MODEL 多挂一层 Hourglass（质量预设：首 6 / 尾 14 原生、face 9%、adaptive 16%、hierarchical） |
+| 分块 / 时序段 | **不分块、不分时序段**（`tiled_refine=False`、`spatial_tile_enable=False`、`_rp_no_temp_chunk=True`）；tokens >1.1M 时原有 dense 回退 / 分块兜底仍生效 |
+| 画布约束 | 二采宽高必须是 **64 的整数倍**；1920×1088 与竖版 1088×1920 都满足。非整数倍画布（如 4:3 的 1632×1224）由运行时守卫整档退原生 50 层直算，只提示一次，不报错 |
+| 微调（环境变量） | `BSAI_H3_HOURGLASS_FIRST` / `LAST` / `FACE` / `ADAPTIVE`；`LAST=26` 人脸更好但更慢 |
+| 性能预期 | 中段注意力 token 降到 1/4，二采单段耗时明显低于同参的原生二采（实测请以本机日志为准） |
+| 已知弱项 | 小脸、快速运动、小字（教程同款）——这几类镜头建议留档61/档62 |
+| 日志生效证据 | `[H3 Extender] v2.323 BSAI-Hourglass2K …`、`沙漏二采` 挂载行、`Hourglass begin/stop = 6/35` |
+| 依赖 | 全部内置（`vendor/h3_hourglass/`，GPL-3.0，原样 vendored），不装任何外部节点、不走管理器 |
+
+**怎么用**：渲染管道选 `BSAI-Hourglass2K (Token Hourglass)`，其余按默认 1080p 16:9 跑；
+想和默认档比"快多少、画质差多少"，直接切 `BSAI H3 6+2 (default)` 跑同一条脚本即可（两档只差沙漏一层）。

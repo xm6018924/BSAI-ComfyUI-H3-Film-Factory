@@ -1041,7 +1041,152 @@ def _hd_scale_for(short_cells, cfg):
     return max(1.0, min(scale, hi))
 
 
-def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested, cfg, seed):
+def _as_seg_list(v):
+    """v2.333: 只接受 `list/tuple[dict, ...]` 形态的段计划，其他一律当"没有"。
+
+    真机 2026-12-31 17:58 的 TypeError 根因就在这里：`torch.classes`（以及
+    `torch.ops` 这类惰性命名空间）对**任意属性名**都返回真值代理对象，于是
+    `getattr(module, "_FF_SEG_REF_CONDS", None)` 永远拿到一个"看起来存在"的假值。
+    `_OpNamespace` 可迭代（迭代出来是算子名字符串、然后在 `sp["t0f"]` 处被
+    `except Exception: continue` 吞掉）却不可下标，最后崩在 `seg_plan[0]` 上，
+    报 `'_OpNamespace' object is not subscriptable`。8 个产品区窗口 8 次全灭，
+    升画布高密度再采样一次都没跑起来。这里做类型白名单，惰性命名空间进不来。
+    """
+    if isinstance(v, (list, tuple)) and len(v) > 0 and all(isinstance(x, dict) for x in v):
+        return list(v)
+    return None
+
+
+def _seg_plan_from_extender():
+    """v2.329d: 从 extender 模块全局读段内参考条件（cfg 被复制时的兜底）。
+
+    v2.333: 取值必须过 `_as_seg_list` 白名单 —— 见该函数说明（torch.classes 假值）。
+    """
+    try:
+        import sys as _sys
+
+        for _m in list(_sys.modules.values()):
+            if _m is None:
+                continue
+            try:
+                _v = getattr(_m, "_FF_SEG_REF_CONDS", None)
+            except Exception:  # noqa: BLE001
+                continue
+            _ok = _as_seg_list(_v)
+            if _ok:
+                return _ok
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _seg_cut_spans(spans, t_total, seg_plan, t_base=0, t_all=None):
+    """v2.329: 把预算切片按脚本段边界切开；返回 (spans, cuts)。
+
+    一片只落在一个脚本段里，才能"一片只喂一支产品参考图"。切点在
+    `t0f * t_all`（段起始时刻），落在片内部的才切。
+    """
+    seg_plan = _as_seg_list(seg_plan)
+    if not seg_plan:
+        return list(spans), []
+    _t_all = int(t_all or t_total)
+    # v2.332 (2026-12-31): 真机 12:10 那轮 seg_plan 只在两段共 2 项时给出
+    # `t0f` 全 0（`dur` 取到 frame_count/fps 之前的口径不一致），于是
+    # `_seg_cut_spans` 一个切点都算不出（日志「段边界帧 []」），高密度再采样
+    # 仍然一片吃两份参考图 —— 段内绑定形同虚设。这里补一条按**秒**兜底：
+    # t0f 退化时按 t0 / 全片时长 换算，全片时长取 seg_plan 里最大的 t1。
+    _dur_s = 0.0
+    for sp in seg_plan:
+        try:
+            _dur_s = max(_dur_s, float(sp.get("t1", 0.0) or 0.0))
+        except Exception:  # noqa: BLE001
+            continue
+    _t0f_all = []
+    for sp in seg_plan:
+        try:
+            _t0f_all.append(float(sp.get("t0f", 0.0) or 0.0))
+        except Exception:  # noqa: BLE001
+            _t0f_all.append(0.0)
+    _t0f_degenerate = all(v <= 1e-6 for v in _t0f_all)
+    cuts = set()
+    for sp in seg_plan:
+        try:
+            f = int(round(float(sp.get("t0f", 0.0) or 0.0) * _t_all))
+        except Exception:  # noqa: BLE001
+            f = 0
+        if f <= 0 and _t0f_degenerate and _dur_s > 0:
+            try:
+                f = int(round(float(sp.get("t0", 0.0) or 0.0) / _dur_s * _t_all))
+            except Exception:  # noqa: BLE001
+                f = 0
+        if 0 < f < int(t_total):
+            cuts.add(f)
+    if not cuts:
+        return list(spans), []
+    out = []
+    for s0, s1 in spans:
+        pts = [s0] + sorted(c for c in cuts if s0 < c < s1) + [s1]
+        for a, b in zip(pts[:-1], pts[1:]):
+            if b - a >= 1:
+                out.append((a, b))
+    return out, sorted(cuts)
+
+
+def _seg_cond_for(seg_plan, s0, s1, t_base, t_all, default_cond):
+    """v2.329: 按片中心时刻选那一段的参考图条件；返回 (cond, seg_entry|None)。"""
+    seg_plan = _as_seg_list(seg_plan)
+    if not seg_plan:
+        return default_cond, None
+    mid = (float(t_base) + (s0 + s1) / 2.0) / max(1.0, float(t_all or 1))
+    best = None
+    for sp in seg_plan:
+        try:
+            if float(sp["t0f"]) - 1e-6 <= mid < float(sp["t1f"]) + 1e-6:
+                best = sp
+                break
+        except Exception:  # noqa: BLE001
+            continue
+    if best is None:
+        best = seg_plan[-1] if mid > 0.5 else seg_plan[0]
+    c = best.get("cond")
+    return (c if c is not None else default_cond), best
+
+
+def _dump_hd_trace(label=""):
+    """v2.332: 把高密度再采样失败的完整异常栈落盘（不只依赖 300 条日志缓冲）。
+
+    真机一轮渲染 30 分钟以上，`/internal/logs` 只保留最近 300 条，异常栈很容易被
+    后续日志挤掉，导致只能看到 "TypeError: ... 不是可下标对象" 这一行、拿不到抛出行。
+    这里追加写到 `ComfyUI/user/bsai_hd_trace.log`（超过 2MB 自动换名）。
+    """
+    try:
+        import time as _tm
+        import traceback as _tb
+
+        _txt = _tb.format_exc()
+        try:
+            import folder_paths as _fp
+
+            _uf = _fp.get_user_directory()
+        except Exception:  # noqa: BLE001
+            _uf = os.path.normpath(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "..", "..", "user"))
+        _p = os.path.normpath(os.path.join(str(_uf), "bsai_hd_trace.log"))
+        if os.path.exists(_p) and os.path.getsize(_p) > 2 * 1024 * 1024:
+            try:
+                os.replace(_p, _p + ".1")
+            except Exception:  # noqa: BLE001
+                pass
+        with open(_p, "a", encoding="utf-8") as _f:
+            _f.write("\n===== %s | %s =====\n%s" % (
+                _tm.strftime("%Y-%m-%d %H:%M:%S"), label, _txt))
+        _log(f"v2.332 失败栈已写盘：{_p}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested, cfg, seed,
+                      seg_plan=None, t_base=0, t_all=None):
     """教程口径「高密度画布再采样」：窗口 latent 升到 hd_scale 画布 → 低噪再采样 → 落回原网格。
 
     v2.312：窗口本身往往已经顶到单窗 token 预算（真机 42×68×72 = 205632，×2.25 后
@@ -1049,15 +1194,34 @@ def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested,
     每片单独升画布采样，片间留 hd_slice_overlap 帧重叠做梯形加权，最后沿时间拼回。
     这样单窗 token 不变，HD 仍然成立。
 
+    v2.329（2026-12-31）：切片同时按**脚本时间段**切开，每片只用该段自己的参考图条件
+    （`seg_plan` = extender 编好的 [{t0f,t1f,cond,labels,prod}]）。
+    真机 01:11 档62 成片：0–5s 该是 @图2、5–10s 该是 @图3，两张产品图同进一个条件，
+    模型在 6.7s 把两支揉成一支自造的蓝白渐变罐 —— 一片只喂一支产品后，该段的高密度
+    再采样才有机会把它拉回这一支本身。
+
     返回 [B,C,T,H,W] 的 float 窗口 latent（已回落原尺寸）；失败抛异常由调用方退回原位重绘。
     """
     import torch
+
+    # v2.333: 段计划必须过白名单（惰性命名空间 / 字符串 / 单 dict 都不算），
+    # 否则 `_seg_cond_for` 会在下标处崩掉、把整片高密度再采样拖成"降档重绘"。
+    _sp_raw = seg_plan
+    seg_plan = _as_seg_list(seg_plan)
+    if _sp_raw is not None and seg_plan is None:
+        _log(f"v2.333 段计划类型非法已忽略（{type(_sp_raw).__name__}），"
+             f"本窗口按本段统一参考图重绘")
+    if seg_plan:
+        _log(f"v2.333 段计划生效：{len(seg_plan)} 段 "
+             f"{['/'.join(_c.get('labels') or []) for _c in seg_plan]}"
+             f"（切片将按这些段边界切开，一片只喂本段那一支）")
 
     hd_scale = float(_hd_scale_for(min(int(sub_video.shape[3]), int(sub_video.shape[4])), cfg))
     hh, ww = int(sub_video.shape[3]), int(sub_video.shape[4])
     hd_h = max(2, int(round(hh * hd_scale)))
     hd_w = max(2, int(round(ww * hd_scale)))
     t_total = int(sub_video.shape[2])
+    src_dtype = sub_video.dtype
     budget = float(cfg.get("hd_max_tokens", DEFAULTS["hd_max_tokens"]))
     sig_hd = cfg.get("hd_sigmas", DEFAULTS["hd_sigmas"])
 
@@ -1073,6 +1237,15 @@ def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested,
         starts = list(range(0, t_total, step))
         spans = [(s, min(t_total, s + t_slice)) for s in starts]
         spans = [sp for sp in spans if sp[1] - sp[0] >= 2]
+
+    # v2.329: 切片不得跨脚本段边界 —— 一片只吃一份参考图条件。
+    _seg_on = bool(seg_plan) and bool(t_all or t_total)
+    _t_all = int(t_all or t_total)
+    if _seg_on:
+        spans, _cuts = _seg_cut_spans(spans, t_total, seg_plan, t_base=t_base, t_all=_t_all)
+        _log(f"v2.329 高密度切片按脚本段切开：{len(spans)} 片 "
+             f"{[(int(a), int(b)) for a, b in spans]}（段边界帧 {_cuts}）")
+
     _log(f"高密度再采样切片：t={t_total} → {len(spans)} 片 × ≤{t_slice} 帧"
          f"（重叠 {ov}，画布 {hd_w}x{hd_h}，倍率 ×{hd_scale:g}"
          f"= 短边 {int(round(min(hh, ww) * 16 * hd_scale))}px / 目标 "
@@ -1080,35 +1253,113 @@ def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested,
 
     acc = torch.zeros_like(sub_video, dtype=torch.float32)
     wacc = torch.zeros((1, 1, t_total, 1, 1), device=sub_video.device, dtype=torch.float32)
+    # v2.332 (2026-12-31): 逐片步骤级定位 + 单点自愈。
+    # 真机 12:10 那轮 8 个窗口 8 次失败，每次「切片日志 → 失败」只隔 40~50ms ——
+    # 说明异常抛在采样链**最前端**（画布/切片/梯形权重都还没算），不是显存也不是
+    # 前向本身。旧实现整窗抛异常 → 8 个产品区全部退回原位重绘，"教程那种放大精修"
+    # 一次都没生效。现在：①每片记录停在哪个子步骤 + 耗时毫秒；②升画布按源 latent
+    # 的 dtype 采样（此前固定 float32，与源 bf16 不一致）；③单点失败不再整窗作废，
+    # 只让**这一片**降到原尺寸、仍用 hd_sigmas 低噪重绘后参与梯形混合。
+    import time as _time
+    if "src_dtype" not in locals():
+        src_dtype = sub_video.dtype
+
+    def _slice_tw(_s0, _s1, _len):
+        """片的时间维梯形权重：重叠区线性交叉，片首片尾不衰减。"""
+        _tw = torch.ones(_len, device=sub_video.device, dtype=torch.float32)
+        if ov > 0 and len(spans) > 1:
+            _k = min(ov, _len // 2)
+            if _k > 0:
+                _ramp = torch.linspace(0.0, 1.0, _k + 2, device=sub_video.device)[1:-1]
+                if _s0 > 0:
+                    _tw[:_k] = _ramp
+                if _s1 < t_total:
+                    _tw[-_k:] = _ramp.flip(0)
+        return _tw
+
+    _ok_slices = 0
+    _degraded_slices = 0
     for s0, s1 in spans:
         t_len = s1 - s0
-        part = sub_video[:, :, s0:s1]
-        up = _latent_resize(part, hd_h, hd_w)
-        up_samples = _wrap_members([up] + list(audio_members), was_nested)
-        fixed = _sample_region(
-            model, conditioning, up_samples, None, sig_hd, cfg["sampler"],
-            int(seed) + s0 * 3,
-        )
-        fmembers, _ = _extract_members(fixed)
-        if not fmembers or fmembers[0].dim() != 5:
-            raise RuntimeError("高密度采样返回形状异常")
-        got = fmembers[0].to(device=sub_video.device)
-        if (int(got.shape[3]), int(got.shape[4])) != (hd_h, hd_w):
-            raise RuntimeError(f"高密度采样画布不符（{tuple(got.shape)}，期望 {hd_h}x{hd_w}）")
-        down = _latent_resize(got, hh, ww).to(dtype=torch.float32)
-        # 时间维梯形权重：片间重叠区线性交叉，片首片尾不衰减
-        tw = torch.ones(t_len, device=sub_video.device, dtype=torch.float32)
-        if ov > 0 and len(spans) > 1:
-            k = min(ov, t_len // 2)
-            if k > 0:
-                ramp = torch.linspace(0.0, 1.0, k + 2, device=sub_video.device)[1:-1]
-                if s0 > 0:
-                    tw[:k] = ramp
-                if s1 < t_total:
-                    tw[-k:] = ramp.flip(0)
-        acc[:, :, s0:s1] += down * tw.view(1, 1, -1, 1, 1)
-        wacc[:, :, s0:s1] += tw.view(1, 1, -1, 1, 1)
-        del up, up_samples, fixed, got, down
+        _t_sl = _time.time()
+        _step = "slice"
+        _cond_use = conditioning
+        _seg_hit = None
+        try:
+            part = sub_video[:, :, s0:s1]
+            _step = "latent_resize"
+            up = _latent_resize(part, hd_h, hd_w).to(dtype=src_dtype)
+            _step = "wrap_members"
+            up_samples = _wrap_members([up] + list(audio_members), was_nested)
+            _step = "seg_cond"
+            _cond_use, _seg_hit = _seg_cond_for(
+                seg_plan if _seg_on else None, s0, s1, t_base, _t_all, conditioning)
+            if _seg_hit is not None:
+                _log(f"v2.329 该片参考图 = {'/'.join(_seg_hit.get('labels') or [])}"
+                     f"（段 {float(_seg_hit['t0f']):.2f}-{float(_seg_hit['t1f']):.2f} 占比，"
+                     f"片 {s0}-{s1}）")
+            _step = "sample"
+            fixed = _sample_region(
+                model, _cond_use, up_samples, None, sig_hd, cfg["sampler"],
+                int(seed) + s0 * 3,
+            )
+            _step = "readout"
+            fmembers, _ = _extract_members(fixed)
+            if not fmembers or fmembers[0].dim() != 5:
+                raise RuntimeError("高密度采样返回形状异常")
+            got = fmembers[0].to(device=sub_video.device)
+            if (int(got.shape[3]), int(got.shape[4])) != (hd_h, hd_w):
+                raise RuntimeError(f"高密度采样画布不符（{tuple(got.shape)}，期望 {hd_h}x{hd_w}）")
+            _step = "resize_back"
+            down = _latent_resize(got, hh, ww).to(dtype=torch.float32)
+            _step = "blend"
+            tw = _slice_tw(s0, s1, t_len)
+            acc[:, :, s0:s1] += down * tw.view(1, 1, -1, 1, 1)
+            wacc[:, :, s0:s1] += tw.view(1, 1, -1, 1, 1)
+            _ok_slices += 1
+            _log(f"v2.332 高密度切片 {s0}-{s1} 完成（{( _time.time() - _t_sl) * 1000:.0f}ms，"
+                 f"画布 {hd_w}x{hd_h}）")
+            del up, up_samples, fixed, got, down
+        except Exception as exc:  # noqa: BLE001
+            _ms = (_time.time() - _t_sl) * 1000.0
+            _log(f"v2.332 高密度切片 {s0}-{s1} 在子步骤「{_step}」失败 "
+                 f"{type(exc).__name__}: {exc}（{_ms:.0f}ms）→ 该片降回原尺寸重绘")
+            _dump_hd_trace(f"高密度切片 {s0}-{s1} 失败于子步骤 {_step}")
+            # 单点自愈：这一片按原尺寸、仍用 hd_sigmas 低噪重绘，参与同样的梯形混合。
+            _fixed2 = None
+            try:
+                _step2 = "fallback_sample"
+                # v2.333: 降档重绘必须喂**同一个 AV 打包**（video+audio members），
+                # 不能只喂 video 单张 —— 真机 17:58 那轮就是这里二次崩：
+                # H3 前向 `audio_src = x[1]`，单成员张量直接
+                # `IndexError: index 1 is out of bounds for dimension 0 with size 1`，
+                # 于是"单点自愈"也没救回来，8 片全灭。
+                _fb_part = sub_video[:, :, s0:s1]
+                _fb_samples = _wrap_members([_fb_part] + list(audio_members), was_nested)
+                _fixed2 = _sample_region(
+                    model, _cond_use, _fb_samples, None, sig_hd,
+                    cfg["sampler"], int(seed) + s0 * 3,
+                )
+                _fm2, _ = _extract_members(_fixed2)
+                if not _fm2 or _fm2[0].dim() != 5:
+                    raise RuntimeError("降档重绘返回形状异常")
+                _down2 = _fm2[0].to(device=sub_video.device, dtype=torch.float32)
+                if (int(_down2.shape[3]), int(_down2.shape[4])) != (hh, ww):
+                    _down2 = _latent_resize(_down2, hh, ww).to(dtype=torch.float32)
+                _tw2 = _slice_tw(s0, s1, t_len)
+                acc[:, :, s0:s1] += _down2 * _tw2.view(1, 1, -1, 1, 1)
+                wacc[:, :, s0:s1] += _tw2.view(1, 1, -1, 1, 1)
+                _degraded_slices += 1
+                _log(f"v2.332 高密度切片 {s0}-{s1} 已按原尺寸低噪重绘补回"
+                     f"（σ={'/'.join(f'{v:g}' for v in sig_hd)}）")
+                del _fixed2, _fm2, _down2
+            except Exception as exc2:  # noqa: BLE001
+                _log(f"v2.332 高密度切片 {s0}-{s1} 降档也失败 {type(exc2).__name__}: {exc2}")
+                _dump_hd_trace(f"高密度切片 {s0}-{s1} 降档重绘也失败")
+                try:
+                    del _fixed2
+                except Exception:  # noqa: BLE001
+                    pass
         # v2.320: 片与片之间硬回收 —— 高密度画布的 activation 峰值不会自己还回去，
         # 下一片的首次前向若在近零空闲下起跑就会落到 WDDM 换页（真机 11:59 一步 25 分钟）。
         try:
@@ -1127,7 +1378,19 @@ def _sample_region_hd(model, conditioning, sub_video, audio_members, was_nested,
         except Exception:
             pass
     out = acc / wacc.clamp(min=1e-6)
+    # v2.332: 没跑成的那几片（acc 未被写入）必须回落到源 latent —— 否则
+    # acc/wacc 会把这些帧算成 0，掩膜混合后产品区直接被抹黑。
+    _miss = wacc <= 0
+    if bool(_miss.any()):
+        out = torch.where(_miss.expand_as(out), sub_video.to(torch.float32), out)
+        del _miss
+    _log(f"v2.332 高密度再采样收尾：升画布成功 {_ok_slices} 片 / 原尺寸降档 {_degraded_slices} 片"
+         f"（共 {len(spans)} 片，画布 ×{hd_scale:g}）")
     del acc, wacc
+    if _ok_slices + _degraded_slices <= 0:
+        # 一片都没成：抛给调用方走整窗原位重绘（比返回原样更有意义），
+        # 完整异常栈已在上面写盘。
+        raise RuntimeError("高密度再采样全部切片失败（异常栈见 user/bsai_hd_trace.log）")
     return out
 
 
@@ -1383,6 +1646,8 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
                 _hd_fixed = _sample_region_hd(
                     model_fix, conditioning, sub_video, list(members[1:]), was_nested,
                     cfg, int(seed) + _wi * 17,
+                    seg_plan=(cfg.get("seg_ref_conds") or _seg_plan_from_extender()),
+                    t_base=0, t_all=t_lat,
                 )
                 fixed = _wrap_members([_hd_fixed] + list(members[1:]), was_nested)
                 hd_used = True
@@ -1391,6 +1656,14 @@ def apply(samples, conditioning, model, vae, seed=0, tag="clip", cfg=None, depth
                      f"σ={'/'.join(f'{v:g}' for v in cfg.get('hd_sigmas', DEFAULTS['hd_sigmas']))}")
                 del _hd_fixed
             except Exception as exc:  # noqa: BLE001
+                # v2.331 (2026-12-31): 高密度再采样整条路在真机上抛 TypeError 时只打
+                # 类型+消息看不出是插件哪一行，这里把精简栈打出来（只留最后 6 帧）。
+                try:
+                    import traceback as _tb
+                    _stem = _tb.format_exc().strip().splitlines()[-6:]
+                    _log(f"{tag} 窗口{_wi + 1} 高密度再采样异常栈: " + " | ".join(s.strip() for s in _stem))
+                except Exception:  # noqa: BLE001
+                    pass
                 _log(f"{tag} 窗口{_wi + 1} 高密度再采样失败 {type(exc).__name__}: {exc}"
                      f"（退回原位重绘）")
                 fixed = None
@@ -1904,9 +2177,15 @@ def maybe_polish_frames(images):
         return images
     # v2.315：先贴真字（参考产品图透视贴回），再走超分终清，让贴片与画面吃同一条
     # 高频链、回灌同量级颗粒——出片即成品，而不是出片后再补一刀。
+    # v2.328：默认改到整帧终清 + ROI 精修**之后**贴（label_paste_when=after_polish）：
+    # 贴的是 1920 空间里的像素，真字不会被 4x→area 回落再软化一遍。
+    _lp_when = "after_polish"
     try:
-        from bsai_h3_label_paste import maybe_paste_labels
-        images = maybe_paste_labels(images)
+        _lp_cfg = _run_cfg_from_extender() or {}
+        _lp_when = str(_lp_cfg.get("label_paste_when", _lp_when) or _lp_when)
+        if _lp_when == "before_polish":
+            from bsai_h3_label_paste import maybe_paste_labels
+            images = maybe_paste_labels(images)
     except Exception as exc:  # noqa: BLE001
         _log(f"v2.315 标签透视贴片跳过（{exc}）")
     if not polish_enabled():
@@ -1953,6 +2232,24 @@ def maybe_polish_frames(images):
         else:
             _log(f"产品 ROI 精修跳过：主体包围盒 {len(_ROI_STATE.get('boxes') or [])} 帧"
                  f" ≠ 成片 {n} 帧（多为多段合并导出）")
+    # v2.328: 标签面板贴片放在整帧终清 + ROI 精修之后、段首产品卡之前：
+    # 贴的是成片分辨率（1920）上的真字面板，不再被超分链二次软化。
+    if _lp_when != "before_polish":
+        try:
+            from bsai_h3_label_paste import maybe_paste_labels
+            out = maybe_paste_labels(out)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"v2.328 标签面板贴片跳过（{exc}）")
+    # v2.328: 产品区时间轴锁定 —— 模型在 960 一采里画不出真笔画，二采/窗口又各自
+    # 低噪重抽，标签字每帧换一次（真机量测产品区残差 9.08 vs 背景 1.49）。这里只在
+    # SAM3 产品掩膜内做 3 帧中值 + IIR，把逐帧重抽压住；位置/光影/运动全保留。
+    try:
+        _tl_cfg = _run_cfg_from_extender() or {}
+        if int(_tl_cfg.get("temporal_lock_enable", 0)):
+            from bsai_h3_temporal_lock import maybe_lock_product
+            out = maybe_lock_product(out, _tl_cfg, masks=_ROI_STATE.get("masks"))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"v2.328 产品区时间轴锁定跳过（{exc}）")
     _POLISH_LOG["frames"] += n
     # v2.315: 最后一道「段首产品卡」——用参考图整瓶的真像素替换模型画的瓶，
     # 放在整帧终清与 ROI 精修之后，卡片像素不再被超分/锐化二次加工。

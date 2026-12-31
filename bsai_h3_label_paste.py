@@ -25,11 +25,8 @@ import torch
 DEFAULTS = {
     # 1 = 开；0 = 关（关掉即完全不碰画面）
     "label_paste_enable": 0,
-    # 参考产品图（白底渲染，含真字）。顺序无关：按轮廓长宽比自动匹配。
-    "label_paste_refs": [
-        r"input\bsai_assets\images\精华液.webp",
-        r"input\bsai_assets\images\精华霜.webp",
-    ],
+    # v2.323: 不再有 label_paste_refs（硬编码产品图名）这一项。
+    # 用户口径：不要写死产品，资产库里给了哪几张参考图，卡片就按脚本的 @图K 用哪几张。
     # 贴回强度（1.0 = 完全用参考图像素；0.85 保留一点原片光影）
     "label_paste_strength": 0.88,
     # 剪影内缩比例（贴片内核，避免盖住手指与轮廓过渡带）
@@ -42,6 +39,26 @@ DEFAULTS = {
     "label_paste_min_cover": 0.2,
     # 画面产品主色与参考图主色的 Lab 距离上限（ΔE）：超过就认为不是这支瓶
     "label_paste_max_de": 26.0,
+    # ---- v2.328 标签面板贴片（只贴标签那一块板，不贴整支瓶）----
+    # 1 = 面板模式（默认）；0 = 旧整瓶剪影模式
+    "label_paste_panel_mode": 1,
+    # 1 = 墨层模式（默认，只搬参考图上的笔画，不搬底板材质）；0 = 整块面板
+    "label_paste_ink_mode": 1,
+    # 标签面板在「参考图剪影四角」内的归一化范围 (u0, v0, u1, v1)
+    # u 横向、v 纵向；0~1 覆盖整个剪影，所以 0.03~0.97 / 0.14~0.95 是瓶身中段的标签带
+    "label_paste_panel": (0.03, 0.14, 0.97, 0.95),
+    # 面板模式贴回强度（面板要把模型画的伪字彻底盖住，比整瓶模式更高）
+    "label_paste_panel_strength": 0.96,
+    # 1 = 贴之前先把原片面板区的中值滤波压掉伪字（去鬼影）
+    "label_paste_deghost": 1,
+    # 去鬼影中值核（相对面板高度；0.022×面板高 ≈ 450px 面板 → 11px 核，正好吃掉笔画）
+    "label_paste_deghost_k": 0.022,
+    # 墨层 α 增益（参考图字迹缩到画面尺寸后会变淡，1.6~1.8 让真字立起来）
+    "label_paste_ink_gain": 1.7,
+    # 去鬼影高斯 σ（旧口径，保留兼容）
+    "label_paste_deghost_sigma": 0.014,
+    # 四角时间轴 EMA（越大越稳；0.8 ≈ 每帧只走 20%，抑制逐帧抖动/呼吸）
+    "label_paste_smooth": 0.75,
     # ---- 段首产品卡（取代掩膜贴片，默认走这条）----
     # 1 = 每个脚本时间段开头，用参考图整瓶（真实文字像素）铺进画面
     "label_card_enable": 1,
@@ -111,6 +128,41 @@ def _ref_mask(img_rgb, alpha_ch=None):
     prod = cv2.morphologyEx(prod, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     prod = cv2.morphologyEx(prod, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     return prod
+
+
+def _asset_image_path(name):
+    """资产库里的文件名 → 实际图片路径（`input\\bsai_assets\\images\\<名字>`）。"""
+    base = os.path.basename(str(name).replace("\\", "/").split("/")[-1])
+    if not base:
+        return None
+    cand = os.path.join(_comfy_root(), "input", "bsai_assets", "images", base)
+    return cand if os.path.isfile(cand) else None
+
+
+def _load_refs_from_assets(cfg):
+    """按**用户资产清单原样**取参考图，返回 (files, refs)。
+
+    v2.323（用户口径：不要写死产品，用户输入什么参考图就用什么）：
+    删掉了原 `_resolve_ref_path` 的"按文件名主干挑真图"——那套逻辑把
+    「精华液 / 精华霜」这类产品名写死在代码里，资产一改名就静默跳到别的图。
+    现在只认 `ref_files`（资产库节点里的文件名列表，次序即 @图1..@图N），
+    逐个到 `input\\bsai_assets\\images\\` 下按原名取；取不到的槽位留 None（该段跳过）。
+    """
+    files = [os.path.basename(str(x).replace("\\", "/").split("/")[-1])
+             for x in (cfg.get("ref_files") or [])]
+    refs = [None] * len(files)
+    picked = []
+    for k, nm in enumerate(files):
+        p = _asset_image_path(nm)
+        if not p:
+            continue
+        r = _load_ref(p)
+        if r is not None:
+            refs[k] = r
+            picked.append(f"@图{k + 1}={nm}")
+    if picked:
+        _log_once("参考图按资产清单取用: " + ", ".join(picked))
+    return files, refs
 
 
 def _load_ref(path):
@@ -217,6 +269,81 @@ def _frame_quad(mask, w, h):
     return q, aspect
 
 
+# ---------------------------------------------------------------- 标签面板（v2.328）
+def _bilin(quad, u, v):
+    """四角双线性取点：quad = 左上/右上/右下/左下，u 横向 0~1，v 纵向 0~1。"""
+    tl, tr, br, bl = [np.asarray(p, np.float32) for p in quad]
+    u, v = np.float32(u), np.float32(v)
+    top = tl * (1.0 - u) + tr * u
+    bot = bl * (1.0 - u) + br * u
+    return (top * (1.0 - v) + bot * v).astype(np.float32)
+
+
+def _panel_quad(quad, uv):
+    u0, v0, u1, v1 = [float(x) for x in uv]
+    return np.stack([_bilin(quad, u0, v0), _bilin(quad, u1, v0),
+                     _bilin(quad, u1, v1), _bilin(quad, u0, v1)]).astype(np.float32)
+
+
+_PANEL_CACHE = {}
+
+
+def _ref_panel(ref, uv):
+    """从参考图里抠出「标签那一块板」：{rgb, alpha, quad(裁切图里的局部坐标)}。
+
+    v2.328：只贴标签面板，不再把整支瓶剪影硬套到模型画的瓶上——整瓶贴只要瓶型
+    差一点就是"拉扁 + 双层字"，这是早前贴片翻车的真因。面板跟着被跟踪的瓶身走，
+    同一组归一化比例（v0~v1 的中段）落到哪支瓶都还是标签位置。
+    """
+    import cv2
+    key = (ref["path"], tuple(float(x) for x in uv),
+           int(ref["rgba"].shape[0]), int(ref["rgba"].shape[1]))
+    if key in _PANEL_CACHE:
+        return _PANEL_CACHE[key]
+    q = _panel_quad(ref["quad"], uv)
+    H, W = ref["rgba"].shape[:2]
+    x0 = max(0, int(np.floor(float(q[:, 0].min()))) - 2)
+    y0 = max(0, int(np.floor(float(q[:, 1].min()))) - 2)
+    x1 = min(W, int(np.ceil(float(q[:, 0].max()))) + 2)
+    y1 = min(H, int(np.ceil(float(q[:, 1].max()))) + 2)
+    if x1 - x0 < 12 or y1 - y0 < 12:
+        _PANEL_CACHE[key] = None
+        return None
+    crop = ref["rgba"][y0:y1, x0:x1]
+    ql = q - np.array([x0, y0], np.float32)
+    m = np.zeros(crop.shape[:2], np.float32)
+    cv2.fillPoly(m, [np.round(ql).astype(np.int32)], 1.0)
+    mask = m * np.clip(crop[:, :, 3], 0.0, 1.0)
+    rgb = np.ascontiguousarray(crop[:, :, :3], np.float32)
+    out = {"rgb": rgb, "alpha": mask.astype(np.float32), "quad": ql,
+           "region": m.astype(np.float32),
+           "ink": (_ink_alpha(rgb) * mask).astype(np.float32)}
+    _PANEL_CACHE[key] = out
+    return out
+
+
+def _ink_alpha(rgb):
+    """从参考图面板里抽出"印刷字墨层"：局部中值背景差 = 笔画像素。
+
+    为什么用中值背景：瓶身的黑底渐变、金属高光都是低频，茶笔画是 3~8px 的高频；
+    先取大核中值当"没有字的底板"，再取亮度残差的绝对值，就只剩笔画。
+    """
+    import cv2
+    lab = cv2.cvtColor((np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8), cv2.COLOR_RGB2LAB)
+    L = lab[:, :, 0]
+    h, w = L.shape[:2]
+    k = int(0.06 * max(h, w))
+    k = max(9, min(41, k | 1))
+    bg = cv2.medianBlur(L, k).astype(np.float32)
+    d = np.abs(L.astype(np.float32) - bg)
+    p = float(np.percentile(d, 99.0))
+    if p < 5.0:
+        return np.zeros(L.shape, np.float32)
+    a = np.clip((d - 0.35 * p) / (0.65 * p + 1e-3), 0.0, 1.0)
+    a = cv2.GaussianBlur(a, (0, 0), 0.7)
+    return a.astype(np.float32)
+
+
 def _color_match(src, dst, sel):
     """把 src 的颜色统计对齐到 dst（robust：中位数 + IQR）。sel 为 bool 掩膜。"""
     if sel.sum() < 64:
@@ -256,49 +383,35 @@ def _sharpen(img, amount):
     return np.clip(img + (img - blur) * float(amount), 0.0, 1.0)
 
 
-def _time_ref_plan(prompt_text, ref_files, refs):
-    """从脚本里解析「N-M秒：…@图K…」→ [(t0,t1,refs下标)]；-1 表示该段不贴（纯人物/环境镜）。
+def _time_ref_plan(prompt_text, ref_files=None, refs=None):
+    """脚本里「N-M秒：…@图K…」→ [(t0, t1, 参考图下标)]；-1 = 该段不铺卡。
 
-    v2.317 根治「产品卡与台词对调」：**名字优先**。
-    旧逻辑只按 @图K 的位置去取 `ref_files[k-1]`，一旦资产槽位顺序被改（前端把序反写回
-    `asset_order.json` 时就会发生），0–5s 就会拿到 5–10s 那张图 —— 真机 2026-12-30 01:13
-    档62 首跑正是如此（日志 `[(0.0,5.0,'精华霜.webp'),(5.0,10.0,'精华液.webp')]` 与脚本相反）。
-    现在先在该段时间轴文本里找**参考图文件名主干**（如「精华液」），命中即用那张；
-    找不到再回落到 @图K 位置映射。槽位顺序从此不再影响选图。
+    v2.323（用户口径：不要写死产品）：只按用户自己写的 **@图K 位置**取图，不按产品名匹配。
+    规则（纯位置，不含任何产品名）：
+      · 段内只有一个 @图K 且不是槽 1 → 用那张（单产品特写段）；
+      · 段内有多个不同 @图K → 用"除段内第一个之外的**最大**槽位"（首个 @图K 通常是
+        被拍的人，例如"柳香如@图1右手托起@图2精华液瓶"，产品是 @图2）；
+      · 段内只有 @图1（纯人物镜）→ 不铺卡。
     """
     import re
-    if not prompt_text or not ref_files:
+    if not prompt_text:
         return None
-    by_name = {os.path.basename(r["path"]): i for i, r in enumerate(refs)}
-    by_stem = {os.path.splitext(os.path.basename(r["path"]))[0]: i for i, r in enumerate(refs)}
-    # 文件名主干 → refs 下标（人物 4 视图那种非产品图也照样参与匹配，只是很少命中）
-    stems = []
-    for nm in ref_files:
-        base = os.path.basename(str(nm))
-        stem = os.path.splitext(base)[0]
-        idx = by_name.get(base, by_stem.get(stem))
-        if stem and idx is not None:
-            stems.append((stem, idx))
     segs = []
     pat = re.compile(r'(\d+(?:\.\d+)?)\s*[-–—~至到]\s*(\d+(?:\.\d+)?)\s*秒\s*[：:]')
     for m in pat.finditer(prompt_text):
         t0, t1 = float(m.group(1)), float(m.group(2))
         line_end = prompt_text.find("\n", m.end())
         tail = prompt_text[m.end(): line_end if line_end > 0 else m.end() + 240]
-        ri = -1
-        # ① 名字优先：段落文本里出现图名主干（取最长命中，避免「精华」这种短词打架）
-        hits = [(len(s), idx) for s, idx in stems if s and s in tail]
-        if hits:
-            ri = max(hits)[1]
-            segs.append((t0, t1, ri))
-            continue
-        # ② 回落：@图K 位置映射
-        for k in [int(x) for x in re.findall(r'@图\s*(\d+)', tail)]:
-            if 1 <= k <= len(ref_files):
-                nm = ref_files[k - 1]
-                if nm in by_name:
-                    ri = by_name[nm]
-                    break
+        ks = [int(x) for x in re.findall(r'@图\s*(\d+)', tail)]
+        if not ks:
+            ri = -1
+        else:
+            uniq = sorted(set(ks))
+            if len(uniq) == 1:
+                ri = (uniq[0] - 1) if uniq[0] != 1 else -1
+            else:
+                cand = [k for k in ks if k != ks[0]] or ks[1:]
+                ri = (max(cand) - 1) if cand else -1
         segs.append((t0, t1, ri))
     return sorted(segs) if segs else None
 
@@ -320,16 +433,11 @@ def maybe_product_cards(images, cfg=None):
     if images.dim() != 4 or images.shape[0] < 8:
         return images
     ref_files = cfg.get("ref_files") or []
-    refs = []
-    root = _comfy_root()
-    for p in cfg.get("label_paste_refs", DEFAULTS["label_paste_refs"]):
-        full = p if os.path.isabs(p) else os.path.join(root, p)
-        r = _load_ref(full)
-        if r is not None:
-            refs.append(r)
-    if not refs:
+    files, refs = _load_refs_from_assets(cfg)
+    if not any(r is not None for r in refs):
+        _log_once("产品卡跳过：资产清单里的参考图读不到（input\\bsai_assets\\images\\ 下按原名取）")
         return images
-    plan = _time_ref_plan(cfg.get("prompt_text"), ref_files, refs)
+    plan = _time_ref_plan(cfg.get("prompt_text"))
     if not plan:
         _log_once("产品卡跳过：脚本里没有解析到「N-M秒：…@图K」排期")
         return images
@@ -345,7 +453,7 @@ def maybe_product_cards(images, cfg=None):
     out = images.float().div_(255.0) if was_u8 else images.clone()
     made = 0
     for t0, _t1, ri in plan:
-        if ri < 0:
+        if ri < 0 or ri >= len(refs) or refs[ri] is None:
             continue
         ref = refs[ri]
         i0 = int(round(t0 * fps))
@@ -396,7 +504,8 @@ def maybe_product_cards(images, cfg=None):
             out[i] = torch.from_numpy(np.clip(blended, 0.0, 1.0).astype(np.float32))
             made += 1
     if made:
-        _log(f"v2.315 段首产品卡：{made} 帧按参考图整瓶铺入（段 {[(round(a,1), round(b,1), os.path.basename(refs[k]['path']) if k>=0 else '-') for a,b,k in plan]}，"
+        _log(f"v2.315 段首产品卡：{made} 帧按参考图整瓶铺入（段 "
+             f"{[(round(a,1), round(b,1), os.path.basename(refs[k]['path']) if (k >= 0 and k < len(refs) and refs[k]) else '-') for a,b,k in plan]}，"
              f"高 {hgt:.0%} 帧高，缓推 {zoom:.0%}，交叉淡化 {fade:.2f}s）")
     if was_u8:
         out = out.mul(255.0).add_(0.5).clamp_(0, 255).to(torch.uint8)
@@ -414,8 +523,33 @@ def _comfy_root():
     return root
 
 
+def _deghost_median(frame, core, k_px):
+    """去鬼影：把原片这块用中值滤波压掉模型自画的伪字（笔画 3~8px 会被吃掉），
+    只在中值核尺度上动笔迹，玻璃高光/gradient 基本保留。"""
+    import cv2
+    if k_px < 3:
+        return frame
+    k = int(int(k_px) | 1)
+    k = max(3, min(31, k))
+    u8 = (np.clip(frame, 0.0, 1.0) * 255.0).astype(np.uint8)
+    med = cv2.medianBlur(u8, k).astype(np.float32) / 255.0
+    return frame * (1.0 - core[:, :, None]) + med * core[:, :, None]
+
+
 def maybe_paste_labels(images, cfg=None):
-    """入口：把参考产品图的真字贴回产品区。images [T,H,W,3]（0~1 float 或 uint8）。
+    """入口：把参考产品图上的**印刷字墨层**贴回产品面（v2.328）。
+
+    为什么要"只贴墨层"而不是整块面板：整块贴会把参考图的底板材质（黑瓶/白罐）
+    一起搬进模型画的玻璃瓶，真机 A/B 就是一块贴纸色块 + 低对比字。墨层只搬笔画
+    像素，瓶身材质仍由模型画面承担，字变成参考图上的真字。
+
+    流程：
+      1. 参考图取标签面板（归一化比例落在瓶身中段），从面板抽"墨层" α
+         （局部中值背景差 = 笔画），不搬底板颜色；
+      2. 画面侧按 SAM3 逐帧瓶身掩膜取四角，同一组归一化比例算出面板四角，
+         透视把墨层投上去（跟缩放/平移/倾斜走）；
+      3. 投之前先用中值滤波把原片这块模型自画的伪字压掉（去鬼影），再叠真字——
+         字是真字且逐帧稳定，从根上消掉"标签字逐帧重造"的闪烁。
 
     任何异常都原样返回输入，绝不因为贴片把整次渲染搞挂。
     """
@@ -441,39 +575,49 @@ def maybe_paste_labels(images, cfg=None):
         return images
 
     try:
-        from bsai_h3_refvsr_fix import _ROI_STATE, _env_f  # noqa: F401
+        from bsai_h3_refvsr_fix import _ROI_STATE
     except Exception:  # noqa: BLE001
         return images
     masks = _ROI_STATE.get("masks")
     n = int(src.shape[0])
     if masks is None or int(masks.shape[0]) < n:
-        _log("跳过：没有逐帧主体掩膜（档61 跟踪未产出）")
+        _log("跳过：没有逐帧主体掩膜（跟踪未产出）")
         return images
 
-    # 参考图
-    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))  # ComfyUI 根
-    try:
-        import folder_paths
-        root = getattr(folder_paths, "base_path", root) or root
-    except Exception:  # noqa: BLE001
-        pass
-    refs = []
-    for p in cfg.get("label_paste_refs", DEFAULTS["label_paste_refs"]):
-        full = p if os.path.isabs(p) else os.path.join(root, p)
-        r = _load_ref(full)
-        if r is not None:
-            refs.append(r)
+    _files, _refs_all = _load_refs_from_assets(cfg)
+    refs, idx_map = [], []
+    for _k, _r in enumerate(_refs_all):
+        if _r is not None:
+            refs.append(_r)
+            idx_map.append(_k)
     if not refs:
-        _log("跳过：参考产品图读不到")
+        _log("跳过：资产清单里的参考图读不到（input\\bsai_assets\\images\\ 下按原名取）")
         return images
 
     H, W = int(src.shape[1]), int(src.shape[2])
-    strength = float(cfg.get("label_paste_strength", DEFAULTS["label_paste_strength"]))
     inset = float(cfg.get("label_paste_inset", DEFAULTS["label_paste_inset"]))
     grain = float(cfg.get("label_paste_grain", DEFAULTS["label_paste_grain"]))
     max_err = float(cfg.get("label_paste_max_aspect_err", DEFAULTS["label_paste_max_aspect_err"]))
     fps = float(cfg.get("fps", 24) or 24)
-    plan = _time_ref_plan(cfg.get("prompt_text"), cfg.get("ref_files") or [], refs)
+    panel_mode = bool(int(cfg.get("label_paste_panel_mode", DEFAULTS["label_paste_panel_mode"])))
+    panel_uv = cfg.get("label_paste_panel", DEFAULTS["label_paste_panel"])
+    ink_mode = bool(int(cfg.get("label_paste_ink_mode", DEFAULTS["label_paste_ink_mode"])))
+    if panel_mode:
+        strength = float(cfg.get("label_paste_panel_strength",
+                                 DEFAULTS["label_paste_panel_strength"]))
+    else:
+        strength = float(cfg.get("label_paste_strength", DEFAULTS["label_paste_strength"]))
+    deghost = bool(int(cfg.get("label_paste_deghost", DEFAULTS["label_paste_deghost"])))
+    deghost_k = float(cfg.get("label_paste_deghost_k", DEFAULTS["label_paste_deghost_k"]))
+    smooth = float(cfg.get("label_paste_smooth", DEFAULTS["label_paste_smooth"]))
+    smooth = min(0.95, max(0.0, smooth))
+    max_de = float(cfg.get("label_paste_max_de", DEFAULTS["label_paste_max_de"]))
+
+    # 脚本排期里的 @图K 是**资产槽位**，这里换算成本函数的局部 refs 下标
+    _plan_raw = _time_ref_plan(cfg.get("prompt_text"))
+    plan = None
+    if _plan_raw:
+        plan = [(a, b, (idx_map.index(k) if k in idx_map else -1)) for a, b, k in _plan_raw]
     if plan:
         _log("脚本排期：" + "  ".join(
             f"{a:g}-{b:g}s→{os.path.basename(refs[k]['path']) if k >= 0 else '不贴'}"
@@ -481,7 +625,6 @@ def maybe_paste_labels(images, cfg=None):
 
     out = src.clone()
     quads = [None] * n
-    used = 0
     pick = {}
     for i in range(n):
         m = masks[i].numpy().astype(np.uint8)
@@ -497,12 +640,6 @@ def maybe_paste_labels(images, cfg=None):
         q, aspect = _frame_quad(m, W, H)
         if q is None:
             continue
-        # 画面里这块产品的主色（同一套 Lab 口径），用来确认「这支到底是不是那张图」
-        fam = cv2.erode(m, np.ones((3, 3), np.uint8))
-        if fam.sum() < 32:
-            fam = m
-        f_lab = cv2.cvtColor(src[i].numpy().astype(np.float32), cv2.COLOR_RGB2LAB)[fam > 0].mean(axis=0)
-        dE = [float(np.linalg.norm(f_lab - r["lab"])) for r in refs]
         if plan:
             t = i / max(fps, 1e-6)
             hit = None
@@ -515,27 +652,42 @@ def maybe_paste_labels(images, cfg=None):
             if hit < 0:
                 continue          # 这一段没有产品参考图（纯人物/环境镜），不贴
             best = hit
-            # 脚本指定的那张图，如果和画面里这块产品对不上（模型把它画成了另一支瓶
-            # /画歪了），宁可不贴，也不把标签拉变形盖上去；先给同族候选一次机会。
-            ok = abs(np.log(max(aspect, 1e-3) / max(refs[best]["aspect"], 1e-3))) <= max_err \
-                and dE[best] <= float(cfg.get("label_paste_max_de", DEFAULTS["label_paste_max_de"]))
-            if not ok:
-                alt = [j for j in range(len(refs))
-                       if j != best and dE[j] <= float(cfg.get("label_paste_max_de", DEFAULTS["label_paste_max_de"]))
-                       and abs(np.log(max(aspect, 1e-3) / max(refs[j]["aspect"], 1e-3))) <= max_err]
-                if not alt:
-                    continue
-                best = min(alt, key=lambda j: dE[j])
-                _log_once(f"脚本@图 与画面主色不符，改贴主色更近的 {os.path.basename(refs[best]['path'])}"
-                          f"（ΔE {dE[best]:.1f}）")
+            # 墨层模式不按主色闸（贴的是笔画不是底板）；只有旧的整瓶模式才用主色+长宽比闸
+            if not ink_mode:
+                fam = cv2.erode(m, np.ones((3, 3), np.uint8))
+                if fam.sum() < 32:
+                    fam = m
+                f_lab = cv2.cvtColor(src[i].numpy().astype(np.float32),
+                                    cv2.COLOR_RGB2LAB)[fam > 0].mean(axis=0)
+                dE = [float(np.linalg.norm(f_lab - r["lab"])) for r in refs]
+                ok = abs(np.log(max(aspect, 1e-3) / max(refs[best]["aspect"], 1e-3))) <= max_err \
+                    and dE[best] <= max_de
+                if not ok:
+                    alt = [j for j in range(len(refs))
+                           if j != best and dE[j] <= max_de
+                           and abs(np.log(max(aspect, 1e-3) / max(refs[j]["aspect"], 1e-3))) <= max_err]
+                    if not alt:
+                        continue
+                    best = min(alt, key=lambda j: dE[j])
+                    _log_once(f"脚本@图 与画面主色不符，改贴主色更近的 {os.path.basename(refs[best]['path'])}"
+                              f"（ΔE {dE[best]:.1f}）")
         else:
-            # 没有脚本排期时的兜底：先按主色聚类，再按长宽比收敛
             cand = [j for j in range(len(refs))
-                    if dE[j] <= float(cfg.get("label_paste_max_de", DEFAULTS["label_paste_max_de"])) * 1.5
-                    and abs(np.log(max(aspect, 1e-3) / max(refs[j]["aspect"], 1e-3))) <= max_err]
+                    if abs(np.log(max(aspect, 1e-3) / max(refs[j]["aspect"], 1e-3))) <= max_err]
             if not cand:
-                continue
-            best = min(cand, key=lambda j: dE[j] + 20 * abs(np.log(max(aspect, 1e-3) / max(refs[j]["aspect"], 1e-3))))
+                cand = list(range(len(refs)))
+            if ink_mode:
+                best = min(cand, key=lambda j: abs(np.log(max(aspect, 1e-3)
+                                                         / max(refs[j]["aspect"], 1e-3))))
+            else:
+                fam = cv2.erode(m, np.ones((3, 3), np.uint8))
+                if fam.sum() < 32:
+                    fam = m
+                f_lab = cv2.cvtColor(src[i].numpy().astype(np.float32),
+                                    cv2.COLOR_RGB2LAB)[fam > 0].mean(axis=0)
+                dE = [float(np.linalg.norm(f_lab - r["lab"])) for r in refs]
+                best = min(cand, key=lambda j: dE[j] + 20 * abs(
+                    np.log(max(aspect, 1e-3) / max(refs[j]["aspect"], 1e-3))))
         quads[i] = (q, best)
         pick[best] = pick.get(best, 0) + 1
 
@@ -545,8 +697,9 @@ def maybe_paste_labels(images, cfg=None):
              f"宁可不贴也不交半条有字半条没字的片")
         return images
 
-    # 时间轴平滑：四角点做中值+EMA，避免逐帧抖动
+    # 时间轴平滑：四角 EMA（0.78 ≈ 每帧只走 22%），把逐帧抖动/呼吸压住
     prev = None
+    used = 0
     for i in range(n):
         q = quads[i][0].copy() if quads[i] is not None else None
         if q is None:
@@ -556,33 +709,72 @@ def maybe_paste_labels(images, cfg=None):
         else:
             ri = quads[i][1]
         if prev is not None:
-            q = 0.55 * q + 0.45 * prev[0]
+            q = smooth * q + (1.0 - smooth) * prev[0]
         prev = (q, ri)
-
         ref = refs[ri]
-        fq = fq_pts = q.astype(np.float32)
-        M = cv2.getPerspectiveTransform(ref["quad"].astype(np.float32), fq_pts)
-        wrgba = cv2.warpPerspective(
-            ref["rgba"], M, (W, H), flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
-        wrgb = wrgba[:, :, :3]
-        walpha = np.clip(wrgba[:, :, 3], 0.0, 1.0)
-        core = _kernel_from_alpha(walpha, inset)
+        frame = out[i].numpy()
+        wreg = None
+        ph = 0.0
+        if panel_mode:
+            pn = _ref_panel(ref, panel_uv)
+            if pn is None:
+                continue
+            tq = _panel_quad(q.astype(np.float32), panel_uv)
+            M = cv2.getPerspectiveTransform(pn["quad"].astype(np.float32), tq.astype(np.float32))
+            wrgb = cv2.warpPerspective(
+                pn["rgb"], M, (W, H), flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+            src_a = pn["ink"] if ink_mode else pn["alpha"]
+            wa = cv2.warpPerspective(
+                src_a, M, (W, H), flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            # 面板区域（整块）：去鬼影按整块压，伪字才不会只被压到新笔画底下那几笔
+            wreg = cv2.warpPerspective(
+                pn["region"], M, (W, H), flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            wreg = np.clip(wreg, 0.0, 1.0)
+            ph = float(np.linalg.norm(tq[3] - tq[0]))
+            if ink_mode:
+                gain = float(cfg.get("label_paste_ink_gain", DEFAULTS["label_paste_ink_gain"]))
+                core = np.clip(cv2.GaussianBlur(np.clip(wa, 0.0, 1.0), (0, 0), 0.8) * gain, 0.0, 1.0)
+                core *= wreg
+            else:
+                core = cv2.GaussianBlur(np.clip(wa, 0.0, 1.0), (0, 0), 0.8) * wreg
+        else:
+            M = cv2.getPerspectiveTransform(ref["quad"].astype(np.float32), q.astype(np.float32))
+            wrgba = cv2.warpPerspective(
+                ref["rgba"], M, (W, H), flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+            wrgb = wrgba[:, :, :3]
+            walpha = np.clip(wrgba[:, :, 3], 0.0, 1.0)
+            core = _kernel_from_alpha(walpha, inset)
         a = core[:, :, None] * strength
         if float(a.max()) < 0.02:
             continue
-        frame = out[i].numpy()
+        if deghost:
+            k_px = deghost_k * max(ph if ph > 0 else 420.0, 8.0)
+            dreg = wreg if wreg is not None else core
+            frame_eff = _deghost_median(frame, dreg, max(3, int(round(k_px))))
+        else:
+            frame_eff = frame
         sel = a[:, :, 0] > 0.35
-        wrgb = _color_match(wrgb, frame, sel)
+        if sel.sum() >= 32:
+            if not ink_mode:
+                wrgb = _color_match(wrgb, frame, sel)
         wrgb = _grain(wrgb, frame, grain)
-        blend = frame * (1.0 - a) + wrgb * a
+        blend = frame_eff * (1.0 - a) + wrgb * a
         out[i] = torch.from_numpy(np.clip(blend, 0.0, 1.0).astype(np.float32))
         used += 1
 
     if used:
         names = {ri: os.path.basename(refs[ri]["path"]) for ri in pick}
-        _log(f"v2.315 标签透视贴片：{used}/{n} 帧贴回真字（参考图 {names}，"
-             f"强度 {strength:.2f}，内缩 {inset:.0%}，颗粒 {grain:.2f}，四角透视 + 时间轴平滑）")
+        if ink_mode:
+            _log(f"v2.328 标签墨层贴片：{used}/{n} 帧贴回真字笔画（参考图 {names}，"
+                 f"面板 {tuple(round(float(x), 2) for x in panel_uv)} 归一化，强度 {strength:.2f}，"
+                 f"去鬼影中值核 {deghost_k:.3f}×面板高，四角 EMA {smooth:.2f}，颗粒 {grain:.2f}）")
+        else:
+            _log(f"v2.315 标签透视贴片：{used}/{n} 帧贴回真字（参考图 {names}，"
+                 f"强度 {strength:.2f}，内缩 {inset:.0%}，颗粒 {grain:.2f}）")
     else:
         _log("跳过：没有任何帧通过几何闸")
     if was_u8:

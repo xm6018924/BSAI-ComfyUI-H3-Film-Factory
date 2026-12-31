@@ -1,0 +1,22 @@
+{
+  "upstream": "https://github.com/alisson-anjos/ComfyUI-H3-Hourglass",
+  "basis": "Upstream main snapshot (byte-for-byte copy; no local modifications).",
+  "license": "GPL-3.0 (LICENSE file stored alongside)",
+  "tutorial": "https://www.bilibili.com/video/BV1AD26zWEGG/",
+  "vendored_files": {
+    "hourglass.py": "f529aca5332acd2a87358b718e2a43d44cdd34a21004e810f568751c51724127",
+    "tokens.py": "eea45c5fb7b778178bbba38dd77c7d37598ba91db64410ab8c93cc768812120a",
+    "sized_attention.py": "2399607b9f4a7fac73d344fcf545c56061bbd8fdb987def6bac0015c385bff99",
+    "monitor.py": "a2c57df8f16f651769053aeda8edf05d5482abac6ad321bce7021b3f9f0a29d4",
+    "dynamic.py": "cc69e3caf084ca2f95242a7b66dd1a779346b936c6f1fe604c145f5954046145",
+    "face_probe.safetensors": "ec93aec60c51d7965c8c7f4cd2a17b2e2c3ddcdd7a747eade8f8d45a292d34be"
+  },
+  "not_vendored": {
+    "nodes.py": "node registration, not needed by the film factory",
+    "grow.py": "experimental Grow sampler, out of scope",
+    "weights.py": "online downloader, keeps renders offline"
+  },
+  "purpose": "Token hourglass acceleration for the BSAI-Hourglass2K tier: 1920x1088 second pass runs its middle blocks on merged 2x2 tokens, cutting attention tokens to ~1/4 while the outer blocks keep native detail.",
+  "integration": "bsai_h3_hourglass.py mounts the patch on the refine MODEL right before the guider; a runtime canvas guard disables merging when width/height are not multiples of 64.",
+  "author_url": "https://github.com/alisson-anjos"
+}

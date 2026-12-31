@@ -1292,3 +1292,82 @@ blockwise second-pass sampling finally running through, the masks land on real g
 - **顺带根治**：产品卡/局部重绘的选图从"槽位序号"改为"文件名主干匹配"，资产顺序再也不影响 0–5s / 5–10s 的图。
 - **代价**：产品窗口按时间切片（overlap 4 帧）跑 HD 采样，2~4 片/窗口，预估单窗口 +3~6 分钟。
 - **交付口径**：只落文件，不启动后端、不提交渲染，由用户手动渲染验收。
+## M15·v2.323 —— 档63：BSAI-Hourglass2K（token 沙漏加速 2K 二采）
+
+- **来由**：用户指定 B 站教程 `BV1AD26zWEGG`「2K AI 视频超级加速，190 秒直出」。教程的加速不是换采样器、
+  也不是降分辨率，而是 MiniMax H3 的 **Token Hourglass**：中段 30 层把每 2×2 空间格并成 1 个 token，
+  注意力计算量降到 1/4，尾段 14 层回到原生 token 收细。教程点名「首采别挂、二采 2K 挂上」，
+  并要求宽高是 64 的整数倍。
+- **为什么这档对我们特别划算**：电影工厂 2 采标准输出就是 1920×1088（latent 68×120，行列皆偶，正好 64 的整数倍），
+  与教程里加速效果最好的尺寸完全重合；而一采 960×544 的 544 不是 64 的整数倍，上游会直接 raise，
+  所以本档只挂二采 —— 这不是保守，是上游的硬约束决定的。
+- **口径设计（单变量）**：`BSAI-Hourglass2K` 的采样配方与「默认 6+2 双采」逐项同参
+  （一采 6 步 euler/beta @0.5MP → 二采 2 步 euler、denoise 0.45、latent ×2.0 → 1920×1088），
+  **唯一差别**是二采 MODEL 多挂一层 Hourglass。这样「加速」是唯一变量，用户可以直接和默认档比画面与耗时；
+  也没有复制档61（时间切片 HD）、档62（空间 4 块 2K）的曲线，三档定位互不重叠。
+- **不分块的理由**：中段合并后单次 token 降到 1/4，全帧稀疏注意力已在健康区，再切 16 块只是多算 overlap；
+  超过 1.1M token 时插件原有的 dense 回退 / 分块兜底照旧生效，不会把显存打爆。
+- **不许把渲染打成失败**：适配层 `apply()` 任何异常都返回原模型并打「按原生二采继续渲染」；
+  真机画布若不是 64 整数倍（例如用户手改 4:3 的 1632×1224），运行时守卫读到 `layout.signature` 就整档退原生
+  50 层直算，只提示一次 —— 不抛错、不改画布、不降几何。这条是「加速档必须可无脑选」的底线。
+- **不加 widget**：沙漏参数走质量预设常量 + 环境变量（`BSAI_H3_HOURGLASS_FIRST/LAST/FACE/ADAPTIVE`），
+  不加面板控件，避免打乱前端布局探测与 DEFAULTS 索引体系。`LAST=26` 人脸更好但更慢。
+- **合规**：上游 GPL-3.0，原样 vendored（`vendor/h3_hourglass/`）+ LICENSE 全文 + NOTICE.md + PROVENANCE.json
+  （六文件 SHA256，自检逐字校验），不依赖外部节点，也不走 ComfyUI 管理器。
+- **自检**：`tools/check_pipeline_recipes.py` 全绿（新增 23 条 v2.323 专项）；`node --check` 通过；
+  冒烟证明 252,960 → 63,240 token（1/4）、守卫对坏画布返回 NATIVE、`Hourglass.begin/stop=6/35`。
+- **交付口径**：只落文件，不启动后端、不提交渲染，由用户手动渲染验收。
+
+---
+
+## M16 · 2026-12-31 · 档62「口播带货片一次就对」的四条腿立住了三条，第四条（放大精修）拔掉了最后的假象（v2.328 → v2.333）
+
+**一句话 / In one line**：这一天之后，档62 的口播带货片第一次做到「产品身份一次就对 + 音频 12 步不糊 +
+后半段不闪」；而"产品区放大精修"那条一直报成功、实际一次都没跑起来的路，被日志证据拔掉了假象、
+并修掉了两处硬伤。
+After this milestone, the 档62 talking-head product clip gets product identity right on the first take,
+audio is no longer under-sampled at 6 steps, and the second half no longer flickers — while the
+"high-density region redraw" path, which had been logging success without ever actually running,
+had its two fatal bugs fixed.
+
+### 一、这一轮真机到底对了什么（成片 `h3_clip_2456_1_1798712062.mp4`，37:41）
+
+- **音频**：一采 **12/12 步**（此前默认双采链跑 6 步 + 二采 `audio=0.0`，音轨等于欠采样）。
+  成片峰值 0.766、`>0.999` 采样 0.0000%、rms 0.199（−14 dBFS）—— 无削波。
+- **产品身份**：0.9–6.3s = @图2（施华蔻黑滴管/金环/透明瓶），7.2–9.9s = @图3（sisley 白盖紫红罐）。
+  **不再出现自造琥珀瓶 + 伪汉字「精华液」+ 瓶身刻人名**。这条靠的是两件事：
+  脚本侧删掉「镜头特写瓶上的文字」（逼模型在小瓶身上造字）+ 一采回到 12 步。
+- **闪烁**：三帧残差 front 5.51 / back 3.82（后半段反而更平滑），8×6 网格最抖格子在顶行
+  （换景跳变），不是抖动。
+- **段内参考绑定 / 高密度精修**：仍然**一次都没跑起来** —— 见下。
+
+### 二、拔掉的假象：`_OpNamespace` 与"看起来存在的段计划"
+
+真机栈（`ComfyUI/user/bsai_hd_trace.log`，24 条）钉死两处：
+
+1. `_seg_plan_from_extender()` 扫 `sys.modules` 找 `_FF_SEG_REF_CONDS` 时，**`torch.classes` 对任意属性名
+   都返回真值代理**（惰性命名空间）。拿到手的是 `_OpNamespace`：可迭代（迭代出算名字符串，异常被
+   `except: continue` 吞掉）、不可下标 ⇒ 崩在 `seg_plan[0]`。
+   后果比崩溃更坏：`bool(代理)=True` 让 `_seg_on` 恒真、切点恒空 ⇒ **段内绑定从上线起一直空转**，
+   日志里那句 `段边界帧 []` 是它唯一的破绽。
+2. 同一轮的单片自愈把 video 单张喂回采样，丢了 audio 成员 ⇒
+   `IndexError: index 1 is out of bounds for dimension 0 with size 1`（`audio_src = x[1]`）。
+
+改法（v2.333）：`_as_seg_list()` 类型白名单卡住四处入口；降档重绘补 AV 打包；
+新增 `v2.333 段计划生效：N 段 […]` 与「类型非法已忽略」两条日志，从此这两层跑没跑**日志可直接判**。
+
+### 三、还欠的（明确记账，不假装完成）
+
+- **标签英文乱码**：`etfatey` 这类胡写，参考图 `BLACK ROSE / SKIN INFUSION CREAM / Plumping & Radiance`
+  没复刻。这需要 HD 那一层真的跑起来（v2.333 之后才有机会）。
+- **机内自画字幕**：模型自己在画面底部写字幕且断句早于口播（`subtitle_auto_sync=False`，非工厂字幕层）。
+- **开头 ~2s 静音**：语音 2s 才起（t0-1s rms 0.028）。
+
+### 四、怎么验证 / 怎么回退
+
+- 验证：下一轮渲染后看 `user/bsai_hd_trace.log` 是否**不再新增**记录，且日志里出现
+  `v2.333 段计划生效：2 段 [@图1/@图2, @图1/@图3]` 与 `v2.332 高密度再采样收尾：升画布成功 N 片`。
+- 回退：`_as_seg_list` 与降档 `_wrap_members` 都是**局部替换**，把调用处换回 `if not seg_plan`
+  与 `sub_video[:, :, s0:s1]` 即回到 v2.332 行为（会重新出现 8/8 全灭，但成片仍能出）。
+- 自检：`tools/check_pipeline_recipes.py` 全绿；段计划白名单单测见 CHANGELOG v2.333「验证」。
+- 交付口径：只落文件，不启动后端、不提交渲染，由用户手动渲染验收。

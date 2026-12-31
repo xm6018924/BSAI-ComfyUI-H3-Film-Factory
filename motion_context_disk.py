@@ -3926,6 +3926,19 @@ def _decode_single_clip_to_blob(
                 if wave.shape[0] == 1:
                     wave = wave.repeat(2, 1)
                 # Convert float -> int16
+                # v2.330 (2026-12-31 真机取证): H3 自生成音频的波形峰值会超过 1.0
+                # （本轮成片 peak≈1.33，0.55% 采样点顶在 int16 满刻度 → 削波/破音），
+                # 之前的 clamp(-1,1) 直接把峰切平。这里在打包前先做一次「只降不升」的
+                # 峰值归一到 0.89(-1dBFS)：音色/动态不变，只把溢出部分收回来，不再切平。
+                try:
+                    _pk = float(wave.detach().abs().max().item())
+                except Exception:  # noqa: BLE001
+                    _pk = 0.0
+                if _pk > 0.98:
+                    _gain = 0.89 / _pk
+                    wave = wave * _gain
+                    print(f"[H3 Extender] v2.330 音频防削波: 波形峰值 {_pk:.3f} > 0.98, "
+                          f"整轨 x{_gain:.3f} 归一到 -1dBFS(±0.89), 不再硬切平", flush=True)
                 wav_np = (wave.detach().float().clamp(-1.0, 1.0) * 32767.0).to(torch.int16).cpu().numpy()
                 import wave as _wave
                 temp_wav = root / f"_{token}.wav"
