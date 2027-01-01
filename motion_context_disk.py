@@ -3925,6 +3925,9 @@ def _decode_single_clip_to_blob(
                     wave = wave.squeeze(0)
                 if wave.shape[0] == 1:
                     wave = wave.repeat(2, 1)
+                # v2.340 (2027-01-01): 成片音频通路治理(低频轰鸣/段间响度不齐/软限幅),
+                # 放在峰值归一之前 —— 只修音频毛病, 不动预设①的采样步数与二采口径。
+                wave = _audio_makegood(wave, sr, tag=f"clip{i}")
                 # Convert float -> int16
                 # v2.330 (2026-12-31 真机取证): H3 自生成音频的波形峰值会超过 1.0
                 # （本轮成片 peak≈1.33，0.55% 采样点顶在 int16 满刻度 → 削波/破音），
@@ -4109,6 +4112,104 @@ def _decode_single_clip_to_blob(
         return {"async": True, "done_event": _ev70}
     else:
         return _encode_and_store(video_cpu, audio)
+
+
+# ══ v2.340 (2027-01-01) 音频通路治理: 低频轰鸣 / 削波爆音 / 段间响度不齐 ══════
+def _audio_makegood(wave, sr, tag=""):
+    """对单段模型自生成音频做一次「只修毛病、不造新声」的成片治理。
+
+    2027-01-01 预设①(job 2538)四段实测的三类毛病:
+      ① 0–100Hz 占 40~47% 能量 → 全片低频轰鸣(BSAI_H3_Storyboard.mp4 实测 47.1%),
+         对照健康档同管线样本仅 6.1%;
+      ② 段间 RMS 差到 38dB(clip1 -21.8 / clip2 -13.8 且 0dB 削波 767 点 /
+         clip3 -13.8 贴顶 / clip4 -38.2)→ 有的段几乎听不见, 有的段炸;
+      ③ 峰值溢出 1.0(int16 满刻度被硬切平)。
+
+    这里只改**成片音频通路**, 不动采样步数/采样器/scheduler —— 预设①的 6+2 口径
+    一位不改(kwargs 里的 steps/denoise/shift 都不会被碰)。处理链:
+      · FFT 域零相位高通: 85Hz 以下全砍, 85→120Hz 余弦(smoothstep)过渡,
+        零相位不引入延迟/相位失真, 只摘掉轰鸣带, 语音基频(≥200Hz)不受影响;
+      · RMS 归一到 -20dBFS: 增益限幅在 -8dB~+18dB 之间, 近静音段(< -45dBFS)
+        不放大底噪(宁缺勿噪);
+      · 软限幅: |y|>0.85 的样本按 tanh 渐近收到 1.0 以内, 0.85 以下完全不动,
+        不做整轨 tanh(会整体压掉 -0.6dB 并改变音色)。
+    返回同形状同 dtype 的 waveform; 任何异常原样返回, 绝不阻断出片。
+    env BSAI_H3_AUDIO_MAKEGOOD=0 关闭(回到 v2.330 只做峰值归一的行为)。
+    """
+    try:
+        _on = str(os.environ.get("BSAI_H3_AUDIO_MAKEGOOD", "1")).strip().lower()
+        if _on in ("0", "false", "off", "no"):
+            return wave
+        import numpy as _np_am
+        _w = wave.detach().to("cpu", torch.float32).clone()
+        _orig_shape = tuple(_w.shape)
+        _orig_dtype = wave.dtype
+        if _w.ndim == 3:
+            _w = _w.squeeze(0)
+        if _w.ndim != 2:
+            return wave
+        _ch, _n = int(_w.shape[0]), int(_w.shape[1])
+        _sr = int(sr or 32000)
+        if _n < 64 or _ch < 1 or _sr <= 0:
+            return wave
+        _arr = _w.numpy().astype("float32", copy=True)
+        _arr = _np_am.nan_to_num(_arr, nan=0.0, posinf=0.0, neginf=0.0)
+
+        def _rms(_y):
+            return float(_np_am.sqrt(_np_am.mean(_np_am.square(_y))) + 1e-12)
+
+        def _db(_r):
+            return 20.0 * _np_am.log10(max(float(_r), 1e-12))
+
+        def _low_ratio(_y):
+            _s = _np_am.fft.rfft(_y, axis=-1)
+            _f = _np_am.fft.rfftfreq(_n, 1.0 / float(_sr))
+            _e = _np_am.square(_np_am.abs(_s))
+            _tot = float(_e.sum())
+            if _tot <= 0.0:
+                return 0.0
+            return float(_e[:, _f < 100.0].sum() / _tot)
+
+        _rms0, _low0, _pk0 = _rms(_arr), _low_ratio(_arr), float(_np_am.max(_np_am.abs(_arr)))
+
+        # ① 零相位高通(85Hz 起, 120Hz 满通)
+        _spec = _np_am.fft.rfft(_arr, axis=-1)
+        _f = _np_am.fft.rfftfreq(_n, 1.0 / float(_sr))
+        _g = _np_am.clip((_f - 85.0) / 35.0, 0.0, 1.0)
+        _g = _g * _g * (3.0 - 2.0 * _g)
+        _spec *= _g[None, :]
+        _out = _np_am.fft.irfft(_spec, n=_n, axis=-1).astype("float32")
+
+        # ② RMS 归一(-20dBFS), 限幅增益; 近静音段不动
+        _rms1 = _rms(_out)
+        _gain_db = 0.0
+        if _rms1 > 1e-6 and _db(_rms1) > -45.0:
+            _gain_db = float(_np_am.clip(-20.0 - _db(_rms1), -8.0, 18.0))
+            if abs(_gain_db) > 0.05:
+                _out *= float(10.0 ** (_gain_db / 20.0))
+
+        # ③ 软限幅(只动 0.85 以上的峰)
+        _over = _np_am.abs(_out) > 0.85
+        if bool(_over.any()):
+            _v = _out[_over]
+            _out[_over] = _np_am.sign(_v) * (
+                0.85 + 0.15 * _np_am.tanh((_np_am.abs(_v) - 0.85) / 0.15))
+
+        _rms2, _low2, _pk2 = _rms(_out), _low_ratio(_out), float(_np_am.max(_np_am.abs(_out)))
+        print(f"[H3 Extender] v2.340 音频通路治理{('[' + tag + ']') if tag else ''}: "
+              f"0-100Hz 能量 {_low0 * 100:.1f}% -> {_low2 * 100:.1f}% | "
+              f"RMS {_db(_rms0):.1f} -> {_db(_rms2):.1f}dBFS (增益 {_gain_db:+.1f}dB) | "
+              f"峰值 {_pk0:.2f} -> {_pk2:.2f} | {_sr}Hz {_ch}ch {_n} 采样", flush=True)
+
+        _t = torch.from_numpy(_out)
+        if len(_orig_shape) == 3:
+            _t = _t.unsqueeze(0)
+        return _t.to(dtype=_orig_dtype)
+    except Exception as _am_err:  # noqa: BLE001
+        print(f"[H3 Extender] v2.340 音频通路治理跳过(不影响出片): "
+              f"{type(_am_err).__name__}: {_am_err}", flush=True)
+        return wave
+
 
 def _encode_corrected_segment_video_mp4(
     ffmpeg,

@@ -1,4 +1,144 @@
-## v14.500 v2.335：档62 后处理三层默认全关 —— 学档63 的「不加后处理」路线
+## v14.504 v2.342：段间显存残留根治 —— 二采 delegate 只放出 0.6GB 导致下一段一采退化成逐层磁盘流式
+
+**真机（2027-01-01 同一轮 job 2538，clip0 收尾 → clip1 一采）**
+
+- `09:59:35 v14.248 delegate 已卸载: allocated=13.86GB free=6.07GB` —— 摘注册 + 清
+  `non_dynamic_delegate_model` + GC×3 之后，**只放出 0.6GB**，13.86GB 权重仍钉在 GPU。
+- `10:01:03 clip[1] 显存已释放：allocated=16.41GB reserved=17.22GB`（段首清理对量化模型
+  只做 `current_loaded_models.remove()`，同样是抹账目）→ `10:01:48 一采前显存 OS free=4.31GB`。
+- `v14.186 显存预算不足: DiT 19.5GB > 可用 4.3GB−reserve 4.0GB=0.3GB` → 落
+  DynamicVRAM 逐层流式；py-spy 抓 `prompt_worker` 停在
+  `read_file_to_device → read_tensor_file_slice_into → cast_to_gathered → Linear.forward`
+  （**每层权重现从文件切片重读**），`10:01:49` 之后 **31 分钟没有一个渲染行**（对照 clip0
+  free=19.7GB 时首步 92.3s、6 步共 171s）。不是死锁，是显存没平 + 只能走最慢路径。
+
+**根因三层**：① 二采 delegate 是 `get_non_dynamic_delegate()` 现场重建的独立 19.5GB 量化副本
+（v2.273 部分驻留 13.7GB），权重是活的 GPU 张量、不在文件/vbar 里；② 量化权重**不能**
+`.to(cpu)`（`comfy_kitchen QuantizedTensor._handle_to` 原生 access violation，try/except 抓不住），
+所以旧逻辑只能「摘注册」，而只要还有任意残留引用，GC 就不会析构；③ 段首清理对
+`_mp_has_ck_quant_weights` 的模型同样绕道 → 16.41GB 原封不动进一采。
+
+**修法（三条一起上，只在插件内部）**
+
+1. `_ff_release_patcher_gpu_weights()`：直接从 `nn.Module._parameters/_buffers` **pop 掉 CUDA 张量条目**
+   —— 不 cast、不 `.to()`、不重启进程，引用计数归零当场归还显存；护栏：拒绝 dynamic patcher、
+   拒绝与活模型共享同一 BaseModel 的副本（`_protect_raw` 身份保护）、顺带清 `backup/patches/parent`。
+2. `_ff_vram_hard_free()`：段间统一硬回收 —— dynamic 模型走 vbar 页驱逐（`partially_unload(offload,1e32)`，
+   权重在文件、撤页可回填）；登记表里 ≥15GB 的非 dynamic 残留摘注册 + 确定性释放（TE/VAE 不碰）；
+   显式 dead patcher 释放；GC×3 + `empty_cache`，打印 `allocated before→after`，残留 >2.5GB 跑归因探针。
+   接线三处：二采收尾、clip 段首（`evict_free_below_gb=18`，free 宽裕就不赶热页）、
+   `_ff_unload_refine_delegate`（OOM/异常兜底路径）。
+3. **拒绝静默爬行**：`_h3_warn_stream_fallback` 开跑前先就地抢救，free 仍 <10GB
+   （`BSAI_H3_STREAM_ABORT_GB`）就抛错中止本段，文案写明「已完成 clip 在 chain cache 保留、
+   重启后端可续接」；`BSAI_H3_STREAM_ABORT=0` 可关。
+
+**未动**：预设① 6+2 步、采样器、倍率、二采 denoise、时间分块屏蔽口径 —— 一律原样（自检断言）。
+
+**验证（本地）**：`py_compile` OK；`tools/check_vram_hard_free.py` → `=== SYNC OK ===`
+（含真实 CUDA 张量释放实测：摘 3 个条目、`memory_allocated 0.043GB→0.000GB`；dynamic patcher 被拒绝）；
+回归 `tools/check_preset1_clip3_audio_fix.py`、`tools/check_livevae_switch.py` 均 SYNC OK。
+备忘：`docs/备忘-段间显存残留根治-20270101.md`
+
+**验收看点**：`v2.342 段间硬回收[二采后/clipN] ... 归还 xx.xxGB`、
+`v2.342 非dynamic量化权重已确定性释放[...] 摘除 NNNN 个 CUDA 张量条目`、
+下一段 `一采前显存 OS free=19.xxGB` / `一采前 DiT 驻留: resident=1x.xGB`（不再 `resident=0.0GB`）。
+
+## v14.503 v2.340/v2.341：预设①「clip3 画质」与「全部音频」两处根治（放大器重试 + 音频通路治理）
+
+**真机（2027-01-01 01:30→03:00，预设① BSAI6+2，job 2538 四段 1920×1088 / 24fps / 243 帧 / AAC 32k）**
+
+用户判「预设① 出片 clip3 画质 + 全部音频都不对」。量化取证：
+
+- **clip3（index=2）画质**：抽 3 帧目视 —— 全程细密斜网格（约 8px@960）+ 纵向拖影 + 人物边缘双影，
+  t=5s/t=9s 比 t=1s 更重，整体偏暗（luma 62 vs clip1 81）；clip1/2/4 同时刻干净锐利。
+  日志给出唯一差异：**只有这一段** `Refine 3D upscaler 失败(CUDA error: invalid argument), fallback bislerp`，
+  且连 `Loaded upscale model`/`3D 放大器精度`/`v2.240 时间窗分块` 三行都没打印（重载或前向当场炸）。
+  另外同一轮里还有两次同源瞬时错误（`v14.433 decode 第1次失败` 重试后成功、`文本编码器释放失败`），
+  以及 clip5 起点的 `错误: CUDA error: invalid argument` 中断 —— 属**瞬时 CUDA 错误**，不是权重/形状不匹配。
+  → 旧逻辑「一次失败就静默降 bislerp」直接交付了一段插值放大的糊片：bislerp 把一采 latent 里的
+  2x2 棋盘分量原样放大 = 12~16px 斜织纹（与 v14.597 描述同一现象），2 步 @σ0=0.72 的二采补不回细节。
+- **四段音频**：RMS clip1 −21.8 / clip2 −13.8（0dB 削波 767 点）/ clip3 −13.8（贴顶）/ clip4 −38.2 dBFS，
+  段间差 38dB；合并片 `BSAI_H3_Storyboard.mp4` 0–100Hz 占 **47.1%** 能量（健康对照 6.1%）= 低频轰鸣。
+
+**修法 1（clip3 · 放大器不再一次就降级）** `_ff_upscale_video_latent_resilient()`
+- 三级重试，每级只改放大器自己的加载/窗口/精度，**不碰预设口径**：
+  ① `primary` 原样重跑（瞬时错误多数一次就过）；② `reload` 清 `MODEL_CACHE` + gc + `cuda.synchronize`/`empty_cache` 重载；
+  ③ `safewin` 时间窗减半（win=6/ctx=2）+ bf16，把峰值显存压下来。
+- 放大器的 `_FF_AMP_WIN_DEFAULT/_CTX` 改为**每次调用现读 env**（`BSAI_H3_AMP_WIN` / `BSAI_H3_AMP_CTX`），
+  重试才真的降得下窗（原来写死常量，改了 env 也不生效）。
+- 三级全废才退回 bislerp，且**显式**播报 + 前端状态栏警告「该段是放大降级，建议单独重渲」；
+  兜底路径按 v14.597 同一算子扣掉 2x2 棋盘分量（`BSAI_H3_6P2_DELATTICE_FALLBACK`，默认 λ=0.6），
+  即使降级也不留假织纹。`BSAI_H3_UPSCALER_RETRY=0` 可回到旧行为。
+
+**修法 2（音频 · 成片通路治理）** `motion_context_disk._audio_makegood()`
+- 每段音频在打包 int16 **之前**（v2.330 峰值归一之前）过一次治理：
+  FFT 域**零相位**高通（85Hz 以下全砍、85→120Hz smoothstep 过渡，无相位失真）→
+  RMS 归一到 −20dBFS（增益限幅 −8…+18dB，**近静音段 < −45dBFS 不放大底噪**）→
+  软限幅（只把 |y|>0.85 的峰按 tanh 渐近收到 1.0 以内，0.85 以下完全不动）。
+- 只改**成片音频通路**，不动采样步数/采样器/scheduler/shift；`BSAI_H3_AUDIO_MAKEGOOD=0` 关闭。
+
+**验证（本地）**：`py_compile` 双文件 rc=0；`tools/check_preset1_clip3_audio_fix.py` → `=== SYNC OK ===`
+（含合成信号行为自测：0-100Hz 86.6%→0.0%、RMS −8.2→−20.0dBFS、峰值 0.95→0.20、近静音段 −94dBFS 不被放大）；
+`tools/check_livevae_switch.py` 回归仍 SYNC OK。**未跑真机出片**（当时 8188 有渲染在跑，按要求不重启后端）。
+
+**下一版验收看点**：日志应出现 `✅ v2.341 3D 放大器重试成功(第 N 级 …)`（若首发就成则无此行的降级警告）；
+每段应打印 `v2.340 音频通路治理[clipN]: 0-100Hz 能量 x% -> y% | RMS a -> -20.0dBFS`；
+四段音频响度应一致、无轰鸣无削波；clip3 不应再出现网格/重影。
+
+## v14.502 v2.337：时序4x「HD 坍缩窗口」两个毁片根因（补帧号映射 + 窗间同种子）
+
+**真机（2027-01-01 01:10→01:27，档「BSAI 时序4x放大 (0.5MP→2.0x 消拖影)」，成片 28.5MB / 1920×1088 / 243 帧 / 24fps / 10.13s）**
+
+v2.336 后 HD 坍缩真采样终于跑通（`HD 坍缩窗1/2 完成`、`窗2/2 完成`、`真采样网格 × 2 窗`），
+但用户判「问题好多」。量化取证（480×272 灰度三帧残差 + 逐帧亮度）：
+
+- 闪烁均值 5.59（历史最好 5.21），**孤立单帧亮度爆闪**：f51 +45.9、f170 +49.2、f153 +41.9、
+  f68 +32.9、f34 +32.1、f85 +31.7、f119 +31.5、f238 +31.1；每 6 帧残差里夹着 10~12 的单点峰（其余 2~3）。
+- 2 窗重叠行 20..51 ≈ 帧 66..171，**爆闪点 f68/f85/f119/f153/f170 全部落在这条重叠带里**。
+- 视觉：7.0s 起背景凭空出现一个「网格/棋盘纹站立人形」，8.5–9.8s 继续漂移；f164–171 逐帧放大可见
+  该人影一亮一灭、整帧忽明忽暗；人物数量/构图在带内反复变化。
+
+**根因 1（窗间种子不同）**：`_sd_i = seed + 131 + _i*17` 让每窗各抽一套噪声，两窗在 17 行重叠带里
+各自独立重画 → 线性互补融合（和恒为 1）得到的是**两张不同画面的平均**：半透明重影、多出一个人、
+亮度忽明忽暗。改：**所有窗用同一噪声种子** `seed + 131`（教程 Crop/Merge Motion Window 的前提
+本来就是「同一世界只切窗」）。
+
+**根因 2（帧号映射用了全局平均膨胀率）**：坍缩取行用 `round(世界帧 × _dilated/_world_out)`。
+真机这轮自适应检测只把第 9 块 3x 膨胀（per-block dilations=[1×8,3,1×6]），全段 243→277 帧 = 平均 x1.14，
+但膨胀是**局部**的：块 8 之前仍 1:1、块 8 之后整体后移。用平均率取行 → 被膨胀区每次取到的是
+**别的时刻**（最多偏约 6~30 帧）→ 内容错位/鬼影/亮度跳。改：用 `hold_starts()` 的**逐帧起点精确反查**
+（`_starts[f]`），未被膨胀的帧 `_starts[f]==f` 与旧口径完全一致，只有被膨胀的帧才真正对齐；
+拿不到 hold_map 时仍退平均率并打告警。新增日志 `HD 坍缩 取行口径: 按 hold_map 逐帧反查（243 帧 → 膨胀 277 帧）`。
+
+**验证**：`py_compile rc=0`；离线用同构 hold_map（局部 3x）跑映射逻辑：新旧差值 −7…+10 行、
+新映射单调非降、1:1 区与旧口径逐项相同。不改步数/σ/倍率/画布/音频，不新增显存与耗时。
+
+**下一版验收看点**：日志应出现 `HD 坍缩 取行口径: 按 hold_map 逐帧反查`；成片重叠带内
+不应再有单帧亮度爆闪与「多出来的背景人影」。
+
+## v14.501 v2.336：时序4x「HD 坍缩档」设备不匹配根治（cuda:0 vs cpu）
+
+**真机（2027-01-01 00:56→01:04，8181，档「BSAI 时序4x放大 (0.5MP→2.0x 消拖影)」）**
+
+`00:56:16` HD 坍缩按 72 行 → 2 窗 × 52 行（重叠 17 行，每窗约 106,080 tokens，安全线 115,000）建好窗；
+`01:00:22` 报 `RuntimeError: Expected all tensors to be on the same device, but found at least
+two devices, cuda:0 and cpu!`（`bsai_h3_temporal_upscale.py` 融合累加行
+`_acc[:, :, _st:_se] += _wv.float() * _w.view(1,1,-1,1,1)`），整条 HD 坍缩被 `except` 兜住 →
+退回本档原安全档 → `Pass-3 全幅 tokens≈197,880 > 150,000` 不可行 → 走 0.5MP 安全档 → 01:04:08 出片。
+用户看到的现象是"放大精修没生效"，实际是"真采样网格那一档根本没跑起来"。
+
+**根因**：`_acc` / `_wsum` / `_w` 恒在 `_uv.device`，而 `sample_fn` 返回的视频成员可能被落在 CPU
+（payload 归位/换页后成员未回搬），两者直接相乘即设备冲突。
+
+**改法**（不改任何权重、配方、画幅）：
+- 以 `_acc` 为基准把 `_wv` 与 `_w` 搬齐（`_wv.float().to(_acc.device)`、`_w.to(device=_acc.device)`）；
+- 累加改为按较短行数 `_use = min(_win, _wv.shape[2])` 进行，尾窗若因裁帧返回更短一段则按实际行数
+  累加并打 `⚠️ HD 坍缩窗N: 采样返回 N 行 < 窗 M 行`（此前形状不匹配同样会把整档打回安全档）。
+
+**验证**：`py_compile` rc=0；改动仅设备/行数归一。重启后端后同档日志应出现
+`HD 坍缩窗1/2 完成` 与 `HD 坍缩档完成: … 真采样网格 × 2 窗`，不再出现 `⚠️ HD 坍缩档失败`。
+
+
 
 **真机对照（2026-12-31 20:12，两条同脚本同参考图）**
 

@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident+v2274-tela-verified-before-prune+v2328-temporal-lock-mask-pass+v2329-seg-ref-bind+v2330-audio12-all-pipelines+antclip+v2331-hd-slice-step-trace+hd-dtype+hd-per-slice-fallback+seg-cut-seconds-fallback+seg-parse-diag+v2332-hd-fallback-av-pack+seg-plan-type-whitelist+seg-plan-live-log+v2335-tier62-postprocessing-off-by-default"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident+v2274-tela-verified-before-prune+v2328-temporal-lock-mask-pass+v2329-seg-ref-bind+v2330-audio12-all-pipelines+antclip+v2331-hd-slice-step-trace+hd-dtype+hd-per-slice-fallback+seg-cut-seconds-fallback+seg-parse-diag+v2332-hd-fallback-av-pack+seg-plan-type-whitelist+seg-plan-live-log+v2335-tier62-postprocessing-off-by-default+v2340-audio-makegood+v2341-upscaler-retry-lattice-fallback+v2342-vram-hardfree-no-stream-crawl"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -1563,6 +1563,15 @@ def _ff_unload_refine_delegate(model, refine_model, delegate_dyn, label=""):
                 if _rm is not None and id(_rm) in _target_ids:
                     _clm.pop(_i)
         _ff_purge_dead_loaded_models(label)
+        # v2.342 (2027-01-01): 摘注册只抹账目, 权重要真离开 GPU —— 对显式传入的
+        # delegate/wrapper 做确定性释放(摘 _parameters/_buffers 里的 CUDA 张量,
+        # 不 cast 不搬移), 否则 OOM/异常兜底路径同样会留下十几 GB 残留。
+        for _dp_ud in (delegate_dyn, refine_model):
+            try:
+                if _dp_ud is not None and _dp_ud is not model:
+                    _ff_release_patcher_gpu_weights(_dp_ud, tag=f"兜底/{label or 'unload'}")
+            except Exception:
+                pass
         # 清原 dynamic model 持有的 delegate 缓存强引用(non_dynamic_delegate_model)
         try:
             if model is not None and hasattr(model, "non_dynamic_delegate_model"):
@@ -1582,6 +1591,310 @@ def _ff_unload_refine_delegate(model, refine_model, delegate_dyn, label=""):
             pass
     except Exception:
         pass
+
+
+def _ff_release_patcher_gpu_weights(patcher, tag=""):
+    """v2.342 (2027-01-01): 确定性归还显存 —— 让「即将丢弃」的量化 patcher 的 GPU 权重真正消失。
+
+    实证(job 2538, 2027-01-01): 二采 delegate 是非 dynamic 的独立量化副本
+    (v2.273 部分驻留 13.7GB/19.5GB)。段间卸载只做「摘 LoadedModel 注册 +
+    清 non_dynamic_delegate_model + GC 3 轮」, 结果 log 里
+    `v14.248 delegate 已卸载: allocated=13.86GB free=6.07GB` —— 只放出 0.6GB,
+    13.86GB 权重仍钉在 GPU 上。紧接着 VAE decode 推到 16.4GB, 下一段一采
+    free 只剩 4.31GB -> DiT 19.5GB 装不进 -> 落 DynamicVRAM 逐层
+    read_file_to_device, 首个前向 31 分钟没出(实测), 整条分镜废在那一段。
+
+    为什么 GC 收不回: 量化权重是活的 GPU 张量, 只要还有任意一处引用
+    (guider/sampler/步缓存/object_patches 闭包/框架侧 keep 列表)就不会析构;
+    而「把量化张量 .to(cpu)」在 comfy_kitchen QuantizedTensor._handle_to 里
+    是原生 access violation, 直接杀进程(见 _mp_has_ck_quant_weights 注释),
+    所以既不能走 partially_unload(逐模块 .to(offload)), 也没法搬走。
+
+    这里走第三条路: 直接从 nn.Module 的 _parameters/_buffers 字典 pop 掉
+    CUDA 张量条目 —— 不 cast、不搬移、不碰 .to(), 只让引用计数归零,
+    GPU 存储当场还给驱动。delegate 是本段临时对象, 下一段二采会由
+    get_non_dynamic_delegate() 从文件重建, 释放后没有任何后续用途。
+
+    只对非 dynamic patcher 生效(dynamic 模型的权重在 vbar/文件, 走页驱逐,
+    见 _ff_vram_hard_free 的 evict 分支), 避免误伤仍要用的 DiT。
+    """
+    _freed_gb = 0.0
+    _n = 0
+    try:
+        import torch as _t_rg
+        if patcher is None:
+            return 0.0
+        raw = getattr(patcher, "model", None)
+        if raw is None:
+            return 0.0
+        try:
+            if getattr(patcher, "is_dynamic", lambda: False)():
+                return 0.0   # 文件/ vbar 支撑的权重, 不能摘
+        except Exception:
+            pass
+        _before = _t_rg.cuda.memory_allocated()
+        _seen_mod = set()
+        for _m in list(raw.modules()):
+            if id(_m) in _seen_mod:
+                continue
+            _seen_mod.add(id(_m))
+            for _store_name in ("_parameters", "_buffers"):
+                _store = getattr(_m, _store_name, None)
+                if not isinstance(_store, dict):
+                    continue
+                for _k in list(_store.keys()):
+                    _v = _store.get(_k)
+                    try:
+                        if _v is None or not getattr(_v, "is_cuda", False):
+                            continue
+                        _store.pop(_k, None)
+                        _n += 1
+                    except Exception:
+                        pass
+        # patcher 侧可能持有权重副本的表也一并清掉
+        for _attr in ("backup", "backup_buffers", "patches", "object_patches_backup",
+                      "object_patches", "model_options"):
+            try:
+                _d = getattr(patcher, _attr, None)
+                if isinstance(_d, dict):
+                    _d.clear()
+            except Exception:
+                pass
+        for _attr in ("parent", "real_model", "patches_uuid", "current_weight_patches_uuid"):
+            try:
+                setattr(patcher, _attr, None)
+            except Exception:
+                pass
+        try:
+            _t_rg.cuda.synchronize()
+        except Exception:
+            pass
+        _after = _t_rg.cuda.memory_allocated()
+        _freed_gb = max(0.0, (_before - _after) / 1024 ** 3)
+    except Exception as _e_rg:
+        print(f"[H3 Extender] v2.342 权重确定性释放失败(忽略): {_e_rg}")
+    if _n > 0:
+        print(f"[H3 Extender] v2.342 非dynamic量化权重已确定性释放[{tag}]: "
+              f"摘除 {_n} 个 CUDA 张量条目, 当场归还 {_freed_gb:.2f}GB "
+              f"(不走 .to(cpu), 不会触发 QuantizedTensor 崩溃)", flush=True)
+    return _freed_gb
+
+
+def _ff_vram_holder_probe(dead_patchers=(), tag=""):
+    """v2.342 残留归因探针(只读, 不释放): 大块 CUDA 张量到底挂在谁身上。
+
+    只在「硬回收后残留仍 >2.5GB」时跑, 输出写插件 logs/_oom_probe.log 与控制台,
+    下一次渲染就能凭日志直接定位持有者, 不再靠猜。
+    """
+    try:
+        import gc as _gc_pb
+        import torch as _t_pb
+        _all = _t_pb.cuda.memory_allocated() / 1024 ** 3
+        _fr, _tt = _t_pb.cuda.mem_get_info()
+        _ff_oom_probe_log(f"v2.342 PROBE[{tag}] allocated={_all:.2f}GB "
+                          f"free={_fr / 1024 ** 3:.2f}GB / {_tt / 1024 ** 3:.1f}GB")
+        # 1) 死 patcher 是否真的被回收
+        import weakref as _wr_pb
+        for _pi, _p in enumerate(dead_patchers or ()):
+            if _p is None:
+                continue
+            try:
+                _ref = _wr_pb.ref(_p)
+                _alive = _ref() is not None
+                _ff_oom_probe_log(f"  dead_patcher[{_pi}] {type(_p).__name__} alive={_alive}")
+                if _alive:
+                    for _r in _gc_pb.get_referrers(_p)[:8]:
+                        _ff_oom_probe_log(f"    <- {type(_r).__name__} {repr(_r)[:120]}")
+            except Exception as _e_p:
+                _ff_oom_probe_log(f"  dead_patcher[{_pi}] probe failed: {_e_p}")
+        # 2) 仍然存活的大块 GPU 张量, 按持有者类型聚合
+        _owners = {}
+        _sum = 0.0
+        _seen = 0
+        for _o in _gc_pb.get_objects():
+            _seen += 1
+            if _seen > 300000:
+                break
+            try:
+                if not isinstance(_o, _t_pb.Tensor):
+                    continue
+                if not _o.is_cuda:
+                    continue
+                _nb = _o.element_size() * _o.nelement()
+                if _nb < 64 * 1024 * 1024:
+                    continue
+                _sum += _nb / 1024 ** 3
+                _key = None
+                for _r in _gc_pb.get_referrers(_o)[:6]:
+                    _tn = type(_r).__name__
+                    if _tn in ("list", "tuple", "dict", "frame", "cell"):
+                        continue
+                    _key = f"{_tn}"
+                    break
+                _key = _key or "unknown"
+                _owners[_key] = _owners.get(_key, 0.0) + _nb / 1024 ** 3
+            except Exception:
+                pass
+        _top = sorted(_owners.items(), key=lambda kv: -kv[1])[:8]
+        _ff_oom_probe_log(f"  gc 可见 CUDA 张量(>=64MB) 合计 {_sum:.2f}GB, 持有者 top:")
+        for _k, _v in _top:
+            _ff_oom_probe_log(f"    {_k}: {_v:.2f}GB")
+        print(f"[H3 Extender] v2.342 残留归因[{tag}]: allocated={_all:.2f}GB, "
+              f"gc 可见大张量 {_sum:.2f}GB; 明细已写 logs/_oom_probe.log", flush=True)
+    except Exception as _e_pb:
+        print(f"[H3 Extender] v2.342 残留归因探针失败(忽略): {_e_pb}")
+
+
+def _ff_vram_hard_free(tag="", dead_patchers=(), evict_dynamic=True,
+                       protect_patchers=(), release_idle_non_dynamic=False,
+                       probe_over_gb=2.5, evict_free_below_gb=0.0):
+    """v2.342: 段间硬回收 —— 把 deferred 显存真正还给驱动, 并当场测量、必要时归因。
+
+    做四件事(全部按「不触发量化 .to(cpu)」的安全路径):
+      1. evict_dynamic: 对登记表里的 dynamic 模型调 partially_unload(offload, 1e32),
+         走 vbar 页驱逐(权重本来在文件里, 驱逐只是撤掉 GPU 常驻页, 安全且可回填);
+      2. release_idle_non_dynamic: 登记表里的非 dynamic 残留(delegate 空壳)判定为死,
+         摘注册 + _ff_release_patcher_gpu_weights 确定性释放;
+      3. dead_patchers 显式释放(调用方已知的 delegate/wrapper);
+      4. GC 3 轮 + soft_empty_cache(force=True) + empty_cache, 打印 before->after,
+         残留 > probe_over_gb 时跑归因探针。
+
+    返回 (before_alloc, after_alloc, freed_gb)。
+    """
+    _before = _after = 0.0
+    try:
+        import gc as _gc_h
+        import torch as _t_h
+        import comfy.model_management as _mm_h
+        _before = _t_h.cuda.memory_allocated() / 1024 ** 3
+        _free_b = _t_h.cuda.mem_get_info()[0] / 1024 ** 3
+        _protect = set(id(_p) for _p in (protect_patchers or ()) if _p is not None)
+        # 连 raw BaseModel 也一起保护: 若某个「副本」其实和活模型共享同一个
+        # model 对象(clone 非 dynamic 时就是这么共享的), 摘它的权重会直接把
+        # 活模型打废 —— 这种一律不碰。
+        _protect_raw = set()
+        for _pp in (protect_patchers or ()):
+            try:
+                _raw_pp = getattr(_pp, "model", None)
+                if _raw_pp is not None:
+                    _protect_raw.add(id(_raw_pp))
+            except Exception:
+                pass
+        # evict_free_below_gb: 段首那种「已经够宽裕」的场景不必白白赶页
+        # (赶掉的页下一次前向还得从磁盘重读), 只有吃紧时才撤。
+        _evict_on = bool(evict_dynamic)
+        try:
+            if float(evict_free_below_gb) > 0.0 and _free_b > float(evict_free_below_gb):
+                _evict_on = False
+        except Exception:
+            pass
+        if not _evict_on and not dead_patchers and not release_idle_non_dynamic:
+            print(f"[H3 Extender] v2.342 段间硬回收[{tag}]: free={_free_b:.2f}GB 已宽裕, "
+                  f"跳过页驱逐(留着热页给下一段一采)", flush=True)
+            return (_before, _before, 0.0)
+        _clm = getattr(_mm_h, "current_loaded_models", None)
+        _evicted = 0
+        _released = 0
+        if _clm is not None:
+            for _i in range(len(_clm) - 1, -1, -1):
+                try:
+                    _p = getattr(_clm[_i], "model", None)
+                except Exception:
+                    _p = None
+                if _p is None:
+                    try:
+                        _clm.pop(_i)
+                    except Exception:
+                        pass
+                    continue
+                if id(_p) in _protect:
+                    # 仍要用的模型: 只驱逐它的 vbar 页(不摘注册, 不搬量化张量)
+                    if _evict_on:
+                        try:
+                            if getattr(_p, "is_dynamic", lambda: False)():
+                                _p.partially_unload(_p.model.offload_device, 1e32)
+                                _evicted += 1
+                        except Exception:
+                            pass
+                    continue
+                if _evict_on and getattr(_p, "is_dynamic", lambda: False)():
+                    try:
+                        _p.partially_unload(_p.model.offload_device, 1e32)
+                        _evicted += 1
+                    except Exception:
+                        pass
+                    continue
+                if release_idle_non_dynamic:
+                    # 只处理「明显已死的大块非 dynamic 残留」(默认 >=15GB, 即
+                    # H3 DiT delegate 级别)。TE/VAE 等小模型一律不碰 —— 它们
+                    # 还有活的引用, 摘权重会造成下次前向 AttributeError。
+                    _min_gb = 15.0
+                    try:
+                        import os as _os_hh
+                        _min_gb = float(_os_hh.environ.get(
+                            "BSAI_H3_VRAM_IDLE_RELEASE_MIN_GB", "15.0"))
+                    except Exception:
+                        _min_gb = 15.0
+                    _psz = 0.0
+                    try:
+                        _psz = _p.model_size() / 1024 ** 3
+                    except Exception:
+                        _psz = 0.0
+                    if _psz < _min_gb:
+                        continue
+                    try:
+                        if id(getattr(_p, "model", None)) in _protect_raw:
+                            continue
+                    except Exception:
+                        pass
+                    try:
+                        _clm.pop(_i)
+                    except Exception:
+                        pass
+                    if _ff_release_patcher_gpu_weights(_p, tag=f"{tag}/idle") > 0:
+                        _released += 1
+        for _dp in (dead_patchers or ()):
+            if _dp is None or id(_dp) in _protect:
+                continue
+            try:
+                if id(getattr(_dp, "model", None)) in _protect_raw:
+                    continue   # 与活模型共享同一 BaseModel, 不能摘
+            except Exception:
+                pass
+            if _clm is not None:
+                for _i in range(len(_clm) - 1, -1, -1):
+                    try:
+                        if getattr(_clm[_i], "model", None) is _dp:
+                            _clm.pop(_i)
+                    except Exception:
+                        pass
+            _ff_release_patcher_gpu_weights(_dp, tag=f"{tag}/dead")
+        try:
+            _ff_purge_dead_loaded_models(tag)
+        except Exception:
+            pass
+        for _g in range(3):
+            _gc_h.collect()
+            try:
+                _mm_h.soft_empty_cache(force=True)
+            except Exception:
+                pass
+        try:
+            _t_h.cuda.synchronize()
+            _t_h.cuda.empty_cache()
+        except Exception:
+            pass
+        _after = _t_h.cuda.memory_allocated() / 1024 ** 3
+        _free_a = _t_h.cuda.mem_get_info()[0] / 1024 ** 3
+        print(f"[H3 Extender] v2.342 段间硬回收[{tag}]: allocated {_before:.2f}->{_after:.2f}GB "
+              f"(归还 {max(0.0, _before - _after):.2f}GB), free {_free_b:.2f}->{_free_a:.2f}GB, "
+              f"页驱逐 {_evicted} 个模型/确定性释放 {_released} 个残留 patcher", flush=True)
+        if _after > float(probe_over_gb):
+            _ff_vram_holder_probe(dead_patchers=list(dead_patchers or ()), tag=tag)
+        return (_before, _after, max(0.0, _before - _after))
+    except Exception as _e_h:
+        print(f"[H3 Extender] v2.342 段间硬回收失败(忽略): {_e_h}", flush=True)
+        return (_before, _after, max(0.0, _before - _after))
 
 
 def _decode_single_clip_preview(owner, clip_index, vae, audio_vae, fps, ffmpeg=None, async_encode=False, lip_audio_segment=None):
@@ -8007,6 +8320,18 @@ def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model="
             except Exception as _amp_pe:
                 print(f"[AMP-PROBE] fail: {type(_amp_pe).__name__}: {_amp_pe}", flush=True)
             norm_mean, norm_std = _FF_UPSCALER_MOD._make_norm_tensors(dev, model_dtype)
+            # v2.341 (2027-01-01): 时间窗/上下文改为**每次调用现读 env**, 失败重试时
+            # 才能在同一进程内把窗缩小(BSAI_H3_AMP_WIN / BSAI_H3_AMP_CTX)。
+            try:
+                _amp_win = int(os.environ.get("BSAI_H3_AMP_WIN", _FF_AMP_WIN_DEFAULT) or _FF_AMP_WIN_DEFAULT)
+            except Exception:
+                _amp_win = int(_FF_AMP_WIN_DEFAULT)
+            try:
+                _amp_ctx = int(os.environ.get("BSAI_H3_AMP_CTX", _FF_AMP_CTX_DEFAULT) or _FF_AMP_CTX_DEFAULT)
+            except Exception:
+                _amp_ctx = int(_FF_AMP_CTX_DEFAULT)
+            _amp_win = max(2, int(_amp_win))
+            _amp_ctx = max(1, min(int(_amp_ctx), _amp_win))
             # v2.241 (2026-12-23): 关掉 cuDNN autotune(benchmark) 扫参。
             # 8181 用 --fast 启动 -> comfy/model_management 把 cudnn.benchmark 置 True,
             # 3D 放大器 48 个 Conv3d × 每种新 latent 形状都要把候选引擎全跑一遍测速,
@@ -8019,10 +8344,10 @@ def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model="
                 with torch.inference_mode():
                     s.sub_(norm_mean).div_(norm_std)
                     # v2.240: T>12 帧时按时间窗分块跑放大器, 避免整块 42 帧把 24GB 显存顶满
-                    if int(T) > _FF_AMP_WIN_DEFAULT:
+                    if int(T) > _amp_win:
                         out = _ff_3d_upscale_windowed(
                             model, s, float(scale), (int(T), new_h, new_w),
-                            _FF_AMP_WIN_DEFAULT, _FF_AMP_CTX_DEFAULT,
+                            _amp_win, _amp_ctx,
                             tag=f" model={upscaler_model}")
                     else:
                         out = model(s, scale=float(scale), target_size=(T, new_h, new_w))
@@ -8089,7 +8414,136 @@ def _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model="
     samples = video.float() if video.dtype in (torch.float16, torch.bfloat16) else video
     _method = "nearest-exact" if str(method) == "nearest" else str(method)
     out = comfy.utils.common_upscale(samples, new_w, new_h, _method, "disabled")
+    # v2.341 (2027-01-01): 3D 语义放大三级重试全废 → 这份插值结果就是成片底图。
+    # 插值放大(尤其 bislerp)会**原样放大**一采 latent 里的 2x2 棋盘分量,
+    # 在成片上就是满屏 12-16px 斜织纹(预设① clip3 实测, 与 v14.597 描述的同一现象)。
+    # 放大器救不回来时按 v14.597 同一算子扣掉该分量(λ 默认 0.6), 至少不留假织纹。
+    if (upscaler_model and not str(upscaler_model).startswith("(")
+            and _FF_UPSCALER_FELL_BACK.get("hit")):
+        try:
+            _dl_lam_fb = float(os.environ.get("BSAI_H3_6P2_DELATTICE_FALLBACK", "0.6") or 0.0)
+        except Exception:
+            _dl_lam_fb = 0.6
+        if _dl_lam_fb > 0.0:
+            out = _ff_delattice_nyquist(out.float(), _dl_lam_fb).to(dtype=orig_dtype)
+            print(f"[H3 Extender] v2.341 插值兜底去织纹: 扣除 2x2 棋盘分量 λ={_dl_lam_fb:.2f} "
+                  f"(避免 12-16px 斜织纹随插值放大留在成片; env BSAI_H3_6P2_DELATTICE_FALLBACK 可调)",
+                  flush=True)
     return out.to(dtype=orig_dtype)
+
+
+def _ff_delattice_nyquist(out, lam=0.6):
+    """v2.341: 扣掉 5D latent 的 2x2 棋盘(Nyquist)分量 —— 与 v14.597 同一算子。
+
+    只在 3D 语义放大失败、退回插值放大时用: 插值会把一采 latent 里的棋盘分量
+    一起放大, 成片即满屏 12-16px 斜织纹。lam=0 表示不处理。
+    """
+    if lam <= 0.0 or not hasattr(out, "ndim") or out.ndim != 5:
+        return out
+    try:
+        _B, _C, _T, _H, _W = out.shape
+        _hh, _ww = (_H // 2) * 2, (_W // 2) * 2
+        if _hh < 2 or _ww < 2:
+            return out
+        _x = out[..., :_hh, :_ww].float()
+        _a = _x[..., 0::2, 0::2]
+        _b = _x[..., 0::2, 1::2]
+        _c = _x[..., 1::2, 0::2]
+        _d = _x[..., 1::2, 1::2]
+        _k = (_a - _b - _c + _d) * (0.25 * float(lam))
+        _x2 = torch.empty_like(_x)
+        _x2[..., 0::2, 0::2] = _a - _k
+        _x2[..., 0::2, 1::2] = _b + _k
+        _x2[..., 1::2, 0::2] = _c + _k
+        _x2[..., 1::2, 1::2] = _d - _k
+        _out2 = out.clone()
+        _out2[..., :_hh, :_ww] = _x2.to(out.dtype)
+        _kstd = float(_k.std()) if _k.numel() else 0.0
+        print(f"[H3 Extender] v2.341 去织纹分量 std={_kstd:.4f} (latent {_T}x{_hh}x{_ww})", flush=True)
+        return _out2
+    except Exception as _dl_e:  # noqa: BLE001
+        print(f"[H3 Extender] v2.341 去织纹跳过: {type(_dl_e).__name__}: {_dl_e}", flush=True)
+        return out
+
+
+def _ff_upscale_video_latent_resilient(video, scale, align_to_px, method,
+                                       upscaler_model="", clip_index=-1):
+    """v2.341 (2027-01-01): 3D 语义放大**失败重试**封装(修预设① clip3 网格/重影)。
+
+    背景(2027-01-01 预设① job 2538 真机取证):
+      clip1/2/4 走真 3D 语义放大 → 干净锐利;
+      clip3(index=2) 那一段 3D 放大器抛 `CUDA error: invalid argument`, 旧逻辑一次
+      就静默降成 bislerp 插值, 而且连 `Loaded upscale model` 都没打印(说明重载/前向
+      直接炸了)。bislerp 放大的 latent 发虚、且把一采 latent 里的 2x2 棋盘分量
+      一起放大, 二采只有 2 步 @σ0=0.72(预设①硬锁)补不回细节 → 成片满屏细密斜网格
+      + 边缘重影 + 发虚, 正是用户看到的"clip3 画质"。
+    处置: 分三级重试, 每级都不改预设口径(只改放大器自己的加载/窗口/精度):
+      ① primary    —— 原样再跑一次(瞬时 CUDA 错误多数一次就过);
+      ② reload     —— 清 3D 放大器 MODEL_CACHE + gc + cuda sync/empty_cache 后重载;
+      ③ safewin    —— 时间窗减半(win=6/ctx=2) + 精度换 bf16/fp16, 把峰值显存压下来。
+    三级全废才退回 bislerp, 并**显式**播报"该段是放大降级"由调用处推前端警告。
+    env BSAI_H3_UPSCALER_RETRY=0 关闭(回到"一次失败即降级"的旧行为)。
+    """
+    _plain = (not upscaler_model) or str(upscaler_model).startswith("(")
+    if _plain or _FF_UPSCALER_MOD is None:
+        return _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model)
+    _retry_on = str(os.environ.get("BSAI_H3_UPSCALER_RETRY", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+    _plans = [
+        ("primary", False, {}),
+        ("reload", True, {}),
+        ("safewin", True, {"BSAI_H3_AMP_WIN": "6", "BSAI_H3_AMP_CTX": "2",
+                           "BSAI_H3_UPSCALER_PREC": "bf16"}),
+    ]
+    if not _retry_on:
+        _plans = _plans[:1]
+    _saved_env = {}
+    _out = None
+    try:
+        for _ai, (_label, _need_reload, _env) in enumerate(_plans):
+            if _need_reload:
+                try:
+                    _mc = getattr(_FF_UPSCALER_MOD, "MODEL_CACHE", None)
+                    if isinstance(_mc, dict):
+                        _mc.clear()
+                except Exception:
+                    pass
+                try:
+                    import gc as _gc_amp
+                    _gc_amp.collect()
+                except Exception:
+                    pass
+                if torch.cuda.is_available():
+                    try:
+                        torch.cuda.synchronize()
+                    except Exception:
+                        pass
+                    torch.cuda.empty_cache()
+            for _k, _v in _env.items():
+                if _k not in _saved_env:
+                    _saved_env[_k] = os.environ.get(_k)
+                os.environ[_k] = str(_v)
+            _FF_UPSCALER_FELL_BACK.update({"hit": False, "reason": "", "clip": int(clip_index)})
+            _out = _ff_upscale_video_latent(video, scale, align_to_px, method, upscaler_model)
+            if not _FF_UPSCALER_FELL_BACK.get("hit"):
+                if _ai > 0:
+                    print(f"[H3 Extender] ✅ v2.341 3D 放大器重试成功(第 {_ai + 1} 级 {_label}, "
+                          f"clip={clip_index}) —— 该段走真 3D 语义放大, 不是插值放大",
+                          flush=True)
+                return _out
+            print(f"[H3 Extender] ❌ v2.341 3D 放大器第 {_ai + 1}/{len(_plans)} 级失败"
+                  f"({_label}, clip={clip_index}): {_FF_UPSCALER_FELL_BACK.get('reason')}",
+                  flush=True)
+        print(f"[H3 Extender] ⚠️ v2.341 3D 放大器三级重试全废(clip={clip_index}) → 退回 bislerp 插值; "
+              f"该段画面必然发虚并带格纹, 属放大降级, 建议单独重渲该段", flush=True)
+        _FF_UPSCALER_FELL_BACK["hit"] = True
+        return _out
+    finally:
+        for _k, _v in _saved_env.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
 
 
 # v14.279: 条件几何对齐统计(ref/kf/实际缩放块数), 由调用处打印后清零。
@@ -9923,6 +10377,41 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
             print("[H3 Extender] ⚠️ 建议: ①换剪枝/int8 小模型(如 fasth3_omniref_8step_pruned_int8_convrot, "
                   "配「FastH3 Omni 8步单采」档)让权重整块驻留; ②或换更大显存显卡; "
                   "③降低分辨率/上下文只能减 activation, 解决不了权重装不下")
+            # v2.342 (2027-01-01): 拒绝「静默爬行」。job 2538 实测: 段间残留把
+            # free 压到 4.3GB 后走进逐层磁盘流式(read_file_to_device), 31 分钟
+            # 出不了首个前向, 用户只能干等然后手工中断 —— 比直接报错更糟。
+            # 这里在开跑前就地再做一次硬回收, 若仍 < 阈值就明确报错中止本段
+            # (已完成 clip 的 chain cache 会保留, 重启后端后可续接)。
+            # 关掉: BSAI_H3_STREAM_ABORT=0 (愿意陪它慢慢爬); 阈值: BSAI_H3_STREAM_ABORT_GB。
+            try:
+                import os as _os_sa
+                _abort_on = str(_os_sa.environ.get("BSAI_H3_STREAM_ABORT", "1")).strip().lower() \
+                    not in ("0", "false", "off", "no")
+                _abort_gb = float(_os_sa.environ.get("BSAI_H3_STREAM_ABORT_GB", "10.0"))
+            except Exception:
+                _abort_on = True
+                _abort_gb = 10.0
+            if _abort_on and float(_free_gb) < _abort_gb:
+                try:
+                    _ff_vram_hard_free(tag="流式前抢救/一采", dead_patchers=(),
+                                       protect_patchers=[model],
+                                       evict_dynamic=True,
+                                       release_idle_non_dynamic=True)
+                except Exception:
+                    pass
+                try:
+                    _free_re = _t1.cuda.mem_get_info()[0] / 1024 ** 3
+                except Exception:
+                    _free_re = float(_free_gb)
+                if _free_re < _abort_gb:
+                    raise RuntimeError(
+                        f"[BSAI-H3 v2.342] 显存残留未清干净: 可用 {_free_re:.2f}GB < {_abort_gb:.1f}GB, "
+                        f"DiT {float(_total_gb):.1f}GB 装不下, 只会退化成逐层磁盘流式"
+                        f"(实测 600-900s/步, 甚至 31 分钟出不了首个前向)。已中止本段, 不打无谓的消耗战。"
+                        f" 已完成的 clip 在 chain cache 里保留, 重启 ComfyUI 后端再跑同一条分镜即可续接。"
+                        f" 若确要陪它慢爬: BSAI_H3_STREAM_ABORT=0")
+                print(f"[H3 Extender] v2.342 流式前抢救生效: free {float(_free_gb):.2f}->{_free_re:.2f}GB, "
+                      f"继续本段采样", flush=True)
         # v14.250: 流式 vbar watermark 的 activation headroom 改为可配置。
         # watermark = free − headroom, 决定有多少权重页能留在显存:
         #   headroom 越小 -> 驻留越多 -> 每步换页越少(越快);
@@ -11056,15 +11545,16 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                 # "短 token" 严重 out-of-distribution, 二采会在此处凭空发明内容,
                 # 表现为沿边缘的碎屑/丝状物(实测满屏白色碎纸片)。bislerp 对方向做
                 # slerp、只插值模长, 是唯一保范数的平滑方法。
-                _up_video = _ff_upscale_video_latent(
-                    _members[0], _r_factor, _r_align, "bislerp", refine_upscaler_model)
+                _up_video = _ff_upscale_video_latent_resilient(
+                    _members[0], _r_factor, _r_align, "bislerp", refine_upscaler_model,
+                    clip_index=clip_index)
                 # v14.157: 3D 语义放大失败不再静默 —— 会退化成插值,
                 # 画质明显变软, 必须让用户在状态栏看到。
                 if _FF_UPSCALER_FELL_BACK["hit"]:
                     _send_extender_warning(
                         owner_id,
                         f"3D semantic upscale failed; fell back to bislerp interpolation "
-                        f"({_FF_UPSCALER_FELL_BACK['reason']})",
+                        f"(三次重试后仍失败: {_FF_UPSCALER_FELL_BACK['reason']})",
                         clip_index=clip_index,
                     )
                 if tuple(_up_video.shape[-2:]) != tuple(_members[0].shape[-2:]):
@@ -13797,6 +14287,11 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                                     _r_clm.pop(_ri)
                         except Exception:
                             pass
+                        # v2.342 (2027-01-01): 在置空之前留住「即将丢弃」的 delegate 引用,
+                        # 交给段间硬回收做确定性释放(摘 GPU 张量条目, 不走 .to(cpu))。
+                        _r_dead_dg = _r_delegate_dyn
+                        if _r_dead_dg is None and _refine_model is not model:
+                            _r_dead_dg = _refine_model
                         # v14.434: 身份匹配可能漏(delegate clone/wrapper/model 已丢),
                         # 补清扫 real_model=None/model=None 的空壳, 防下次采样 cleanup 崩。
                         _ff_purge_dead_loaded_models("二采卸载后")
@@ -13838,6 +14333,24 @@ def _sample_h3(model, conditioning, latent, seed: int, sampler_name: str, schedu
                             _fr_gb = _torch3.cuda.mem_get_info()[0] / 1024 ** 3
                             print(f"[H3 Extender] v14.248 delegate 已卸载: allocated={_al_gb:.2f}GB "
                                   f"free={_fr_gb:.2f}GB (vs 卸载前 ~14.5GB, 为 VAE decode 腾显存)")
+                        except Exception:
+                            pass
+                        # v2.342 (2027-01-01 根治): 上面的「摘注册 + 清属性 + GC3」
+                        # 在 job 2538 实测只放出 0.6GB(13.86GB 仍钉在 GPU)。补上
+                        # ① 对原 dynamic DiT 做 vbar 页驱逐(权重在文件, 撤页安全且可回填);
+                        # ② 对 delegate 做确定性权重释放(摘 _parameters/_buffers 里的
+                        #    CUDA 张量条目, 不 cast 不搬移, 避开 QuantizedTensor 崩溃);
+                        # ③ 再测一遍 allocated/free; 残留 >2.5GB 自动跑归因探针。
+                        # 目标: 每一段收尾后 free 回到 ~19GB, 下一段一采能整块驻留
+                        # (100-200s/步), 不再掉进 600-900s/步 的逐层磁盘流式。
+                        try:
+                            _ff_vram_hard_free(
+                                tag=f"二采后/clip{clip_index}",
+                                dead_patchers=[_r_dead_dg],
+                                protect_patchers=[model],
+                                evict_dynamic=True,
+                                release_idle_non_dynamic=True,
+                            )
                         except Exception:
                             pass
                     if _ext_resv_orig is not None:
@@ -26993,6 +27506,19 @@ class BSAIH3FilmFactory:
                     _a = _torch.cuda.memory_allocated() / 1024 ** 3
                     _r = _torch.cuda.memory_reserved() / 1024 ** 3
                     print(f"[H3 Extender] clip[{i}] 显存已释放：allocated={_a:.2f}GB reserved={_r:.2f}GB")
+                    # v2.342 (2027-01-01): 段首再兜一次硬回收。上一段的二采收尾
+                    # 若已释放干净, 这里只做一次轻量盘点; 若哪条异常路径漏了卸载,
+                    # 这里能当场把量化权重摘掉并打印归还量, 让本段一采拿到 ~19GB free
+                    # 走整块驻留, 而不是 600-900s/步的逐层磁盘流式。
+                    # evict_free_below_gb=18: free 已经够宽裕时不赶页, 热页留给本段复用。
+                    _ff_vram_hard_free(
+                        tag=f"段首/clip{i}",
+                        dead_patchers=(),
+                        protect_patchers=[model],
+                        evict_dynamic=True,
+                        release_idle_non_dynamic=True,
+                        evict_free_below_gb=18.0,
+                    )
                 except Exception as _me:
                     print(f"[H3 Extender] 显存清理失败(可忽略): {_me}")
 

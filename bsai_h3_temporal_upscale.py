@@ -971,7 +971,23 @@ def apply(
                 return _r, None
 
             _ratio = float(_dilated) / float(max(1, _world_out))
+            # v2.337（2027-01-01 真机 01:27 成片取证）：帧号映射必须按**真实 hold_map 反查**，
+            # 不能用「全局平均膨胀率」。
+            # 真机这轮自适应检测只把第 9 个块 3x 膨胀（per-block dilations=[1×8,3,1×6]），
+            # 全段 243→277 帧 = 平均 x1.14；但膨胀是**局部**的：块 8 之前的世界帧在膨胀流里
+            # 仍是 1:1，块 8 之后整体后移 34 帧。旧写法用 round(世界帧 × 1.14) 取行，
+            # 于是块 8 之后每帧都被后移最多约 30 帧内容（≈1.2s），整段取到的是**别的时刻**，
+            # 表现为：单帧亮度爆闪（f51 +45.9 / f170 +49.2 / f153 +41.9 …）、人物数量与
+            # 构图忽变、凭空多出背景人影。改成用 hold_starts() 的逐帧起点精确取行：
+            # 未被膨胀的帧 _starts[f] == f（与旧口径完全一致），被膨胀的帧才真正对齐。
+            _hold_idx = None
+            try:
+                if _starts and _dilated > 0 and len(_starts) >= _world_out:
+                    _hold_idx = [int(_x) for _x in _starts]
+            except Exception:  # noqa: BLE001
+                _hold_idx = None
             _rows = []
+            _mism = 0
             for _j in range(int(_t0_shape[2])):
                 if _j <= 0:
                     _f = 0
@@ -980,7 +996,16 @@ def apply(
                 else:
                     # 行 j 在**组内**的起始帧：每组 5 行 = 17 帧（组内每行 +17/5 帧）
                     _f = 5 + 17 * ((_j - 2) // 5) + int(round(17 * ((_j - 2) % 5) / 5))
-                _rows.append(frame_to_row(int(round(_f * _ratio)), int(_t_dil)))
+                _f = int(max(0, min(_world_out - 1, int(round(_f)))))
+                if _hold_idx is not None and _f < len(_hold_idx):
+                    _fd = int(_hold_idx[_f])
+                else:
+                    _fd = int(round(_f * _ratio))
+                    _mism += 1
+                _rows.append(frame_to_row(int(_fd), int(_t_dil)))
+            _log(f"HD 坍缩 取行口径: " + (f"按 hold_map 逐帧反查（{_world_out} 帧 → 膨胀 {_dilated} 帧）"
+                                          if _hold_idx is not None else
+                                          f"⚠️ 无 hold_map，退全局平均膨胀率 x{_ratio:.2f}（{_mism} 帧）"))
 
             _vv, _aa = _plain(dil)
             if _vv is None:
@@ -1195,7 +1220,13 @@ def apply(
                         _sg = None
                     if _sg is None:
                         raise RuntimeError(f"HD 坍缩窗{_i} 调度为空（mask 全零/调度器缺失）")
-                    _sd_i = int(seed) + 131 + _i * 17
+                    # v2.337（2027-01-01）：**所有窗用同一噪声种子**。
+                    # 旧写法 `seed + 131 + _i*17` 让每个窗各抽一套随机噪声，两窗在
+                    # 17 行重叠带里各自独立重画 → 融合（线性互补，和恒为 1）得到的是
+                    # **两个不同画面的平均**：软重影、人物多出来一个、亮度忽明忽暗。
+                    # 同种子 + 同条件 → 重叠带两窗抽样几乎一致，融合退化为"同一张图的平均"，
+                    # 这才是教程 Crop/Merge Motion Window 的前提（同一世界，只切窗）。
+                    _sd_i = int(seed) + 131
                     try:
                         _oh = sample_fn(_dh, _cond_dil, _sg, _sd_i)
                     except Exception as _ea_h:
@@ -1217,8 +1248,25 @@ def apply(
                         _w[:_ovp] = _th.linspace(0.0, 1.0, _ovp + 2, device=_uv.device)[1:-1]
                     if _ovn > 0:
                         _w[-_ovn:] = _th.linspace(1.0, 0.0, _ovn + 2, device=_uv.device)[1:-1]
-                    _acc[:, :, _st:_se] += _wv.float() * _w.view(1, 1, -1, 1, 1)
-                    _wsum += _w.view(1, 1, -1, 1, 1)
+                    # v2.336 (2027-01-01): 设备归一 —— 真机报
+                    # `RuntimeError: Expected all tensors to be on the same device,
+                    #  but found at least two devices, cuda:0 and cpu!`（本行）。
+                    # 采样返回的视频成员可能被 ComfyUI 落在 CPU（partial 解码/换页后
+                    # 的 payload 归位），而 _acc/_w 恒在 _uv.device；直接相乘就炸，
+                    # 整条 HD 坍缩档被 except 兜住退回安全档（用户看到的就是"没生效"）。
+                    # 一律以 _acc 为基准把两边搬齐，不改任何权重口径。
+                    _wv_f = _wv.float()
+                    if _wv_f.device != _acc.device:
+                        _wv_f = _wv_f.to(_acc.device)
+                    _wf = _w.to(device=_acc.device, dtype=_th.float32)
+                    # 行数一致性：采样可能因尾部裁帧返回比窗短的一段（尾窗尤其常见），
+                    # 按较短者累加并打一行日志，避免越界/形状不匹配把整档打回安全档。
+                    _use = min(int(_win), int(_wv_f.shape[2]))
+                    if _use < int(_win):
+                        _log(f"⚠️ HD 坍缩窗{_i}: 采样返回 {int(_wv_f.shape[2])} 行 < 窗 {int(_win)} 行，"
+                             f"按 {_use} 行累加（该窗尾部由相邻窗覆盖）")
+                    _acc[:, :, _st:_st + _use] += _wv_f[:, :, :_use] * _wf[:_use].view(1, 1, -1, 1, 1)
+                    _wsum[:, :, _st:_st + _use] += _wf[:_use].view(1, 1, -1, 1, 1)
                     _log(f"HD 坍缩窗{_i + 1}/{len(_starts)} 完成: 行 {_st}..{_se - 1}（{_p3h}，"
                          f"约 {_win * _cell} tokens）")
 
