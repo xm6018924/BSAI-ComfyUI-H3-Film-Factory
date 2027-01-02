@@ -253,7 +253,7 @@ except Exception:  # 独立脚本/单文件加载场景: 保守按"屏蔽"处理
 
 _BSAI_TEMPORAL_CHUNK_HARD_OFF = bool(_bsai_temporal_chunk_disabled())
 
-BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident+v2274-tela-verified-before-prune+v2328-temporal-lock-mask-pass+v2329-seg-ref-bind+v2330-audio12-all-pipelines+antclip+v2331-hd-slice-step-trace+hd-dtype+hd-per-slice-fallback+seg-cut-seconds-fallback+seg-parse-diag+v2332-hd-fallback-av-pack+seg-plan-type-whitelist+seg-plan-live-log+v2335-tier62-postprocessing-off-by-default+v2340-audio-makegood+v2341-upscaler-retry-lattice-fallback+v2342-vram-hardfree-no-stream-crawl"
+BUILD = "minimax-h3-extender-v14.400-temporal-gate-sparse-keep+u4k-engines-dlss5-real+v14531-perfect-2ndpass-presets+bsa-chunked-pathological+v14533-quickbar-2ndpass-presets-hd3-self31+v14537-quality-rollback-eps-and-chunked-off+v14538-upscaler-prefer-3d-fp32+v14540-solattn-gate-900k+v14541-same-source-eps-interp+v14542-refine-noise-seed-not-empty+v14543-env-probe-wording+v14544-samesource-eps-wired+v14545-pipeline-dropdown-alias-guard+v2140-subtitle-burn+v2141-font-list-from-windows-fonts+v2143-hd3-refine-sigma-unclamp+v2144-selflift-total-align+prog-highres-global+v2145-wholeframe-speed-guard+v2147-one-take-seam-diag+carry-override+v2175-asr-auto-draft+v2176-sub-auto-button+v14592-refine-vram-gate-unify+auto-tile6-fallback+v2205-clean19-defaults+v2207-low-step-lock+v2208-env-defaults-in-plugin+v2209-preset1-hi-lock6+v2210-oneshot-single20+v2211-four-preset-align-084v3+v2212-preset1-euler-3dfp32+v2213-hint-yield-to-preset+v2214-pipeline-wins-under-oneshot+v2216-antiburn-lora-enum-numeric-quickbar+v2217-manual-canvas-latent2x+v2220-content-dual-grid+v2221-tail-trim+v2222-save-gated+v2223-three-tier+v2225-decl-second-writer+v2229-guide-anchor-sysmodules+v2231-tela-2x-decl-and-refine-vram-budget+v2232-head-unfreeze-trim+v2233-perclip-cap-varfix+v2234-6p2-split-leg-must-refine+v2235-oneshot-4tier-authority-6p2-rename+v2236-one-take-true-seam-anchor+v2236b-wide-thaw-smoothstep+v2237-camera-to-script-and-trim-aligned-headlock+v2238-no-cut-guard-under-oneshot+v2239-seam-handoff-in-trim+v2240-upscaler-win12+v2241-nocudnn-autotune+v2242-ref1slot-space+v2243-nohead-recompose+v2244-tc-clamp+v2245-tail-anchor-motion+v2246-vote-lock-refsheet-front+v2247-no-beat-residue+v2248-no-latent-row-rewrite+v2249-alllock-head-and-global-strip+v2250-tela-update-retry-hardening+v2251-end-tableau-strip+v2252-seam-anchor-align-delivered+v2273-refine-delegate-partial-resident+v2274-tela-verified-before-prune+v2328-temporal-lock-mask-pass+v2329-seg-ref-bind+v2330-audio12-all-pipelines+antclip+v2331-hd-slice-step-trace+hd-dtype+hd-per-slice-fallback+seg-cut-seconds-fallback+seg-parse-diag+v2332-hd-fallback-av-pack+seg-plan-type-whitelist+seg-plan-live-log+v2335-tier62-postprocessing-off-by-default+v2340-audio-makegood+v2341-upscaler-retry-lattice-fallback+v2342-vram-hardfree-no-stream-crawl+v2343-te-unload-invalidarg-guard"
 
 # v14.307 (里程碑): 全部渲染管道统一口径 —— 时间分块关闭、空间分块保留。
 # v2.244 (2026-12-24): 一镜到底段内时序钳制。切镜在 latent 上就是逐行低频
@@ -1895,6 +1895,53 @@ def _ff_vram_hard_free(tag="", dead_patchers=(), evict_dynamic=True,
     except Exception as _e_h:
         print(f"[H3 Extender] v2.342 段间硬回收失败(忽略): {_e_h}", flush=True)
         return (_before, _after, max(0.0, _before - _after))
+
+
+def _ff_deregister_small_loaded_models(tag="", protect=(), max_gb=8.0):
+    """v2.343: 把「小模型」(VAE/音频 VAE 这一类, < max_gb) 从 current_loaded_models 摘注册。
+
+    只摘账目、**不碰权重**(不 .to(cpu)、不摘 _parameters), 所以那个 VAE 对象之后
+    解码照样能用(权重还在显存里, 重新 load 时发现已在设备上就是秒回)。
+
+    为什么需要: 2027-01-01 12:02:45 job 2538 第 2 段 TE 编码时, Comfy 的
+    free_memory 为了给 TE 腾地方去 unload 一个 2665MB 的小模型,
+    `model_patcher.unpatch_model → self.model.to(offload_device)` 直接抛
+    `cudaErrorInvalidValue: invalid argument`, 20 分钟的分镜当场全废。
+    把小模型摘出登记表后, free_memory 的淘汰名单里就没有它, 这条会炸的
+    `.to(cpu)` 根本不会被调用; 显存不够时 TE 自己走 partial(lowvram) 装载。
+    """
+    _n = 0
+    try:
+        import comfy.model_management as _mm_d
+        _clm = getattr(_mm_d, "current_loaded_models", None)
+        if _clm is None:
+            return 0
+        _protect = set(id(_p) for _p in (protect or ()) if _p is not None)
+        for _i in range(len(_clm) - 1, -1, -1):
+            try:
+                _p = getattr(_clm[_i], "model", None)
+                if _p is None:
+                    continue
+                if id(_p) in _protect:
+                    continue
+                _gb = 0.0
+                try:
+                    _gb = float(_p.model_size()) / 1024 ** 3
+                except Exception:
+                    _gb = 0.0
+                if _gb <= 0.0 or _gb > float(max_gb):
+                    continue
+                _clm.pop(_i)
+                _n += 1
+            except Exception:
+                continue
+        if _n:
+            print(f"[H3 Extender] v2.343 小模型摘注册[{tag}]: {_n} 个 "
+                  f"(<{float(max_gb):.0f}GB, 只摘账目不动权重, 避免 TE 装载时 "
+                  f"对它做 .to(cpu) 炸进程)", flush=True)
+    except Exception:
+        pass
+    return _n
 
 
 def _decode_single_clip_preview(owner, clip_index, vae, audio_vae, fps, ffmpeg=None, async_encode=False, lip_audio_segment=None):
@@ -6054,8 +6101,59 @@ def _make_ref2va_conditioning(
         _torch.cuda.empty_cache()
     except Exception:
         pass
+    # v2.343 (2027-01-01): TE 装载前先把小模型(VAE/音频 VAE)摘出 Comfy 的淘汰名单。
+    # 实证 job 2538 12:02:45: free_memory 为给 TE 腾地方去 unload 一个 2665MB 小模型,
+    # unpatch_model 里 self.model.to(offload_device) 抛 cudaErrorInvalidValue, 整条分镜废掉。
+    # 摘账不动权重, 那个 VAE 对象之后解码照旧可用。
+    try:
+        _ff_deregister_small_loaded_models(
+            "te-cond", protect=(getattr(clip, "patcher", None),))
+    except Exception:
+        pass
     try:
         cond = clip.encode_from_tokens_scheduled(tokens)
+    except Exception as _te_exc:
+        _te_msg = str(_te_exc)
+        if "invalid argument" not in _te_msg and "cudaErrorInvalidValue" not in _te_msg:
+            raise
+        # v2.343: 上面这条 CUDA 错是「异步报点」—— 出错点常常在别处, 落到 .to(cpu) 才现形。
+        # 不要让它把 20 分钟的分镜带走: 清错 + 摘干净半死的登记项 + 再摘一次小模型, 重试一次。
+        print(f"[H3 Extender] v2.343 TE 编码首轮撞上 CUDA invalid argument, "
+              f"清账后重试一次: {_te_msg.splitlines()[0] if _te_msg else _te_exc}",
+              flush=True)
+        try:
+            import torch as _t_ret
+            import comfy.model_management as _mm_ret
+            _t_ret.cuda.synchronize()
+        except Exception:
+            pass
+        try:
+            import comfy.model_management as _mm_ret2
+            _mm_ret2.discard_cuda_async_error()
+        except Exception:
+            pass
+        try:
+            _ff_deregister_small_loaded_models(
+                "te-cond/retry", protect=(getattr(clip, "patcher", None),))
+        except Exception:
+            pass
+        try:
+            _ff_purge_dead_loaded_models("te-cond/retry")
+        except Exception:
+            pass
+        try:
+            import gc as _gc_ret
+            import torch as _t_ret2
+            import comfy.model_management as _mm_ret3
+            for _ in range(2):
+                _gc_ret.collect()
+                _mm_ret3.soft_empty_cache(force=True)
+            _t_ret2.cuda.synchronize()
+            _t_ret2.cuda.empty_cache()
+        except Exception:
+            pass
+        cond = clip.encode_from_tokens_scheduled(tokens)
+        print("[H3 Extender] v2.343 TE 编码重试成功, 本段继续", flush=True)
     finally:
         # v14.570: 恢复 TE 阶段临时加的 3GB 预留, 让一采/二采沿用原来的显存预算。
         try:

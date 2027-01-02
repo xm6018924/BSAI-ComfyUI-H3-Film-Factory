@@ -1,3 +1,43 @@
+## v14.505 v2.343：第 2 段 TE 编码撞 `cudaErrorInvalidValue` 直接炸整条分镜 —— 降级为可恢复重试
+
+**真机（2027-01-01 12:02:45，job 2538，clip1 出片后 → clip2 TE 条件编码）**
+
+- 崩溃点：`comfy/model_management.py:922 free_memory → model_unload →
+  model_patcher.unpatch_model → self.model.to(offload_device)` 抛
+  `torch.AcceleratorError: CUDA error: invalid argument (cudaErrorInvalidValue)`，
+  `Prompt executed in 00:19:57` —— 前面 clip1 的 MP4（22082885B / 1920×1088 / 10.1s）
+  已经落盘，整条分镜却因为「给 TE 腾地方」这一步废掉。
+- 现场证据：`12:02:25 段首/clip1 硬回收: allocated 3.21->3.21GB (归还 0.00GB)`；
+  `12:02:28 decode VRAM prepared (popped=1) allocated=3.21GB free=19.20GB`；
+  `_oom_probe.log` 段首探针：`allocated=3.21GB` 而 `gc 可见 CUDA 张量(>=64MB) 合计 0.00GB`
+  → 3.21GB 是 allocator/非 torch 侧持有的块，摘账目摘不掉，于是 Comfy 只能去
+  unload 那个 2665MB 的小模型（`12:00:59 loaded completely 2665.86 MB`，VAE）。
+- 同一截日志里 `12:00:55 ModelPatcher.__del__ → unpin_all_weights →
+  get_key_weight: 'RMSNorm' object has no attribute 'weight'`：v2.342 确定性释放把这些
+  patcher 的模块条目摘走了，pin 账目留着半截，这类「半死账目」正是之后
+  `.to(cpu)` 落 invalid argument 的温床（CUDA 错是异步报点，出真错的地方在别处）。
+- 结论：**不是画质问题、也不是 Sol-Attn2 引起**（该轮 `backend` 仍是 triton，日志里没有任何
+  `[sol_attn] backend=attn2_*` 行）。
+
+**改法（两条都在插件内，不碰 ComfyUI 核心）**
+
+1. 新增 `_ff_deregister_small_loaded_models(tag, protect=(), max_gb=8.0)`：把 <8GB 的
+   小模型（VAE / 音频 VAE 一类）从 `current_loaded_models` 里**摘账目但不碰权重**
+   （不 `.to(cpu)`、不摘 `_parameters`）—— 于是 Comfy 的淘汰名单里没有它，那条会炸的
+   `.to(offload)` 永远不会被调用；显存不够时 TE 自己走 partial/lowvram 装载。
+   那个 VAE 对象之后解码照旧可用（权重还在显存，重新 load 是秒回）。
+2. `_make_ref2va_conditioning` 里 TE 编码前后加护栏：编码前先摘一次小模型；若仍抛
+   `invalid argument / cudaErrorInvalidValue`，则清异步错（`discard_cuda_async_error`）、
+   再摘一次小模型、`_ff_purge_dead_loaded_models`、GC×2 + `soft_empty_cache(force=True)`，
+   **重试一次**；重试成功就继续出片，仍失败才真抛。其它异常一律原样上抛，不吞。
+
+**验收看点**：多段分镜跑到第 2 段 TE 条件编码时，日志里应出现
+`v2.343 小模型摘注册[te-cond]: N 个`，且不再出现 `CUDA error: invalid argument`；
+若出现 `v2.343 TE 编码首轮撞上 CUDA invalid argument, 清账后重试一次` 紧跟
+`v2.343 TE 编码重试成功, 本段继续`，说明护栏生效并救回了这一轮。
+
+---
+
 ## v14.504 v2.342：段间显存残留根治 —— 二采 delegate 只放出 0.6GB 导致下一段一采退化成逐层磁盘流式
 
 **真机（2027-01-01 同一轮 job 2538，clip0 收尾 → clip1 一采）**
